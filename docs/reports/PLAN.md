@@ -69,15 +69,20 @@ metrics; data review and scale-up plan.
 
 ## D. Paper
 
-- [ ] D1 Abstract, introduction, hypothesis, RQs, contributions. (M1)
-- [ ] D2 Data (with data-review findings and scale-up plan). (M2)
-- [ ] D3 Systems under test B0/B1/B1′ exact configs. (M3, W1)
-- [ ] D4 Workload Q1–Q7, mixed, append. (M3)
-- [ ] D5 Metrics/method: headroom and ideals (achievable / bound / constructed), gates, fidelity,
+- [~] D1–D7 drafted as `docs/reports/paper.md.tmpl`: every number is a `{{key}}` resolved from
+      `numbers.json` (unresolved key = error; paper not rendered if any run is invalid). Prose to be
+      checked against the s1k numbers.
+- [~] D1 Abstract, introduction, hypothesis, RQs, contributions. (M1)
+- [~] D2 Data (with data-review findings and scale-up plan). (M2)
+- [~] D3 Systems under test B0/B1/B1′ exact configs. (M3, W1)
+- [~] D4 Workload Q1–Q7, mixed, append. (M3)
+- [~] D5 Metrics/method: headroom and ideals (achievable / bound / constructed), gates, fidelity,
       statistics, cache modes, cost assumptions. (M4, W2, m2)
-- [ ] D6 Results per RQ (medians + min–max over 10 repetitions).
-- [ ] D7 Threats to validity, related work, reproducibility appendix. (m6–m8)
-- [ ] D8 Publish artifact page + `docs/reports/` markdown from the same generated datasets; reconcile
+- [~] D6 Results per RQ (medians + min–max over 10 repetitions).
+- [~] D7 Threats to validity, related work, reproducibility appendix. (m6–m8)
+- [~] D8 `BENCHMARK.md` reconciled to harness v3, hand-typed reference numbers removed (point to the
+      generated report). Remaining: publish artifact page from the generated datasets.
+- [ ] D8b Publish artifact page + `docs/reports/` markdown from the same generated datasets; reconcile
       `BENCHMARK.md` reference numbers (generated, not hand-typed). (W7)
 
 ## S. Data review and scale (user request)
@@ -88,4 +93,6 @@ metrics; data review and scale-up plan.
       → m1 (10^6 hybrid) → m10 (10^7) → 10^8/10^9 only as cloud metadata stress tests.
 - [x] S1b Data-quality flags now computed in `analyze` (rebuilt/zero-duration/estimated-token shares,
       error types, run status), so the paper cites them reproducibly.
+- [ ] S3 After C1 (not concurrently: it would perturb timing): `corpus` + `analyze --tier s10k` so the
+      full-corpus characterization in the paper is generated, not from scratch scripts.
 - [ ] S2 Fold findings into paper §Data and a scale-up plan (tiers, generator design) for a later experiment.
