@@ -34,8 +34,8 @@
     "traces": 998
    },
    "workload": {
-    "expected_sha256": "4cbb1dccc68ab6ee6f4668994b9463761b4bd1b3b68c972ea3f66b1e8d092f38",
-    "queries_sha256": "0c36fca6f9e2a33d92ecceaa8a4a7ca7b0d045949ea59ab9dcb0da9c89e6e0b9"
+    "expected_sha256": "8d1b09b5970a412a26b70fe306ae1f9647cfbb301908a4d40a1d7b9de2ea011f",
+    "queries_sha256": "b35848d09fa7e850fc61d728a50221d6ef42b8d7e7a1e0360031729306f936bd"
    }
   }
  }

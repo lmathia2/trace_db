@@ -59,13 +59,42 @@ def _spread(sc: dict[str, Any], path: str) -> tuple[Any, Any]:
 _PLACEHOLDER = re.compile(r"\{\{\s*([^}|]+?)\s*(?:\|\s*([^}]+?)\s*)?\}\}")
 
 
-def render_template(text: str, numbers: dict[str, Any]) -> str:
-    """Replace ``{{key|fmt}}``. fmt is a Python format spec, or one of: mb (bytes→MB), x (ratio×),
-    pct (share→%), int, or a spec prefixed with '/1e6' etc. is not supported: derive values in numbers."""
+def _cell(v: Any) -> str:
+    if isinstance(v, bool):
+        return "yes" if v else ""
+    if isinstance(v, float):
+        return f"{v:,.3g}" if abs(v) < 1000 else f"{v:,.0f}"
+    if isinstance(v, int):
+        return f"{v:,}"
+    return "" if v is None else str(v)
+
+
+def md_table(rows: list[dict[str, Any]], cols: list[str]) -> str:
+    head = "| " + " | ".join(cols) + " |\n|" + "---|" * len(cols)
+    return head + "".join("\n| " + " | ".join(_cell(r.get(c)) for c in cols) + " |" for r in rows)
+
+
+def render_template(text: str, numbers: dict[str, Any], tables: dict[str, list[dict[str, Any]]] | None = None) -> str:
+    """Replace ``{{key|fmt}}`` with a value from numbers.json, and ``{{table:name|col,col}}`` with a
+    markdown table of a generated dataset (optionally ``{{table:name|cols|col=value}}`` to filter rows).
+
+    fmt is a Python format spec, or: mb (bytes→MB), x[spec] (ratio×), pct (share→%), int."""
     missing: list[str] = []
+    tables = tables or {}
 
     def sub(m: re.Match[str]) -> str:
         key, fmt = m.group(1), m.group(2) or ""
+        if key.startswith("table:"):
+            name = key[6:]
+            if name not in tables:
+                missing.append(key)
+                return "??"
+            cols, _, flt = fmt.partition("|")
+            rows = tables[name]
+            if flt:
+                fk, _, fv = flt.partition("=")
+                rows = [r for r in rows if str(r.get(fk)) == fv]
+            return md_table(rows, [c.strip() for c in cols.split(",")] if cols else list(rows[0]) if rows else [])
         if key not in numbers or numbers[key] is None:
             missing.append(key)
             return "??"
@@ -107,6 +136,17 @@ def derived(scs: dict[str, dict[str, Any]], an: dict[str, Any], sens: dict[str, 
             d[f"{a}.d.append_files_x"] = ap["files_after"] / ap["files_before"]
             d[f"{a}.d.q1_files_after_append_x"] = ap["q1_io_after"]["files_opened"] / ap["q1_io_before"]["files_opened"]
             d[f"{a}.d.q1_bytes_after_append_x"] = ap["q1_io_after"]["bytes_read"] / ap["q1_io_before"]["bytes_read"]
+    if "b1" in scs and "b1t" in scs:
+        q0, q1 = scs["b1"]["queries"], scs["b1t"]["queries"]
+        for c in q0:
+            if c in q1:
+                b0_, b1_ = q0[c]["io"]["bytes_read"]["p50"], q1[c]["io"]["bytes_read"]["p50"]
+                d[f"b1t.d.vs_b1.{c}.bytes_x"] = b0_ / b1_ if b1_ else None
+                w0, w1 = q0[c]["warm_ms"].get("p50"), q1[c]["warm_ms"].get("p50")
+                d[f"b1t.d.vs_b1.{c}.warm_x"] = w0 / w1 if w0 and w1 else None
+        d["b1t.d.footprint_vs_b1_x"] = scs["b1t"]["footprint"]["store_bytes"] / scs["b1"]["footprint"]["store_bytes"]
+    cal = an["token_calibration"]["input"]
+    d["an.d.calls_with_usage_share"] = cal["calls_with_usage"] / max(1, cal["calls_total"])
     b0 = an.get("b0_floor", {}).get("bytes", {})
     tot = an["corpus"]["overall"]
     if "b1" in scs:
@@ -259,12 +299,16 @@ def build(run_dirs: list[str], *, tier: str, sensitivity_dir: str | None = None,
         {"label": "Scorecards", "value": ", ".join(f"{a}: {sc['run_id']}" for a, sc in scs.items())},
         {"label": "Tier", "value": tier},
     ]
-    for name, rows in datasets(scs, an, sens).items():
+    tables = datasets(scs, an, sens)
+    for name, rows in tables.items():
         (out / "datasets" / f"{name}.json").write_text(json.dumps({"rows": rows, "meta": meta}))
     (out / "numbers.json").write_text(json.dumps(numbers, indent=1, sort_keys=True, default=str))
     tmpl = template or TEMPLATE
-    if tmpl.exists():
-        (out / "paper.md").write_text(render_template(tmpl.read_text(), numbers))
+    invalid = [a for a, sc in scs.items() if not sc["valid"]]
+    if invalid:  # the paper's prose asserts that every gate passed
+        print(f"[report] not rendering paper.md: invalid runs {invalid}")
+    elif tmpl.exists():
+        (out / "paper.md").write_text(render_template(tmpl.read_text(), numbers, tables))
     latest = paths.RUNS / tier / "report" / f"latest_{paths.EXPERIMENT}"
     latest.unlink(missing_ok=True)
     latest.symlink_to(out.name)
