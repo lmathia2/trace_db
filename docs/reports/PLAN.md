@@ -77,7 +77,8 @@ metrics; data review and scale-up plan.
 
 ## D. Paper
 
-- [~] D1–D7 drafted as `docs/reports/paper.md.tmpl`: every number is a `{{key}}` resolved from
+- [x] D1–D7 written; rendered on s1k as `docs/reports/2026-12-10-baseline-paper.md`; prose checked
+      claim by claim against the numbers (6 claims corrected). Was: drafted as `docs/reports/paper.md.tmpl`: every number is a `{{key}}` resolved from
       `numbers.json` (unresolved key = error; paper not rendered if any run is invalid). Prose to be
       checked against the s1k numbers.
 - [~] D1 Abstract, introduction, hypothesis, RQs, contributions. (M1)
