@@ -1,0 +1,82 @@
+# Plan: baseline paper v2 (reproducible end to end)
+
+Goal: every number in the baseline paper comes from one pinned command on locked inputs.
+No one-off scripts, no hand-copied numbers, no manual steps.
+Status: [x] done · [~] in progress · [ ] todo · [-] deferred (with reason).
+
+Inputs: mock review `2026-12-10-baseline-review.md` (M1–M7, m1–m8), and an independent reviewer pass
+(W1–W9, minors; summarized in `2026-12-10-baseline-review.md` §Independent review).
+User requirements: repetitions baked in (≥5, report run uses 10); explicit, tracked faithful-reconstruction
+metrics; data review and scale-up plan.
+
+## A. Harness: reproducibility by default
+
+- [x] A1 `run --repeats N` (default 5); each repetition re-ingests; median scorecard + `repeats.spread`. (M6, W9)
+- [x] A2 Determinism gate over footprint, I/O, read amplification, cost, fidelity counts. Unit-tested. (M6)
+- [x] A3 Percentile floors p95 n ≥ 20, p99 n ≥ 1000. (M6)
+- [x] A4 Latency percentiles over per-instance medians (n = instances; no pseudo-replication). (W9)
+- [x] A5 Sweep doubles workers until p95 SLO breach (cap 64), reports `censored`. (M6, W4)
+- [x] A6 "cold" → "fresh_conn". (m1)
+- [x] A7 Input lock `bench.lock.json` (shard sha256, corpus digest, workload digests); `trace-bench
+      lock|verify`; gate `inputs_locked`; dev rebuild verified bit-identical.
+- [x] A8 `valid` requires every required gate to *pass* (skipped ≠ pass). (W9)
+- [ ] A9 Manifest: storage device + filesystem, `uv.lock` sha256, exact command, refuse dirty tree for
+      reported runs. (W9)
+- [ ] A10 `trace-bench report <run>`: report datasets + paper numbers generated from the scorecard only
+      (replaces `scripts/report_data.py`). (W7)
+- [ ] A11 `trace-bench reproduce --tier T`: verify → corpus → verify → workload → verify → analyze → run
+      → report.
+- [ ] A12 Re-lock s1k after the workload change (Q7) and verify a from-scratch rebuild is bit-identical.
+
+## F. Faithful reconstruction (tracked metrics, not just a gate)
+
+- [x] F1 Source fidelity: Exgentic row → OTLP → row inverse for every selected row at corpus build;
+      manifest `source_fidelity` (exact rate, mismatch classes, not-representable rows, declared
+      normalizations); gate `source_fidelity`.
+- [x] F2 Store fidelity metrics: exact rate, missing/extra, structural mismatch classes (`otlp.diff`),
+      bulk reconstruction traces/s and MB/s.
+- [x] F3 Q7 `reconstruct`: lossless single-trace reconstruction as a query class (oracle = corpus digest),
+      so it gets parity, I/O, latency and amplification like every query.
+- [x] F4 Fidelity after append: every trace reconstructed from the appended store; gate.
+- [x] F5 Negative tests: source and store diffs detect dropped attributes, type coercion, timestamp
+      truncation, missing spans/events.
+
+## R. Measurement fixes from review
+
+- [x] R1 Read amplification vs zstd-compressed result (correct ≥1× floor) + store fraction read for
+      scans/aggregates; logical-bytes ratio kept but no longer headlined. (W2)
+- [ ] R2 Tuned baseline B1′ (`parquet_spans_tuned`): small row groups, page index, bloom filter on
+      trace_id; same schema. Headroom stated against B1′. (W1, M3)
+- [ ] R3 Mixed sweep: measured filesystem bytes during the sweep (counted warm pass at peak level) and
+      process CPU utilization per level; drop the derived GB/s figure. (W3, W4)
+- [ ] R4 Visibility: reader polls continuously from before commit; report poll resolution; claim
+      reframed. (W8)
+- [ ] R5 Context: uncapped gold evidence (no circularity); comparators final-call conversation and raw
+      tail; calibrated tokens; skinny reported as structure-only upper bound. (M5, W5)
+- [ ] R6 Storage floor: B0 variants (per-trace zstd-19 long, per-file long-window); dedup ceiling scaling
+      over nested subsets (250/500/1000; s10k later). (W6)
+- [ ] R7 Backing data for claims: error-type distribution; unclassified-call denominator; mutation
+      definition stated. (minors)
+- [x] R8 Corpus characterization + token calibration in `analyze`. (M2, M7)
+
+## C. Runs
+
+- [ ] C1 Final s1k: B1 and B1′, `--repeats 10`, clean commit, locked inputs, all gates pass.
+
+## D. Paper
+
+- [ ] D1 Abstract, introduction, hypothesis, RQs, contributions. (M1)
+- [ ] D2 Data (with data-review findings and scale-up plan). (M2)
+- [ ] D3 Systems under test B0/B1/B1′ exact configs. (M3, W1)
+- [ ] D4 Workload Q1–Q7, mixed, append. (M3)
+- [ ] D5 Metrics/method: headroom and ideals (achievable / bound / constructed), gates, fidelity,
+      statistics, cache modes, cost assumptions. (M4, W2, m2)
+- [ ] D6 Results per RQ (medians + min–max over 10 repetitions).
+- [ ] D7 Threats to validity, related work, reproducibility appendix. (m6–m8)
+- [ ] D8 Publish artifact page + `docs/reports/` markdown from the same generated datasets; reconcile
+      `BENCHMARK.md` reference numbers (generated, not hand-typed). (W7)
+
+## S. Data review and scale (user request)
+
+- [~] S1 Data review + scale-up options (background research).
+- [ ] S2 Fold findings into paper §Data and a scale-up plan (tiers, generator design) for a later experiment.

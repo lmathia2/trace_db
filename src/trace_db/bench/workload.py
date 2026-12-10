@@ -49,10 +49,19 @@ QUERY_CLASSES = [
     "Q4_text_search",
     "Q5_retry_chain",
     "Q6_cohort",
+    "Q7_reconstruct",
 ]
+MISSING_TRACE_RECON = "f" * 32
+ZSTD_LEVEL = 3  # compressed result size uses the corpus codec, so 1x is the floor of a store that returns zstd
 
 
 # --------------------------------------------------------------------------- facts
+
+
+def _zstd(b: bytes) -> bytes:
+    import zstandard
+
+    return zstandard.ZstdCompressor(level=ZSTD_LEVEL).compress(b)
 
 
 def _trace_facts(doc: dict[str, Any]) -> list[dict[str, Any]]:
@@ -83,6 +92,7 @@ def _trace_facts(doc: dict[str, Any]) -> list[dict[str, Any]]:
                 "search": [promoted_value(a, k) for k in SEARCH_KEYS],
                 "input_sha": hashlib.sha256(inp.encode()).hexdigest() if inp else None,
                 "input_len": len(inp.encode()) if isinstance(inp, str) else None,
+                "input_zstd_len": len(_zstd(inp.encode())) if isinstance(inp, str) else None,
                 "outcome": score_outcome(s.get("events")) if not s.get("parentSpanId") else None,
                 "benchmark": bench.get("stringValue"),
                 "harness": harness.get("stringValue"),
@@ -116,8 +126,15 @@ def _k(v: Any) -> tuple[int, Any]:
     return (0, "") if v is None else (1, v)
 
 
+def _recon_public(r: Any) -> Any:
+    """The part of a Q7 answer a store must reproduce: canonical digest and size."""
+    return {"sha256": r["sha256"], "bytes": r["bytes"]} if r else None
+
+
 def normalize(qclass: str, result: Any) -> Any:
     """Put a raw result in canonical form (sorted where the answer is a set)."""
+    if qclass == "Q7_reconstruct":
+        return _recon_public(result)
     if qclass in ("Q3_filter", "Q4_text_search"):
         return sorted([list(r) for r in result])
     if qclass == "Q5_retry_chain":
@@ -141,12 +158,23 @@ def result_size(result: Any) -> int:
     return 0 if result is None else 1
 
 
+def result_zstd_bytes(q: dict[str, Any], result: Any, facts_input_zstd: int | None = None) -> int:
+    """zstd-3 size of the result: the floor for bytes a store must read to return it uncompressed."""
+    if not result:
+        return 0
+    if q["class"] == "Q2_call_input":
+        return int(facts_input_zstd or 0)
+    if q["class"] == "Q7_reconstruct":
+        return int(result.get("zstd_bytes", 0))
+    return len(_zstd(json.dumps(result, separators=(",", ":")).encode()))
+
+
 def result_bytes(q: dict[str, Any], result: Any) -> int:
     """Logical bytes a query returns to its caller (denominator of read amplification).
 
     Q2 returns the prompt itself, so its size is the prompt's bytes, not the digest's.
     """
-    if q["class"] == "Q2_call_input":
+    if q["class"] in ("Q2_call_input", "Q7_reconstruct"):
         return int(result["bytes"]) if result else 0
     return len(json.dumps(result, separators=(",", ":")).encode()) if result else 0
 
@@ -294,14 +322,36 @@ def generate(facts: list[dict[str, Any]], seed: int = 0, n: int = 100) -> list[d
     return qs
 
 
+def reconstruct_queries(manifest: dict[str, Any], seed: int, n: int) -> list[tuple[dict[str, Any], Any]]:
+    """Q7: full lossless reconstruction of one trace; the oracle is the corpus's canonical digest."""
+    rng = random.Random(f"{seed}:Q7")
+    traces = sorted(manifest["traces"], key=lambda t: t["trace_id"])
+    out: list[tuple[dict[str, Any], Any]] = []
+    for i, t in enumerate(rng.sample(traces, min(n, len(traces)))):
+        q = {"qid": f"Q7-{i:03d}", "class": "Q7_reconstruct", "params": {"trace_id": t["trace_id"]}}
+        out.append((q, {"sha256": t["sha256"], "bytes": t["canonical_bytes"], "zstd_bytes": t.get("length", 0)}))
+    out.append(({"qid": f"Q7-{len(out):03d}", "class": "Q7_reconstruct", "params": {"trace_id": MISSING_TRACE_RECON}},
+                None))  # fmt: skip
+    return out
+
+
 def build(tier: str, seed: int = 0, n: int = 100) -> Path:
     facts = extract_facts(tier)
     queries = generate(facts, seed=seed, n=n)
     oracle = Oracle(facts)
+    in_zstd = {(f["trace_id"], f["span_id"]): f["input_zstd_len"] for f in facts if f["op"] == "chat"}
     expected = {}
     for q in queries:
         r = oracle.answer(q)
-        expected[q["qid"]] = {"digest": digest(r), "size": result_size(r), "result_bytes": result_bytes(q, r)}
+        z = in_zstd.get((q["params"].get("trace_id"), q["params"].get("span_id")))
+        expected[q["qid"]] = {"digest": digest(r), "size": result_size(r), "result_bytes": result_bytes(q, r),
+                              "result_zstd_bytes": result_zstd_bytes(q, r, z)}  # fmt: skip
+    for q, r in reconstruct_queries(corpus.load_manifest(tier), seed, n // 2):
+        queries.append(q)
+        expected[q["qid"]] = {
+            "digest": digest(normalize(q["class"], _recon_public(r))), "size": result_size(r),
+            "result_bytes": result_bytes(q, r), "result_zstd_bytes": result_zstd_bytes(q, r),
+        }  # fmt: skip
     wdir = paths.workload_dir(tier)
     wdir.mkdir(parents=True, exist_ok=True)
     (wdir / "queries.json").write_text(json.dumps({"schema": "trace-bench/queries/v1", "tier": tier, "seed": seed,

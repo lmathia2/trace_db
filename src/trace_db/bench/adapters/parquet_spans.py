@@ -32,7 +32,7 @@ from trace_db.bench import corpus, paths
 from trace_db.bench.adapters.base import Mode
 from trace_db.bench.iocount import PROTOCOL, CountingFS
 from trace_db.bench.semconv import PAYLOAD_KEYS, PROMOTED
-from trace_db.otlp import any_kind, dumps_any, iter_spans, trace_digest, unix_nano_to_day
+from trace_db.otlp import any_kind, canonical_bytes, dumps_any, iter_spans, trace_digest, unix_nano_to_day
 
 ROW_GROUP_TARGET_BYTES = 128 * 1024 * 1024
 ZSTD_LEVEL = 3
@@ -368,6 +368,15 @@ class ParquetSpans:
             for res in ex.map(_reconstruct_file, files):
                 yield from res
 
+    def reconstruct_doc(self, tier: str, trace_id: str) -> dict[str, Any] | None:
+        """One trace rebuilt from the store (used to explain fidelity failures)."""
+        conn = self.connect(tier, "warm", 2)
+        try:
+            t = conn.con.sql(SQL["Q7_reconstruct"], params={"trace_id": trace_id}).to_arrow_table()
+        finally:
+            conn.close()
+        return rows_to_doc(t.to_pylist()) if t.num_rows else None
+
     # ----------------------------------------------------------------- queries
     def connect(self, tier: str, mode: Mode, threads: int) -> DuckConn:
         return DuckConn([str(f.resolve()) for f in self.files(tier)], mode, threads)
@@ -382,6 +391,9 @@ class ParquetSpans:
 
 
 SQL = {
+    "Q7_reconstruct": """
+        SELECT * REPLACE (epoch_ns(start_time) AS start_time, epoch_ns(end_time) AS end_time)
+        FROM spans WHERE trace_id = $trace_id ORDER BY start_time, span_id""",
     "Q1_trace_open": """
         SELECT span_id, coalesce(parent_span_id, ''), name, kind, epoch_ns(start_time), epoch_ns(end_time),
                status_code, gen_ai_operation_name, gen_ai_request_model, gen_ai_usage_input_tokens,
@@ -476,6 +488,12 @@ class DuckConn:
             return {"groups": groups, "outcome": outcome}
         if c == "Q6_cohort":
             return self._q(f"Q6_{p['variant']}", p)
+        if c == "Q7_reconstruct":
+            t = self.con.sql(SQL["Q7_reconstruct"], params={"trace_id": p["trace_id"]}).to_arrow_table()
+            if t.num_rows == 0:
+                return None
+            data = canonical_bytes(rows_to_doc(t.to_pylist()))
+            return {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
         raise ValueError(c)
 
     def io(self) -> dict[str, int] | None:

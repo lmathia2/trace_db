@@ -1,10 +1,17 @@
 """Benchmark runner: gates, footprint, ingest, queries, load, cost, headroom -> scorecard.
 
-Scorecard sections (schema ``trace-bench/scorecard/v2``):
+A run is ``repeats`` independent repetitions (default 5). Each repetition rebuilds the
+store from the corpus (fresh ingest) and measures everything. The top-level scorecard is
+the per-leaf **median** across repetitions, with min/max/CV for every metric that varied
+under ``repeats.spread``. Metrics that must be deterministic (footprint, I/O counts, read
+amplification, cost) are checked to be identical across repetitions (gate
+``determinism``). Each repetition's own scorecard and samples are kept under ``rep-NN/``.
+
+Scorecard sections (schema ``trace-bench/scorecard/v3``):
   gates      fidelity, parity (single, concurrent, after append), visibility must pass
   footprint  retained bytes vs the B0 OTLP-zstd floor and the dedup ceilings
   ingest     throughput and resources of the adapter's bulk build
-  queries    per class: warm/cold latency (p99 when n >= 1000), CPU per query,
+  queries    per class: warm / fresh-connection latency, CPU per query,
              deterministic IO (bytes, read calls, files) and read amplification
   mixed      closed-loop concurrency sweep: QPS, latency, max QPS at SLO, IO density
   append     small-batch commits: commit latency, commit-to-visible, fragmentation cost
@@ -28,10 +35,25 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from trace_db.bench import analysis, corpus, loadtest, paths, workload
+from trace_db.bench import analysis, corpus, loadtest, lock, paths, workload
 from trace_db.bench.adapters import get_adapter
 
-SCORECARD_SCHEMA = "trace-bench/scorecard/v2"
+SCORECARD_SCHEMA = "trace-bench/scorecard/v3"
+REPEATS = 5
+TRIALS = 10
+THREADS = 8
+# Percentiles are reported only with enough observations to mean anything.
+MIN_N_P95 = 20
+MIN_N_P99 = 1000
+# Scorecard paths (dotted, '*' = any key) that must not vary across repetitions.
+DETERMINISTIC = (
+    "footprint.*", "ingest.counts.*", "queries.*.instances", "queries.*.result_size.*", "queries.*.result_bytes.*",
+    "queries.*.io.*", "queries.*.read_amplification.*", "queries.*.read_amplification_vs_zstd.*",
+    "queries.*.store_fraction_read.*", "cost.*", "append.files_before", "append.files_after",
+    "fidelity.store.traces", "fidelity.store.exact", "fidelity.store.mismatched", "fidelity.source.*",
+    "fidelity.after_append.mismatched",
+    "append.q1_io_before.*", "append.q1_io_after.*", "append.io_after_append_by_class.*",
+)  # fmt: skip
 # S3 Standard, us-east-1 list prices (fixed inputs so cost is reproducible).
 PRICES = {"storage_gb_month": 0.023, "get_per_1k": 0.0004, "put_per_1k": 0.005}
 
@@ -56,12 +78,14 @@ def _pct(xs: list[float], p: float) -> float:
 
 
 def _dist(xs: list[float], digits: int = 3) -> dict[str, Any]:
-    """Distribution summary; p99 only with >= 1000 observations (else it is noise)."""
+    """Distribution summary; p95 only with >= MIN_N_P95 and p99 with >= MIN_N_P99 observations."""
     if not xs:
         return {"n": 0}
     out = {"n": len(xs), "mean": round(sum(xs) / len(xs), digits), "p50": round(_pct(xs, 0.5), digits),
-           "p95": round(_pct(xs, 0.95), digits), "max": round(max(xs), digits)}  # fmt: skip
-    if len(xs) >= 1000:
+           "max": round(max(xs), digits)}  # fmt: skip
+    if len(xs) >= MIN_N_P95:
+        out["p95"] = round(_pct(xs, 0.95), digits)
+    if len(xs) >= MIN_N_P99:
         out["p99"] = round(_pct(xs, 0.99), digits)
     return out
 
@@ -126,6 +150,23 @@ def _check(q: dict[str, Any], raw: Any, expected: dict[str, Any], bad: dict[str,
         bad[q["qid"]] = d
 
 
+def _diff_classes(adapter: Any, tier: str, manifest: dict[str, Any], mism: list[str],
+                  limit: int = 50) -> dict[str, int]:  # fmt: skip
+    """Classify up to ``limit`` fidelity mismatches with a structural OTLP diff."""
+    from trace_db.otlp import diff
+
+    if not mism or not hasattr(adapter, "reconstruct_doc"):
+        return {}
+    by_id = {t["trace_id"]: t for t in manifest["traces"]}
+    cdir = paths.corpus_dir(tier)
+    classes: dict[str, int] = defaultdict(int)
+    for tid in mism[:limit]:
+        got = adapter.reconstruct_doc(tier, tid)
+        for k, v in (diff(corpus.read_trace(cdir, by_id[tid]), got) if got else {"trace.missing": 1}).items():
+            classes[k] += v
+    return dict(classes)
+
+
 def _cost(store_bytes: int, traces: int, io_by_class: dict[str, dict[str, list[float]]],
           mix: dict[str, float]) -> dict[str, Any]:  # fmt: skip
     p = PRICES
@@ -176,22 +217,120 @@ def _headroom(fp: dict[str, Any], analysis_: dict[str, Any] | None, qreport: dic
     return rows
 
 
-def run(adapter_name: str, tier: str, *, trials: int = 10, threads: int = 8, fidelity: bool = True,
-        classes: list[str] | None = None, mixed: bool = True, append: bool = True) -> Path:  # fmt: skip
+def run(adapter_name: str, tier: str, *, repeats: int = REPEATS, trials: int = TRIALS, threads: int = THREADS,
+        fidelity: bool = True, classes: list[str] | None = None, mixed: bool = True, append: bool = True,
+        reingest: bool = True) -> Path:  # fmt: skip
+    """Run ``repeats`` independent repetitions (fresh ingest each) and write the aggregate scorecard."""
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    run_id = f"{stamp}_{paths.EXPERIMENT}"
+    out_dir = paths.RUNS / tier / adapter_name / run_id
+    out_dir.mkdir(parents=True)
+    analysis_ = analysis.load(tier)
+    if analysis_ is None or analysis_.get("schema") != analysis.SCHEMA:
+        print("[analysis] computing corpus characterization / shape / dedup / context ...")
+        analysis_ = analysis.analyze(tier)
+    reps: list[dict[str, Any]] = []
+    for i in range(repeats):
+        print(f"\n===== repetition {i + 1}/{repeats} =====")
+        if reingest or i > 0 or not (paths.store_dir(tier, adapter_name) / "_ingest.json").exists():
+            print("[ingest] rebuilding the store from the corpus ...")
+            ingest(adapter_name, tier)
+        rep_dir = out_dir / f"rep-{i + 1:02d}"
+        rep_dir.mkdir()
+        sc = _run_once(adapter_name, tier, rep_dir, analysis_, trials=trials, threads=threads, fidelity=fidelity,
+                       classes=classes, mixed=mixed, append=append)  # fmt: skip
+        sc["run_id"] = f"{run_id}/rep-{i + 1:02d}"
+        (rep_dir / "scorecard.json").write_text(json.dumps(sc, indent=1))
+        reps.append(sc)
+    scorecard = aggregate(reps)
+    scorecard["run_id"] = run_id
+    inputs = lock.check(tier, shards=bool(lock.load()["shards"]) and paths.RAW_EXGENTIC.exists())
+    scorecard["gates"]["inputs_locked"] = inputs
+    if inputs["status"] == "fail":
+        scorecard["valid"] = False
+    scorecard["manifest"]["lock"] = lock.load()["tiers"].get(tier)
+    scorecard["manifest"]["repeats"] = repeats
+    scorecard["manifest"]["command"] = " ".join(["trace-bench", *sys.argv[1:]]) if sys.argv[0].endswith(
+        "trace-bench") else None  # fmt: skip
+    (out_dir / "scorecard.json").write_text(json.dumps(scorecard, indent=1))
+    (out_dir / "summary.md").write_text(render(scorecard))
+    latest = paths.RUNS / tier / adapter_name / f"latest_{paths.EXPERIMENT}"
+    latest.unlink(missing_ok=True)
+    latest.symlink_to(out_dir.name)
+    print(render(scorecard))
+    print(f"\nwrote {out_dir}")
+    return out_dir
+
+
+# --------------------------------------------------------------------------- aggregate
+
+
+def _num(v: Any) -> bool:
+    return isinstance(v, int | float) and not isinstance(v, bool)
+
+
+def _median(xs: list[float]) -> float:
+    s = sorted(xs)
+    n = len(s)
+    return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2
+
+
+def _merge(vals: list[Any], path: str, spread: dict[str, Any]) -> Any:
+    """Per-leaf median across repetitions; record min/max/CV of leaves that vary."""
+    first = vals[0]
+    if isinstance(first, dict):
+        keys = [k for k in first if all(isinstance(v, dict) and k in v for v in vals)]
+        return {k: _merge([v[k] for v in vals], f"{path}.{k}" if path else k, spread) for k in keys}
+    if isinstance(first, list) and all(isinstance(v, list) and len(v) == len(first) for v in vals):
+        return [_merge([v[i] for v in vals], f"{path}[{i}]", spread) for i in range(len(first))]
+    if _num(first) and all(_num(v) for v in vals):
+        xs = [float(v) for v in vals]
+        med = _median(xs)
+        lo, hi = min(xs), max(xs)
+        if hi != lo:
+            mean = sum(xs) / len(xs)
+            sd = (sum((x - mean) ** 2 for x in xs) / max(1, len(xs) - 1)) ** 0.5
+            spread[path] = {"median": round(med, 4), "min": lo, "max": hi, "cv": round(sd / mean, 4) if mean else None}
+        return round(med, 4) if isinstance(med, float) and not med.is_integer() else (int(med) if all(
+            isinstance(v, int) for v in vals) else med)  # fmt: skip
+    return first
+
+
+def _matches(path: str, pattern: str) -> bool:
+    import re
+
+    rx = "^" + re.escape(pattern).replace(r"\*", r"[^.\[]+(\[\d+\])?") + r"(\..*|\[\d+\].*)?$"
+    return re.match(rx, path) is not None
+
+
+def aggregate(reps: list[dict[str, Any]]) -> dict[str, Any]:
+    spread: dict[str, Any] = {}
+    sc: dict[str, Any] = _merge(reps, "", spread)
+    nondet = sorted(p for p in spread if any(_matches(p, pat) for pat in DETERMINISTIC))
+    gates = sc["gates"]
+    for g in gates:
+        statuses = {r["gates"][g]["status"] for r in reps if g in r["gates"]}
+        gates[g]["status"] = "fail" if "fail" in statuses else next(iter(statuses))
+        gates[g]["per_repeat"] = [r["gates"].get(g, {}).get("status") for r in reps]
+    gates["determinism"] = {"status": "pass" if not nondet else "fail", "repeats": len(reps),
+                            "varying_deterministic_metrics": nondet[:20]}  # fmt: skip
+    sc["valid"] = all(r["valid"] for r in reps) and not nondet
+    sc["repeats"] = {"n": len(reps), "run_ids": [r["run_id"] for r in reps], "spread": spread,
+                     "note": "top-level values are per-leaf medians across repetitions; spread lists every "
+                             "metric that varied (min, max, coefficient of variation)"}  # fmt: skip
+    return sc
+
+
+def _run_once(adapter_name: str, tier: str, out_dir: Path, analysis_: dict[str, Any], *, trials: int, threads: int,
+              fidelity: bool, classes: list[str] | None, mixed: bool, append: bool) -> dict[str, Any]:  # fmt: skip
     adapter = get_adapter(adapter_name)
     manifest = corpus.load_manifest(tier)
     queries, expected = workload.load(tier)
     if classes:
         queries = [q for q in queries if q["class"] in classes]
     tot = manifest["totals"]
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    out_dir = paths.RUNS / tier / adapter_name / f"{stamp}_{paths.EXPERIMENT}"
-    out_dir.mkdir(parents=True)
+    stamp = out_dir.name
     log = print
-    analysis_ = analysis.load(tier)
-    if analysis_ is None:
-        log("[analysis] computing corpus shape / dedup / context headroom ...")
-        analysis_ = analysis.analyze(tier)
 
     # ---------------- gates: fidelity
     gates: dict[str, Any] = {}
@@ -202,13 +341,21 @@ def run(adapter_name: str, tier: str, *, trials: int = 10, threads: int = 8, fid
         t0 = time.perf_counter()
         for tid, dg in adapter.reconstruct(tier):
             got[tid] = dg
+        wall = time.perf_counter() - t0
         mism = sorted(t for t in want if got.get(t) != want[t])
         extra = sorted(set(got) - set(want))
-        gates["fidelity"] = {"status": "pass" if not mism and not extra else "fail", "traces": len(want),
-                             "mismatched": len(mism), "extra": len(extra), "examples": (mism + extra)[:5],
-                             "wall_s": round(time.perf_counter() - t0, 2)}  # fmt: skip
+        store_fid = {
+            "status": "pass" if not mism and not extra else "fail", "traces": len(want),
+            "exact": len(want) - len(mism), "exact_rate": round((len(want) - len(mism)) / max(1, len(want)), 6),
+            "mismatched": len(mism), "missing": sum(1 for t in mism if t not in got), "extra": len(extra),
+            "mismatch_classes": _diff_classes(adapter, tier, manifest, mism),
+            "examples": (mism + extra)[:5], "wall_s": round(wall, 2),
+            "traces_per_s": round(len(got) / wall, 1), "canonical_mb_per_s": round(tot["canonical_bytes"] / wall / 1e6, 1),
+        }  # fmt: skip
     else:
-        gates["fidelity"] = {"status": "skipped"}
+        store_fid = {"status": "skipped"}
+    gates["fidelity"] = {k: store_fid[k] for k in ("status", "traces", "mismatched") if k in store_fid}
+    gates["source_fidelity"] = {"status": manifest.get("source_fidelity", {}).get("status", "not_recorded")}
 
     # ---------------- footprint
     fp = adapter.footprint(tier)
@@ -239,6 +386,9 @@ def run(adapter_name: str, tier: str, *, trials: int = 10, threads: int = 8, fid
     log(f"[queries] accounting pass ({len(queries)} instances, fresh connection each) ...")
     io: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     amp: dict[str, list[float]] = defaultdict(list)
+    amp_z: dict[str, list[float]] = defaultdict(list)
+    frac: dict[str, list[float]] = defaultdict(list)
+    store_bytes = adapter.footprint(tier)["total_bytes"]
     for q in queries:
         conn = adapter.connect(tier, "accounting", threads)
         raw = conn.run(q)
@@ -250,10 +400,16 @@ def run(adapter_name: str, tier: str, *, trials: int = 10, threads: int = 8, fid
         rb = expected[q["qid"]].get("result_bytes", 0)
         if rb > 0 and counters.get("bytes_read"):
             amp[q["class"]].append(counters["bytes_read"] / rb)
+        rz = expected[q["qid"]].get("result_zstd_bytes", 0)
+        if rz > 0 and counters.get("bytes_read"):
+            amp_z[q["class"]].append(counters["bytes_read"] / rz)
+        if counters.get("bytes_read") is not None:
+            frac[q["class"]].append(counters["bytes_read"] / max(1, store_bytes))
         samples.append({"qid": q["qid"], "class": q["class"], "mode": "accounting", "result_bytes": rb, **counters})
 
     log(f"[queries] warm pass: 1 warmup + {trials} trials on one connection ...")
     warm: dict[str, list[float]] = defaultdict(list)
+    warm_by_q: dict[str, list[float]] = defaultdict(list)
     cpu: dict[str, list[float]] = defaultdict(list)
     conn = adapter.connect(tier, "warm", threads)
     for q in queries:
@@ -266,12 +422,13 @@ def run(adapter_name: str, tier: str, *, trials: int = 10, threads: int = 8, fid
             ms = (time.perf_counter() - t0) * 1e3
             cpu_ms = (_cpu_s() - c0) * 1e3
             warm[q["class"]].append(ms)
+            warm_by_q[q["qid"]].append(ms)
             cpu[q["class"]].append(cpu_ms)
             samples.append({"qid": q["qid"], "class": q["class"], "mode": "warm", "trial": trial,
                             "ms": round(ms, 3), "cpu_ms": round(cpu_ms, 3)})  # fmt: skip
     conn.close()
 
-    log("[queries] cold pass: fresh DuckDB instance per query (OS page cache may be warm) ...")
+    log("[queries] fresh-connection pass: new engine instance per query (OS page cache NOT dropped) ...")
     cold: dict[str, list[float]] = defaultdict(list)
     for q in queries:
         conn = adapter.connect(tier, "cold", threads)
@@ -280,7 +437,7 @@ def run(adapter_name: str, tier: str, *, trials: int = 10, threads: int = 8, fid
         ms = (time.perf_counter() - t0) * 1e3
         conn.close()
         cold[q["class"]].append(ms)
-        samples.append({"qid": q["qid"], "class": q["class"], "mode": "cold", "ms": round(ms, 3)})
+        samples.append({"qid": q["qid"], "class": q["class"], "mode": "fresh_conn", "ms": round(ms, 3)})
 
     qreport: dict[str, Any] = {}
     for c in workload.QUERY_CLASSES:
@@ -292,17 +449,24 @@ def run(adapter_name: str, tier: str, *, trials: int = 10, threads: int = 8, fid
             "instances": len(by_class[c]),
             "result_size": _dist([float(s) for s in sizes], 1),
             "result_bytes": _dist([float(b) for b in rbytes], 1),
-            "warm_ms": _dist(warm[c]),
-            "cold_ms": _dist(cold[c]),
+            # percentiles across instances of each instance's median over trials (n = instances, so a
+            # class with few instances gets no p95: repeated trials are not independent samples)
+            "warm_ms": _dist([_median(warm_by_q[q["qid"]]) for q in by_class[c] if warm_by_q[q["qid"]]]),
+            "warm_ms_trial_spread": _dist(
+                [max(v) / min(v) for q in by_class[c] if (v := warm_by_q[q["qid"]]) and min(v) > 0], 2
+            ),
+            "fresh_conn_ms": _dist(cold[c]),
             "cpu_ms_per_query": _dist(cpu[c]),
             "io": {k: _dist(v, 1) for k, v in io[c].items()},
             "read_amplification": _dist(amp[c], 1),
+            "read_amplification_vs_zstd": _dist(amp_z[c], 1),
+            "store_fraction_read": _dist(frac[c], 4),
         }
 
     # ---------------- load experiments
     mixed_report: dict[str, Any] = {"status": "skipped"}
     if mixed:
-        log(f"[mixed] closed-loop concurrency {loadtest.LEVELS} x {loadtest.OPS_PER_LEVEL} ops ...")
+        log(f"[mixed] closed-loop concurrency {loadtest.LEVELS} (until SLO breach) x {loadtest.OPS_PER_LEVEL} ops ...")
         mixed_report = loadtest.mixed(
             adapter, tier, queries, expected, threads=threads, levels=loadtest.LEVELS, ops=loadtest.OPS_PER_LEVEL
         )
@@ -326,11 +490,13 @@ def run(adapter_name: str, tier: str, *, trials: int = 10, threads: int = 8, fid
     if mixed:
         gates["parity_under_concurrency"] = {
             "status": "pass" if mixed_report["parity_mismatches"] == 0 else "fail",
-            "ops": loadtest.OPS_PER_LEVEL * len(loadtest.LEVELS), "mismatched": mixed_report["parity_mismatches"],
+            "ops": mixed_report["ops_total"], "mismatched": mixed_report["parity_mismatches"],
         }  # fmt: skip
     if append:
         pa_ = append_report["parity_after_append"]
         gates["parity_after_append"] = {"status": "pass" if pa_["mismatched"] == 0 else "fail", **pa_}
+        fa = append_report["fidelity_after_append"]
+        gates["fidelity_after_append"] = {"status": "pass" if fa["mismatched"] == 0 else "fail", **fa}
         gates["visibility"] = {
             "status": "pass" if append_report["not_visible_within_timeout"] == 0 else "fail",
             "batches": len(append_report["batches"]),
@@ -341,22 +507,33 @@ def run(adapter_name: str, tier: str, *, trials: int = 10, threads: int = 8, fid
 
     cost = _cost(fp["total_bytes"], tot["traces"], io, loadtest.MIX)
     qfile = paths.workload_dir(tier) / "queries.json"
-    required = ("fidelity", "parity", "parity_under_concurrency", "parity_after_append", "visibility")
+    required = ("fidelity", "source_fidelity", "parity", "parity_under_concurrency", "parity_after_append",
+                "fidelity_after_append", "visibility")  # fmt: skip
     scorecard = {
         "schema": SCORECARD_SCHEMA,
         "adapter": adapter_name,
         "description": adapter.description,
         "experiment": paths.EXPERIMENT,
         "tier": tier,
-        "run_id": f"{stamp}_{paths.EXPERIMENT}",
-        "valid": all(gates[g]["status"] in ("pass", "skipped") for g in required if g in gates),
+        "run_id": stamp,
+        # valid only if every required gate passed; skipped or not-applicable gates make a run partial
+        "valid": all(gates.get(g, {}).get("status") in ("pass", "not_applicable") for g in required)
+        and (append and mixed and fidelity),
         "gates": gates,
+        "fidelity": {
+            "source": manifest.get("source_fidelity", {"status": "not_recorded"}),
+            "store": store_fid,
+            "after_append": append_report.get("fidelity_after_append", {"status": "skipped"}),
+            "point_reconstruct": "see queries.Q7_reconstruct (lossless single-trace reconstruction: parity, I/O, latency)",
+        },
         "footprint": footprint,
         "ingest": ingest_stats,
         "queries": qreport,
         "mixed": mixed_report,
         "append": append_report,
         "cost": cost,
+        "corpus": analysis_.get("corpus"),
+        "token_calibration": analysis_.get("token_calibration"),
         "shape": analysis_["shape"],
         "dedup": analysis_["dedup"],
         "context": analysis_["context"],
@@ -374,7 +551,7 @@ def run(adapter_name: str, tier: str, *, trials: int = 10, threads: int = 8, fid
             "trials": trials,
             "cache_modes": {
                 "warm": "one connection, 1 unmeasured warmup pass; engine caches on (DuckDB external file cache)",
-                "cold": "new in-process DuckDB instance per query; OS page cache NOT dropped",
+                "fresh_conn": "new in-process DuckDB instance per query; OS page cache NOT dropped (not a cold read)",
                 "accounting": "new instance per query, 1 thread, external file cache off, "
                 "reads via counting fsspec layer",
             },
@@ -383,17 +560,10 @@ def run(adapter_name: str, tier: str, *, trials: int = 10, threads: int = 8, fid
             "git": _git(),
         },
     }
-    (out_dir / "scorecard.json").write_text(json.dumps(scorecard, indent=1))
     with open(out_dir / "samples.jsonl", "w") as fh:
         for s in samples:
             fh.write(json.dumps(s) + "\n")
-    (out_dir / "summary.md").write_text(render(scorecard))
-    latest = paths.RUNS / tier / adapter_name / f"latest_{paths.EXPERIMENT}"
-    latest.unlink(missing_ok=True)
-    latest.symlink_to(out_dir.name)
-    log(render(scorecard))
-    log(f"\nwrote {out_dir}")
-    return out_dir
+    return scorecard
 
 
 def _mb(b: float) -> str:
@@ -423,7 +593,7 @@ def render(sc: dict[str, Any]) -> str:
         f" · peak RSS {_g(ing, 'peak_rss_mb')} MB",
         "",
         "## Queries (single client)",
-        "| class | n | warm p50/p95/p99 ms | cold p50/p95 | CPU ms p50 | bytes read p50/p95 | read amp p50 "
+        "| class | n | warm p50/p95/p99 ms | fresh-conn p50/p95 | CPU ms p50 | bytes read p50/p95 | read amp p50 "
         "| read calls p50 | files p50 |",
         "|---|---|---|---|---|---|---|---|---|",
     ]
@@ -432,7 +602,7 @@ def render(sc: dict[str, Any]) -> str:
         br = io.get("bytes_read", {})
         lines.append(
             f"| {c} | {r['instances']} | {_g(w, 'p50')} / {_g(w, 'p95')} / {_g(w, 'p99')}"
-            f" | {_g(r['cold_ms'], 'p50')} / {_g(r['cold_ms'], 'p95')} | {_g(r['cpu_ms_per_query'], 'p50')}"
+            f" | {_g(r['fresh_conn_ms'], 'p50')} / {_g(r['fresh_conn_ms'], 'p95')} | {_g(r['cpu_ms_per_query'], 'p50')}"
             f" | {_mb(br.get('p50', 0))} / {_mb(br.get('p95', 0))} | {_g(r['read_amplification'], 'p50')}x"
             f" | {_g(io.get('read_calls', {}), 'p50')} | {_g(io.get('files_opened', {}), 'p50')} |"
         )

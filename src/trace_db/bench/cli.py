@@ -38,12 +38,17 @@ def main(argv: list[str] | None = None) -> None:
     r = sub.add_parser("run", help="gates + metrics -> runs/<tier>/<adapter>/<stamp>/scorecard.json")
     r.add_argument("--tier", default="dev")
     r.add_argument("--adapter", default="parquet_spans")
-    r.add_argument("--trials", type=int, default=10)
+    r.add_argument("--repeats", type=int, default=None, help="independent repetitions, fresh ingest each (default 5)")
+    r.add_argument("--trials", type=int, default=None, help="warm trials per repetition (default 10)")
     r.add_argument("--no-mixed", action="store_true", help="skip the concurrent mixed workload")
     r.add_argument("--no-append", action="store_true", help="skip the append/freshness experiment")
-    r.add_argument("--threads", type=int, default=8)
+    r.add_argument("--threads", type=int, default=None, help="engine threads per query (default 8)")
     r.add_argument("--skip-fidelity", action="store_true")
     r.add_argument("--classes", nargs="*")
+    lk = sub.add_parser("lock", help="record the tier's input digests (shards, corpus, workload) in bench.lock.json")
+    lk.add_argument("--tier", default="dev")
+    vf = sub.add_parser("verify", help="check the tier's inputs against bench.lock.json")
+    vf.add_argument("--tier", default="dev")
     a = sub.add_parser("all", help="corpus -> workload -> ingest -> run")
     a.add_argument("--tier", default="dev")
     a.add_argument("--adapter", default="parquet_spans")
@@ -75,9 +80,22 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "run":
         from trace_db.bench import runner
 
-        runner.run(args.adapter, args.tier, trials=args.trials, threads=args.threads,
+        runner.run(args.adapter, args.tier, repeats=args.repeats or runner.REPEATS,
+                   trials=args.trials or runner.TRIALS, threads=args.threads or runner.THREADS,
                    fidelity=not args.skip_fidelity, classes=args.classes, mixed=not args.no_mixed,
                    append=not args.no_append)  # fmt: skip
+    elif args.cmd in ("lock", "verify"):
+        import json
+
+        from trace_db.bench import lock
+
+        if args.cmd == "lock":
+            lock.write(args.tier)
+            print(f"locked tier {args.tier} in {lock.LOCK_FILE}")
+        res = lock.check(args.tier, shards=True)
+        print(json.dumps(res, indent=1))
+        if res["status"] != "pass":
+            raise SystemExit(1)
     elif args.cmd == "all":
         from trace_db.bench import analysis, corpus, runner, workload
 

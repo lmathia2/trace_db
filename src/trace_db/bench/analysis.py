@@ -8,6 +8,10 @@ shape     calls per trace, retries, how each LLM call's input relates to earlier
           rewrites history, e.g. compaction), fork count.
 dedup     payload bytes raw vs. exact-value dedup vs. message-level dedup (per trace and
           global), each also zstd-compressed: the floor for payload storage.
+corpus    per-benchmark characterization (runs, spans, calls, bytes, success, models,
+          harnesses, time span) so a report can describe its data exactly.
+calib     the token estimate (UTF-8 bytes / 4) checked against provider-reported
+          ``gen_ai.usage.input_tokens`` / ``output_tokens`` on every LLM call.
 context   for structural diagnostic questions with gold evidence derived from the trace
           itself, how much of the evidence survives a token budget under different
           context representations (raw head / raw tail / skinny timeline), versus the
@@ -27,8 +31,9 @@ import zstandard
 
 from trace_db.bench import corpus, paths
 from trace_db.bench.semconv import PAYLOAD_KEYS, promoted_value, score_outcome
-from trace_db.otlp import attrs_index, iter_spans
+from trace_db.otlp import attrs_index, from_any, iter_spans, unix_nano_to_day
 
+SCHEMA = "trace-bench/analysis/v2"
 ZSTD_LEVEL = 3
 BYTES_PER_TOKEN = 4  # estimate; see TOKENIZER
 TOKENIZER = "utf8_bytes/4 estimate"
@@ -239,12 +244,52 @@ def _context(spans: list[dict[str, Any]], aidx: list[dict[str, Any]]) -> dict[st
     }
 
 
+def _meta(doc: dict[str, Any], spans: list[dict[str, Any]], aidx: list[dict[str, Any]]) -> dict[str, Any]:
+    """Run-level facts for corpus characterization (from resource attributes and spans)."""
+    res: dict[str, Any] = {}
+    for rs in doc.get("resourceSpans", []):
+        for kv in (rs.get("resource") or {}).get("attributes") or []:
+            res.setdefault(kv["key"], from_any(kv.get("value", {})))
+    models = sorted({m for a in aidx if isinstance(m := promoted_value(a, "gen_ai.request.model"), str)})
+    starts = [int(s["startTimeUnixNano"]) for s in spans]
+    ends = [int(s.get("endTimeUnixNano") or s["startTimeUnixNano"]) for s in spans]
+    return {
+        "benchmark": str(res.get("exgentic.row.benchmark")),
+        "harness": str(res.get("exgentic.row.harness")),
+        "success": res.get("exgentic.row.success"),
+        "models": models,
+        "n_spans": len(spans),
+        "day": unix_nano_to_day(min(starts)) if starts else None,
+        "duration_s": (max(ends) - min(starts)) / 1e9 if starts else 0.0,
+    }
+
+
+def _calib(aidx: list[dict[str, Any]]) -> list[tuple[str, int, int, int, int]]:
+    """Per LLM call: (model, input bytes, reported input tokens, output bytes, reported output tokens).
+
+    Input bytes count every field the provider tokenizes as input here: messages, system
+    instructions and tool definitions."""
+    out = []
+    for a in aidx:
+        if promoted_value(a, "gen_ai.operation.name") != "chat":
+            continue
+        tin, tout = promoted_value(a, "gen_ai.usage.input_tokens"), promoted_value(a, "gen_ai.usage.output_tokens")
+        bin_ = sum(len(v.encode()) for k in ("gen_ai.input.messages", "gen_ai.system_instructions",
+                                              "gen_ai.tool.definitions")
+                   if isinstance(v := promoted_value(a, k), str))  # fmt: skip
+        out_v = promoted_value(a, "gen_ai.output.messages")
+        bout = len(out_v.encode()) if isinstance(out_v, str) else 0
+        model = promoted_value(a, "gen_ai.request.model") or "unknown"
+        out.append((model, bin_, tin if isinstance(tin, int) else 0, bout, tout if isinstance(tout, int) else 0))
+    return out
+
+
 def _trace(doc: dict[str, Any]) -> dict[str, Any]:
     spans = [s for _, _, s in iter_spans(doc)]
     spans.sort(key=lambda s: (int(s["startTimeUnixNano"]), s["spanId"]))
     aidx = [attrs_index(s.get("attributes")) for s in spans]
-    return {"trace_id": spans[0]["traceId"] if spans else "", **_shape_and_dedup(spans, aidx),
-            **_context(spans, aidx)}  # fmt: skip
+    return {"trace_id": spans[0]["traceId"] if spans else "", "meta": _meta(doc, spans, aidx),
+            "calib": _calib(aidx), **_shape_and_dedup(spans, aidx), **_context(spans, aidx)}  # fmt: skip
 
 
 def _file(path: str) -> dict[str, Any]:
@@ -278,6 +323,58 @@ def _dist(xs: list[float]) -> dict[str, float]:
         return {"n": 0}
     return {"n": len(xs), "mean": round(sum(xs) / len(xs), 2), "p50": _pct(xs, 0.5), "p90": _pct(xs, 0.9),
             "p99": _pct(xs, 0.99), "max": max(xs)}  # fmt: skip
+
+
+def _corpus(traces: list[dict[str, Any]]) -> dict[str, Any]:
+    by: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for t in traces:
+        by[t["meta"]["benchmark"]].append(t)
+
+    def summarize(ts: list[dict[str, Any]]) -> dict[str, Any]:
+        succ = [t["meta"]["success"] for t in ts if isinstance(t["meta"]["success"], bool)]
+        models: dict[str, int] = defaultdict(int)
+        harness: dict[str, int] = defaultdict(int)
+        for t in ts:
+            harness[t["meta"]["harness"]] += 1
+            for m in t["meta"]["models"]:
+                models[m] += 1
+        return {
+            "runs": len(ts),
+            "spans": sum(t["meta"]["n_spans"] for t in ts),
+            "spans_per_run": _dist([t["meta"]["n_spans"] for t in ts]),
+            "chat_calls_per_run": _dist([t["n_chat"] for t in ts]),
+            "tool_calls_per_run": _dist([t["n_tool"] for t in ts]),
+            "raw_mb_per_run": _dist([round(t["raw_bytes"] / 1e6, 3) for t in ts]),
+            "duration_s": _dist([round(t["meta"]["duration_s"], 1) for t in ts]),
+            "success_rate": round(sum(succ) / len(succ), 4) if succ else None,
+            "harnesses": dict(sorted(harness.items(), key=lambda kv: -kv[1])),
+            "models": dict(sorted(models.items(), key=lambda kv: -kv[1])),
+        }
+
+    days = sorted(d for t in traces if (d := t["meta"]["day"]))
+    return {"overall": summarize(traces), "by_benchmark": {b: summarize(ts) for b, ts in sorted(by.items())},
+            "days": {"first": days[0] if days else None, "last": days[-1] if days else None,
+                     "distinct": len(set(days))}}  # fmt: skip
+
+
+def _calibration(traces: list[dict[str, Any]]) -> dict[str, Any]:
+    """Bytes per provider-reported token; the estimate assumes BYTES_PER_TOKEN."""
+    calls = [c for t in traces for c in t["calib"]]
+    res: dict[str, Any] = {"assumed_bytes_per_token": BYTES_PER_TOKEN}
+    for side, bi, ti in (("input", 1, 2), ("output", 3, 4)):
+        ok = [c for c in calls if c[ti] > 0 and c[bi] > 0]
+        by_model: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        for c in ok:
+            by_model[c[0]].append((c[bi], c[ti]))
+        res[side] = {
+            "calls_with_usage": len(ok),
+            "calls_total": len(calls),
+            "bytes_per_token": _dist([round(c[bi] / c[ti], 3) for c in ok]),
+            "aggregate_bytes_per_token": round(sum(c[bi] for c in ok) / max(1, sum(c[ti] for c in ok)), 3),
+            "by_model": {m: {"calls": len(v), "aggregate_bytes_per_token": round(sum(b for b, _ in v) / sum(t for _, t in v), 3)}
+                         for m, v in sorted(by_model.items(), key=lambda kv: -len(kv[1]))[:10]},
+        }  # fmt: skip
+    return res
 
 
 def analyze(tier: str, workers: int | None = None) -> dict[str, Any]:
@@ -350,7 +447,15 @@ def analyze(tier: str, workers: int | None = None) -> dict[str, Any]:
                     "complete_rate": round(sum(1 for r in rows if r[0] == r[1]) / len(rows), 4),
                     "traces": len(rows),
                 }
-    out = {"schema": "trace-bench/analysis/v1", "tier": tier, "shape": shape, "dedup": dedup, "context": context}
+    out = {
+        "schema": SCHEMA,
+        "tier": tier,
+        "corpus": _corpus(traces),
+        "token_calibration": _calibration(traces),
+        "shape": shape,
+        "dedup": dedup,
+        "context": context,
+    }
     wdir = paths.workload_dir(tier)
     wdir.mkdir(parents=True, exist_ok=True)
     (wdir / "analysis.json").write_text(json.dumps(out, indent=1))

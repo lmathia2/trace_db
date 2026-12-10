@@ -236,3 +236,69 @@ def iter_spans(doc: dict[str, Any]) -> Any:
             scope = ss.get("scope") or {}
             for s in ss.get("spans", []):
                 yield rattrs, scope, s
+
+
+def diff(want: dict[str, Any], got: dict[str, Any]) -> dict[str, int]:
+    """Classify how ``got`` fails to reproduce ``want`` (both OTLP trace documents).
+
+    Returns counts per difference class; empty means the two are canonically equal. Classes:
+    span.missing / span.extra, span.<field> (name, kind, times, parent, status, trace id),
+    attr.missing / attr.extra / attr.type (AnyValue kind changed) / attr.value, the same for
+    resource.* and event.*, and links / dropped counts. Used to explain fidelity failures.
+    """
+    out: dict[str, int] = {}
+
+    def bump(k: str, n: int = 1) -> None:
+        out[k] = out.get(k, 0) + n
+
+    def attrs(prefix: str, a: list[KeyValue] | None, b: list[KeyValue] | None) -> None:
+        ia, ib = attrs_index(a), attrs_index(b)
+        if ia.keys() - ib.keys():
+            bump(f"{prefix}.missing", len(ia.keys() - ib.keys()))
+        if ib.keys() - ia.keys():
+            bump(f"{prefix}.extra", len(ib.keys() - ia.keys()))
+        for k in ia.keys() & ib.keys():
+            va, vb = ia[k], ib[k]
+            if va != vb:
+                bump(f"{prefix}.type" if next(iter(va), None) != next(iter(vb), None) else f"{prefix}.value")
+
+    def spans(doc: dict[str, Any]) -> dict[str, tuple[Any, dict[str, Any]]]:
+        return {s["spanId"]: (r, s) for r, _scope, s in iter_spans(canonicalize(doc))}
+
+    sa, sb = spans(want), spans(got)
+    if sa.keys() - sb.keys():
+        bump("span.missing", len(sa.keys() - sb.keys()))
+    if sb.keys() - sa.keys():
+        bump("span.extra", len(sb.keys() - sa.keys()))
+    for sid in sa.keys() & sb.keys():
+        (ra, a), (rb, b) = sa[sid], sb[sid]
+        for f in (
+            "traceId",
+            "parentSpanId",
+            "name",
+            "kind",
+            "startTimeUnixNano",
+            "endTimeUnixNano",
+            "status",
+            "traceState",
+            "flags",
+            "droppedAttributesCount",
+            "droppedEventsCount",
+            "droppedLinksCount",
+        ):
+            if a.get(f) != b.get(f):
+                bump(f"span.{f}")
+        attrs("attr", a.get("attributes"), b.get("attributes"))
+        attrs("resource", ra, rb)
+        ea, eb = a.get("events") or [], b.get("events") or []
+        if len(ea) != len(eb):
+            bump("event.count")
+        for x, y in zip(ea, eb, strict=False):
+            if x.get("name") != y.get("name") or x.get("timeUnixNano") != y.get("timeUnixNano"):
+                bump("event.header")
+            attrs("event.attr", x.get("attributes"), y.get("attributes"))
+        if (a.get("links") or []) != (b.get("links") or []):
+            bump("span.links")
+    if not out and canonical_bytes(want) != canonical_bytes(got):
+        bump("other")  # scope or structure outside spans
+    return out

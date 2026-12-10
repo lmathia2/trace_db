@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -67,9 +68,12 @@ def test_end_to_end_scorecard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     workload.build("t", n=8)
     analysis.analyze("t")
     runner.ingest("parquet_spans", "t")
-    out = runner.run("parquet_spans", "t", trials=1, threads=2)
+    out = runner.run("parquet_spans", "t", repeats=2, trials=1, threads=2)
     sc = json.loads((out / "scorecard.json").read_text())
     assert sc["valid"], sc["gates"]
+    assert sc["gates"]["determinism"]["status"] == "pass", sc["gates"]["determinism"]
+    assert sc["repeats"]["n"] == 2 and (out / "rep-02" / "scorecard.json").exists()
+    assert sc["corpus"]["overall"]["runs"] == 20 and sc["token_calibration"]["input"]["calls_total"] > 0
     assert sc["gates"]["fidelity"]["traces"] == 20
     for g in ("parity_under_concurrency", "parity_after_append", "visibility"):
         assert sc["gates"][g]["status"] == "pass", (g, sc["gates"][g])
@@ -107,3 +111,21 @@ def test_counting_fs_is_correct_under_threads(tmp_path: Path) -> None:
         assert con.sql(sql.format(f"counted://{f}")).fetchall() == want
         snaps.append(fs.snapshot()["bytes_read"])
     assert snaps[0] > 0 and len(set(snaps)) == 1
+
+
+def test_aggregate_medians_and_determinism_gate() -> None:
+    def sc(ms: float, bytes_read: int) -> dict[str, Any]:
+        return {
+            "valid": True,
+            "run_id": "r",
+            "gates": {"parity": {"status": "pass"}},
+            "queries": {"Q1": {"warm_ms": {"p50": ms}, "io": {"bytes_read": {"p50": bytes_read}}}},
+        }
+
+    ok = runner.aggregate([sc(1.0, 10), sc(3.0, 10), sc(2.0, 10)])
+    assert ok["queries"]["Q1"]["warm_ms"]["p50"] == 2.0
+    assert ok["repeats"]["spread"]["queries.Q1.warm_ms.p50"]["min"] == 1.0
+    assert ok["gates"]["determinism"]["status"] == "pass" and ok["valid"]
+    bad = runner.aggregate([sc(1.0, 10), sc(1.0, 11)])
+    assert bad["gates"]["determinism"]["status"] == "fail" and not bad["valid"]
+    assert bad["gates"]["determinism"]["varying_deterministic_metrics"] == ["queries.Q1.io.bytes_read.p50"]

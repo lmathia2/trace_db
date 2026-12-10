@@ -29,7 +29,10 @@ from trace_db.bench import corpus, paths, workload
 from trace_db.bench.adapters import get_adapter
 
 MIX = {"Q1_trace_open": 0.70, "Q3_filter": 0.15, "Q4_text_search": 0.10, "Q6_cohort": 0.05}
-LEVELS = (1, 2, 4, 8, 16)
+# Worker counts double from 1 until the SLO is breached (so max-QPS-at-SLO is not censored by the
+# sweep's top level), capped at MAX_WORKERS.
+MAX_WORKERS = 64
+LEVELS = tuple(2**i for i in range(MAX_WORKERS.bit_length()))
 SLO_P95_MS = 50.0
 OPS_PER_LEVEL = 1000
 APPEND_HELD_OUT = 100
@@ -83,6 +86,7 @@ def mixed(adapter: Any, tier: str, queries: list[dict[str, Any]], expected: dict
 
     report: dict[str, Any] = {"mix": mix, "slo_p95_ms": SLO_P95_MS, "ops_per_level": ops, "levels": {}}
     mismatches = 0
+    total_ops = 0
     for n in levels:
         rng = random.Random(f"{seed}:{n}")
         tasks = [rng.choice(by_class[c]) for c in rng.choices(classes, weights, k=ops)]
@@ -96,9 +100,15 @@ def mixed(adapter: Any, tier: str, queries: list[dict[str, Any]], expected: dict
         per_class = {c: _lat([ms for k, ms, _ in results if k == c]) for c in classes}
         report["levels"][str(n)] = {"workers": n, "qps": round(ops / wall, 1), "latency_ms": _lat(lat),
                                     "per_class_ms": per_class}  # fmt: skip
+        total_ops += ops
+        if report["levels"][str(n)]["latency_ms"]["p95"] > SLO_P95_MS:
+            break  # SLO breached: higher levels only add queueing
     base.close()
     ok_levels = [v for v in report["levels"].values() if v["latency_ms"]["p95"] <= SLO_P95_MS]
     report["max_qps_at_slo"] = max((v["qps"] for v in ok_levels), default=0.0)
+    report["slo_breached"] = len(ok_levels) < len(report["levels"])
+    report["censored"] = not report["slo_breached"]  # sweep hit MAX_WORKERS without breaching the SLO
+    report["ops_total"] = total_ops
     report["parity_mismatches"] = mismatches
     report["note"] = (f"closed loop; DuckDB threads={threads} per query; service latency (excludes queue wait); "
                       "cursors share one warm database")  # fmt: skip
@@ -185,6 +195,9 @@ def append_freshness(adapter_name: str, tier: str, queries: list[dict[str, Any]]
     reader.join(timeout=10)
 
     io_after, _ = _io_pass(adapter, tier, probe, expected)
+    want = {t["trace_id"]: t["sha256"] for t in manifest["traces"]}
+    got = dict(adapter.reconstruct(tier))
+    fid_bad = sorted(t for t in want if got.get(t) != want[t])
     full_io, bad = _io_pass(adapter, tier, queries, expected)
     commit = [b["commit_ms"] for b in batches]
     visible = [b["visible_ms"] for b in batches if b["visible_ms"] is not None]
@@ -202,5 +215,11 @@ def append_freshness(adapter_name: str, tier: str, queries: list[dict[str, Any]]
         "q1_io_before": io_before.get("Q1_trace_open", {}),
         "q1_io_after": io_after.get("Q1_trace_open", {}),
         "parity_after_append": {"instances": len(queries), "mismatched": bad},
+        "fidelity_after_append": {
+            "traces": len(want),
+            "mismatched": len(fid_bad),
+            "extra": len(set(got) - set(want)),
+            "examples": fid_bad[:5],
+        },
         "io_after_append_by_class": full_io,
     }

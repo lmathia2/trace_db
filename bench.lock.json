@@ -1,0 +1,42 @@
+{
+ "schema": "trace-bench/lock/v1",
+ "shards": {
+  "0000.parquet": "a6db92f92d2fba1e379bf751ce5d11f2a159ee5397c214a8e2361e81f02f859a",
+  "0001.parquet": "b7767c31765fdb0e96de3eeeee6d8fd65cf3225564079314f432da441fc9c72b",
+  "0002.parquet": "6b9f482b0390ef6cca6de2d5c08cfff8d38bd1a6267c8573accac701fcac84a3",
+  "0003.parquet": "bfcdbddba4f54dcf9065bf2b0d6921a5622bc0d4ee40aba0d239974757d2fc07",
+  "0004.parquet": "7f71bf3834f8b02af7f88851eb345ef1c89e67a031572a56012059739460a480",
+  "0005.parquet": "8c17536722567eec0d4e1ccce312cf745d4c7a3d8b871d4a5327043d98787669",
+  "0006.parquet": "dbb30687d869358335dd8ff055a9d3f8c889ddad47445abb583100518639c9cc",
+  "0007.parquet": "283450291c2b7b2220f2d0bcfcd8cae6f3dd74a5c28b98e8cdd3493290abecb7",
+  "0008.parquet": "1c3d9f206119ba683c4b8d52001688183ee689837ecfe4cea2f1d1d1e3123053"
+ },
+ "tiers": {
+  "dev": {
+   "corpus": {
+    "canonical_bytes": 176854377,
+    "digest": "43f0c87e4197b79d66f8efc0766871fb37e88c7691fcc77b7ad0a7763d308ebb",
+    "seed": 0,
+    "spans": 3091,
+    "traces": 60
+   },
+   "workload": {
+    "expected_sha256": "9eb992d7ff62203a2b7028dceecd1d8305d72cf895d1b92949d053f90b86147d",
+    "queries_sha256": "f0c7f84efdc89af607d22d92cd0306c048c0d4df8ce8a2f1ecc87757c6c31369"
+   }
+  },
+  "s1k": {
+   "corpus": {
+    "canonical_bytes": 5204982246,
+    "digest": "90da6f4babffee66b192e581396361d51483c546d29c191e255a495a36a57ad5",
+    "seed": 0,
+    "spans": 57285,
+    "traces": 998
+   },
+   "workload": {
+    "expected_sha256": "4cbb1dccc68ab6ee6f4668994b9463761b4bd1b3b68c972ea3f66b1e8d092f38",
+    "queries_sha256": "0c36fca6f9e2a33d92ecceaa8a4a7ca7b0d045949ea59ab9dcb0da9c89e6e0b9"
+   }
+  }
+ }
+}

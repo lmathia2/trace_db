@@ -26,7 +26,7 @@ import pyarrow.parquet as pq
 import zstandard
 
 from trace_db.bench import paths
-from trace_db.bench.sources.exgentic import row_to_otlp
+from trace_db.bench.sources.exgentic import SOURCE_NORMALIZATIONS, row_to_otlp, source_diff
 from trace_db.otlp import canonical_bytes, canonicalize, iter_spans, unix_nano_to_day
 
 SOURCE_REPO = "Exgentic/traces-v2"
@@ -121,7 +121,9 @@ def _convert_group(args: tuple[str, int, list[tuple[int, str]], str]) -> list[di
             out.append({"session_id": row["session_id"], "skipped": "no_spans"})
             continue
         doc = row_to_otlp(row)
+        sdiff = source_diff(row, doc)  # the OTLP document must reproduce the source row
         meta = stage_doc(doc, Path(staging), cctx)
+        meta["source_diff"] = sdiff
         if "skipped" in meta:
             meta["session_id"] = row["session_id"]
         else:
@@ -130,10 +132,38 @@ def _convert_group(args: tuple[str, int, list[tuple[int, str]], str]) -> list[di
     return out
 
 
+def _source_fidelity(metas: list[dict[str, Any]], skipped: list[dict[str, Any]]) -> dict[str, Any]:
+    """Source row -> OTLP round trip over every selected row (see sources.exgentic.source_diff)."""
+    checked = [m for m in metas if "source_diff" in m]
+    classes: Counter[str] = Counter()
+    for m in checked:
+        classes.update(m["source_diff"])
+    bad = [m for m in checked if m["source_diff"]]
+    for m in metas:
+        m.pop("source_diff", None)
+    if not checked:
+        return {"status": "not_applicable", "note": "corpus not built from source rows"}
+    return {
+        "status": "pass" if not bad else "fail",
+        "rows_selected": len(metas),
+        "rows_checked": len(checked),
+        "rows_exact": len(checked) - len(bad),
+        "exact_rate": round((len(checked) - len(bad)) / len(checked), 6),
+        "rows_not_representable": len(skipped),
+        "not_representable_reasons": dict(Counter(m["skipped"] for m in skipped)),
+        "mismatch_classes": dict(classes.most_common()),
+        "examples": [m.get("session_id") for m in bad[:5]],
+        "normalizations": list(SOURCE_NORMALIZATIONS),
+    }
+
+
 def build(tier: str, seed: int = 0, workers: int | None = None) -> Path:
     raw_dir = paths.RAW_EXGENTIC
     if not any(raw_dir.glob("*.parquet")):
         raise SystemExit(f"no source shards in {raw_dir}; run `trace-bench fetch` first")
+    from trace_db.bench import lock
+
+    lock.check_shards()
     out_dir = paths.corpus_dir(tier)
     if out_dir.exists():
         shutil.rmtree(out_dir)
@@ -174,6 +204,7 @@ def assemble(out_dir: Path, metas: list[dict[str, Any]], *, tier: str, seed: int
     """Concatenate staged frames into day files ordered by (day, trace_id) and write the manifest."""
     staging = out_dir / "_staging"
     skipped = [m for m in metas if "skipped" in m]
+    source_fidelity = _source_fidelity(metas, skipped)
     traces = sorted((m for m in metas if "skipped" not in m), key=lambda m: (m["day"], m["trace_id"]))
     if len({t["trace_id"] for t in traces}) != len(traces):
         raise RuntimeError("duplicate trace_id across sessions")
@@ -219,6 +250,7 @@ def assemble(out_dir: Path, metas: list[dict[str, Any]], *, tier: str, seed: int
             "otlp_zstd_bytes": sum(t["length"] for t in traces),
             "files": len({t["file"] for t in traces}),
         },
+        "source_fidelity": source_fidelity,
         "traces": traces,
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=1))
