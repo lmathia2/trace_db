@@ -1,0 +1,45 @@
+[project]
+name = "trace-db"
+version = "0.1.0"
+description = "Trace-native store for agent trajectories built from basic primitives: Lance on S3, DuckDB, and a dependency-free core."
+readme = "README.md"
+requires-python = ">=3.12"
+# The core library must stay free of third-party runtime dependencies.
+# Engine bindings live in optional extras.
+dependencies = []
+
+[project.optional-dependencies]
+lance = ["pylance", "lancedb", "pyarrow"]
+duckdb = ["duckdb", "pyarrow"]
+parquet = ["pyarrow"]
+bench = ["trace-db[lance,duckdb]", "huggingface-hub"]
+all = ["trace-db[lance,duckdb,bench]"]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.8", "mypy>=1.13"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/trace_db"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "engines: needs the lance/duckdb extras installed",
+    "s3: needs the local S3-compatible endpoint running",
+]
+
+[tool.mypy]
+strict = true
+packages = ["trace_db"]
+mypy_path = "src"

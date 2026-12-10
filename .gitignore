@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+.DS_Store
+
+# Local data, bundles, and benchmark outputs: never commit trace content
+data/
+bundle/
+runs/
+*.lance/
+*.parquet
+.env
