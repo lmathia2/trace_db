@@ -103,6 +103,8 @@ metrics; data review and scale-up plan.
       → m1 (10^6 hybrid) → m10 (10^7) → 10^8/10^9 only as cloud metadata stress tests.
 - [x] S1b Data-quality flags now computed in `analyze` (rebuilt/zero-duration/estimated-token shares,
       error types, run status), so the paper cites them reproducibly.
-- [~] S3 After C1 (not concurrently: it would perturb timing): `corpus` + `analyze --tier s10k` so the
+- [x] S3 After C1 (not concurrently: it would perturb timing): `corpus` + `analyze --tier s10k` so the
       full-corpus characterization in the paper is generated, not from scratch scripts.
-- [ ] S2 Fold findings into paper §Data and a scale-up plan (tiers, generator design) for a later experiment.
+- [x] S3b s10k: 10,573/10,573 source rows exact; s1k matches the full corpus on call classes, error rate,
+      context size; global dedup per run flat from 1.3k to 10.6k runs. Locked in bench.lock.json; cited in the paper.
+- [x] S2 Fold findings into paper §Data and a scale-up plan (tiers, generator design) for a later experiment.

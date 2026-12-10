@@ -61,8 +61,11 @@ def corpus_digest(tier: str) -> dict[str, Any]:
     }
 
 
-def workload_digest(tier: str) -> dict[str, Any]:
+def workload_digest(tier: str) -> dict[str, Any] | None:
+    """None for a tier with no query workload (e.g. s10k, used for corpus analysis only)."""
     w = paths.workload_dir(tier)
+    if not (w / "queries.json").exists():
+        return None
     return {"queries_sha256": _sha256_file(w / "queries.json"), "expected_sha256": _sha256_file(w / "expected.json")}
 
 
@@ -90,8 +93,10 @@ def check(tier: str, *, shards: bool = False) -> dict[str, Any]:
     if want is None:
         return {"status": "unlocked", "note": f"no entry for tier {tier!r} in {LOCK_FILE.name}; run `trace-bench lock`"}
     cur = current(tier, shards=shards)
-    diffs = [f"{part}.{k}" for part in ("corpus", "workload") for k, v in want[part].items()
-             if cur["tier"][part].get(k) != v]  # fmt: skip
+    diffs = [f"{part}.{k}" for part in ("corpus", "workload") for k, v in (want[part] or {}).items()
+             if (cur["tier"][part] or {}).get(k) != v]  # fmt: skip
+    if (want["workload"] is None) != (cur["tier"]["workload"] is None):
+        diffs.append("workload (present in one of lock/current only)")
     if shards:
         diffs += [f"shard {n}" for n, d in lock["shards"].items() if cur["shards"].get(n) != d]
     return {"status": "pass" if not diffs else "fail", "mismatched": diffs, "lock_file": LOCK_FILE.name}

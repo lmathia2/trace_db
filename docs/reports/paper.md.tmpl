@@ -112,6 +112,17 @@ message with an earlier input but is neither identical to it nor an extension of
 {{an.shape.traces_with_mutation|pct}} of runs contain at least one mutation; {{an.shape.chat_error_rate|pct}}
 of model calls fail.
 
+**Representativeness.** The full corpus ({{full.corpus.overall.runs|int}} runs, {{full.corpus.overall.spans|int}} spans,
+{{full.corpus.days.distinct}} days; every one of {{fullcorpus.source_fidelity.rows_checked|int}} source rows round-trips exactly) matches
+the sample on the statistics that drive storage and context: inputs that extend / repeat / mutate
+{{full.shape.call_input_class_share.extends|pct}} / {{full.shape.call_input_class_share.identical|pct}} /
+{{full.shape.call_input_class_share.mutated|pct}} (sample {{an.shape.call_input_class_share.extends|pct}} /
+{{an.shape.call_input_class_share.identical|pct}} / {{an.shape.call_input_class_share.mutated|pct}}); failed model calls
+{{full.shape.chat_error_rate|pct}} ({{an.shape.chat_error_rate|pct}}); median raw trace {{full.context.tokens.raw.p50|int}} tokens
+({{an.context.tokens.raw.p50|int}}), {{full.context.fit_rate.raw.128k|pct}} fitting 128k ({{an.context.fit_rate.raw.128k|pct}}).
+Unique payload per run after global dedup stays at {{full.dedup.global_scaling[3].unique_zstd_bytes_per_trace|int}} bytes on the full
+corpus, against {{full.dedup.global_scaling[0].unique_zstd_bytes_per_trace|int}} on its first eighth.
+
 **Data quality.** The source is reconstructed from benchmark logs, not captured by an OTel SDK, and
 it shows:
 
@@ -415,7 +426,8 @@ model-in-the-loop evaluation, which this report does not run.
 
 ## 8 Scale-up plan
 
-The corpus has {{an.d.runs|int}} runs at this tier and about 10.6k in total. No public dataset we found has
+The corpus has {{an.d.runs|int}} runs at this tier and {{full.corpus.overall.runs|int}} in total
+({{fullcorpus.totals.canonical_bytes|mb}} canonical, {{fullcorpus.totals.otlp_zstd_bytes|mb}} as B0). No public dataset we found has
 10^6 or more agent runs with full per-call inputs. We therefore plan, in order: (1) the full real corpus
 (`s10k`); (2) a synthetic twin whose generator is calibrated to s10k's shape statistics (calls per run,
 input classes, payload sizes, error mix) and validated by matching them; (3) a 10^6-run hybrid tier

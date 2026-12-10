@@ -25,6 +25,16 @@
     "queries_sha256": "bcdf597a74c35eb6c80f7ee948921a85f807b0c2d5c99e7f27c49f00b4bee5b2"
    }
   },
+  "s10k": {
+   "corpus": {
+    "canonical_bytes": 53692694113,
+    "digest": "a130001d977f7fd728fb3e71202739b7590794ddd1f4e7aaa0e25e8dd806c2e9",
+    "seed": 0,
+    "spans": 624737,
+    "traces": 10565
+   },
+   "workload": null
+  },
   "s1k": {
    "corpus": {
     "canonical_bytes": 5204982246,

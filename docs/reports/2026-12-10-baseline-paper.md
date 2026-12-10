@@ -119,6 +119,17 @@ message with an earlier input but is neither identical to it nor an extension of
 17.5% of runs contain at least one mutation; 25.3%
 of model calls fail.
 
+**Representativeness.** The full corpus (10,565 runs, 624,737 spans,
+21 days; every one of 10,573 source rows round-trips exactly) matches
+the sample on the statistics that drive storage and context: inputs that extend / repeat / mutate
+65.5% / 26.1% /
+4.2% (sample 65.1% /
+27.1% / 3.5%); failed model calls
+23.8% (25.3%); median raw trace 260,318 tokens
+(260,285), 32.2% fitting 128k (33.5%).
+Unique payload per run after global dedup stays at 17,331 bytes on the full
+corpus, against 17,770 on its first eighth.
+
 **Data quality.** The source is reconstructed from benchmark logs, not captured by an OTel SDK, and
 it shows:
 
@@ -569,7 +580,8 @@ model-in-the-loop evaluation, which this report does not run.
 
 ## 8 Scale-up plan
 
-The corpus has 998 runs at this tier and about 10.6k in total. No public dataset we found has
+The corpus has 998 runs at this tier and 10,565 in total
+(53,692.7 MB canonical, 721.2 MB as B0). No public dataset we found has
 10^6 or more agent runs with full per-call inputs. We therefore plan, in order: (1) the full real corpus
 (`s10k`); (2) a synthetic twin whose generator is calibrated to s10k's shape statistics (calls per run,
 input classes, payload sizes, error mix) and validated by matching them; (3) a 10^6-run hybrid tier
@@ -601,7 +613,7 @@ refuses to run with uncommitted changes under `src/`.
 | item | value |
 |---|---|
 | run commit | `e608cab88ad16f0efceb8c0d8702eb818fafef37` (B1′: `e608cab88ad16f0efceb8c0d8702eb818fafef37`) |
-| report commit | `47883cac98968ad30816a97e03f9a9becd20b020` (renders this text; numbers come only from the runs) |
+| report commit | `937075c54b9c162ff70f9c7332969cbcce0d14a7` (renders this text; numbers come only from the runs) |
 | command | `trace-bench reproduce --tier s1k --repeats 10` |
 | Python / DuckDB / pyarrow | 3.12.10 / 2.0.1 / 26.0.1 |
 | uv.lock sha256 | `666ed90b7637f754d6c464e13e581161924964a8877b396a9559b5e1269c6861` |

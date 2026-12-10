@@ -357,6 +357,11 @@ def build(run_dirs: list[str], *, tier: str, sensitivity_dir: str | None = None,
     flatten({k: v for k, v in man.items() if k != "traces"}, "corpus", numbers)
     if sens:
         flatten({k: v for k, v in sens.items() if k != "variants"}, "sens", numbers)
+    full = analysis.load("s10k") if tier != "s10k" else None
+    if full is not None:  # the whole corpus, to check that the sampled tier is representative
+        flatten(full, "full", numbers)
+        fm = corpus.load_manifest("s10k")
+        flatten({k: v for k, v in fm.items() if k != "traces"}, "fullcorpus", numbers)
     numbers.update(derived(scs, an, sens))
     from trace_db.bench.runner import _git
 
