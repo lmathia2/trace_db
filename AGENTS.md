@@ -76,17 +76,42 @@ never to `[project].dependencies`.
 
 Test markers: `engines` (needs extras), `s3` (needs the local S3 endpoint running).
 
+## Benchmark (`trace-bench`)
+
+The baseline and the hill-climbing contract are in `docs/BENCHMARK.md`. Read it before
+changing storage. Short version: a frozen corpus (Exgentic traces-v2 → canonical OTLP),
+frozen queries Q1–Q6 with oracle answers, and gates (fidelity, parity) that must pass
+before any metric counts. Prefer deterministic metrics (bytes read, read calls,
+footprint, tokens) over latency when claiming an improvement.
+
+```bash
+uv run trace-bench corpus|workload|ingest|run --tier dev|s1k|s10k [--adapter parquet_spans]
+```
+
+Data lands in `data/` (raw shards, corpora, workloads, stores) and results in
+`runs/<tier>/<adapter>/<stamp>/`. Both are gitignored.
+
 ## Layout
 
 ```
-src/trace_db/     library (core: stdlib only; adapters: optional engines)
-tests/            pytest
-docs/             design posts
+src/trace_db/otlp.py           canonical OTLP/JSON (stdlib only, core)
+src/trace_db/bench/            benchmark harness (needs the `bench` extra)
+  sources/exgentic.py          Exgentic row -> OTLP
+  corpus.py                    tier sampling, B0 OTLP+zstd files, manifest
+  workload.py                  frozen queries + pure-Python oracle
+  semconv.py                   promoted-attribute rules shared by oracle and adapters
+  adapters/base.py             Adapter / Connection protocol (implement this for a candidate)
+  adapters/parquet_spans.py    B1 baseline: span-per-row Parquet + DuckDB
+  iocount.py                   counting fsspec FS (bytes read / read calls)
+  runner.py, cli.py            gates, timing, scorecard
+  synthetic.py                 deterministic synthetic traces for tests and fixtures
+tests/                         pytest (engine tests marked `engines`)
+docs/                          design posts + BENCHMARK.md
 ```
 
-Planned modules (from the execution plan): normalizer/importers (Exgentic v2, Orchard SWE,
-AgentRx, synthetic fixtures), publisher, Parquet and Lance adapters, task views, evidence
-projector, and a benchmark runner that owns timing, validation, and reports.
+Next modules (from the execution plan): normalized events, input manifests, and typed
+edges; a Lance adapter; a publisher with a catalog pointer; fault and access fixtures;
+task views; an evidence projector.
 
 ## Conventions
 
