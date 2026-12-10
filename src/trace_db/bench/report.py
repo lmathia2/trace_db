@@ -25,6 +25,7 @@ from typing import Any
 from trace_db.bench import analysis, corpus, paths
 
 MB = 1e6
+PRICE_GET_PER_1K = 0.0004  # same list price as runner.PRICES
 CLASS_LABELS = {
     "Q1_trace_open": "Q1 open trace", "Q2_call_input": "Q2 one LLM input", "Q3_filter": "Q3 filter",
     "Q4_text_search": "Q4 text search", "Q5_retry_chain": "Q5 retry chain", "Q6_cohort": "Q6 cohort",
@@ -101,6 +102,8 @@ def render_template(text: str, numbers: dict[str, Any], tables: dict[str, list[d
         v = numbers[key]
         if fmt == "mb":
             return f"{v / MB:,.1f} MB"
+        if fmt == "mib":
+            return f"{v / 2**20:,.0f} MiB"
         if fmt == "pct":
             return f"{v * 100:.1f}%"
         if fmt.startswith("x"):
@@ -144,8 +147,21 @@ def derived(scs: dict[str, dict[str, Any]], an: dict[str, Any], sens: dict[str, 
             if c in q1:
                 b0_, b1_ = q0[c]["io"]["bytes_read"]["p50"], q1[c]["io"]["bytes_read"]["p50"]
                 d[f"b1t.d.vs_b1.{c}.bytes_x"] = b0_ / b1_ if b1_ else None
+                for k in ("read_calls",):
+                    v0, v1 = q0[c]["io"][k]["p50"], q1[c]["io"][k]["p50"]
+                    d[f"b1t.d.vs_b1.{c}.{k}_x"] = v1 / v0 if v0 else None  # >1 = B1' needs more
+                p0 = q0[c].get("io_engine_default", {})
+                p1 = q1[c].get("io_engine_default", {})
+                if p0 and p1:
+                    d[f"b1t.d.vs_b1.{c}.prefetch_bytes_x"] = p0["bytes_read"]["p50"] / max(1, p1["bytes_read"]["p50"])
+                    d[f"b1t.d.vs_b1.{c}.prefetch_read_calls_x"] = p1["read_calls"]["p50"] / max(
+                        1, p0["read_calls"]["p50"]
+                    )
                 w0, w1 = q0[c]["warm_ms"].get("p50"), q1[c]["warm_ms"].get("p50")
                 d[f"b1t.d.vs_b1.{c}.warm_x"] = w0 / w1 if w0 and w1 else None
+        d["b1t.d.mixed_get_cost_x"] = (
+            scs["b1t"]["cost"]["get_usd_per_1m_mixed_queries"] / scs["b1"]["cost"]["get_usd_per_1m_mixed_queries"]
+        )
         d["b1t.d.footprint_vs_b1_x"] = scs["b1t"]["footprint"]["store_bytes"] / scs["b1"]["footprint"]["store_bytes"]
     cal = an["token_calibration"]["input"]
     d["an.d.calls_with_usage_share"] = cal["calls_with_usage"] / max(1, cal["calls_total"])
@@ -231,6 +247,8 @@ def datasets(
                 "prefetch_read_calls_p50": r.get("io_engine_default", {}).get("read_calls", {}).get("p50"),
                 "store_fraction_read_p50": r.get("store_fraction_read", {}).get("p50"),
                 "usd_per_1m": sc["cost"]["get_usd_per_1m_queries"].get(c),
+                "usd_per_1m_prefetch": round(r.get("io_engine_default", {}).get("read_calls", {}).get("mean", 0)
+                                             * PRICE_GET_PER_1K / 1000 * 1e6, 2),  # fmt: skip
             })  # fmt: skip
     ds["queries"] = rows
     ds["mixed"] = [
@@ -294,6 +312,9 @@ def build(run_dirs: list[str], *, tier: str, sensitivity_dir: str | None = None,
     if sens:
         flatten({k: v for k, v in sens.items() if k != "variants"}, "sens", numbers)
     numbers.update(derived(scs, an, sens))
+    from trace_db.bench.runner import _git
+
+    numbers.update({f"report.git.{k}": v for k, v in _git().items()})
 
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     out = paths.RUNS / tier / "report" / f"{stamp}_{paths.EXPERIMENT}"

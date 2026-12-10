@@ -31,7 +31,11 @@ metrics; data review and scale-up plan.
       vary run to run (same file, 1 thread; Q2 7.9–8.5 MB vs 1.05 MB demand-read). Fix: accounting = demand
       reads (prefetch off, verified 394/394 instances stable ×3); engine-default prefetch I/O reported
       separately with spread. The gate did its job.
-- [~] A13 s1k: `trace-bench reproduce --tier s1k --repeats 10 --relock` (workload changed: Q7) on a clean commit.
+- [x] A16 s1k ×10 re-run on demand-read accounting: B1 and B1′ valid, determinism pass, full pipeline exit 0.
+- [ ] A17 Next experiment: sensitivity rule v2 = min demand bytes s.t. read calls ≤ 1.1× B1 and footprint
+      ≤ 1.25× (v1 picked a variant with 5.7–7.8× read calls). Not changed now: this report must reproduce
+      under the rule it declared.
+- [x] A13 s1k: `trace-bench reproduce --tier s1k --repeats 10 --relock` (workload changed: Q7) on a clean commit.
 - [x] A14 Fixed: counted file handles leaked FDs across accounting connections (EMFILE); regression test.
 
 ## F. Faithful reconstruction (tracked metrics, not just a gate)
@@ -69,7 +73,7 @@ metrics; data review and scale-up plan.
 
 ## C. Runs
 
-- [~] C1 Final s1k: B1 and B1′, `--repeats 10`, clean commit, locked inputs, all gates pass (running).
+- [x] C1 Final s1k: B1 and B1′, `--repeats 10`, clean commit e608cab, locked inputs, all gates pass.
 
 ## D. Paper
 

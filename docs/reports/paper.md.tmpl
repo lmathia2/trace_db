@@ -13,13 +13,18 @@ primitives is enough, and we start by measuring the most common existing answer:
 Parquet table queried with DuckDB (B1), plus a layout-tuned variant (B1′) chosen by a pre-declared rule
 from a {{sens.d.variants}}-point sensitivity sweep. On {{an.corpus.overall.runs|int}} agent runs
 ({{an.corpus.overall.spans|int}} spans) from Exgentic traces-v2, both stores reconstruct every trace
-byte-exactly, and B1 stores the corpus in {{b1.footprint.store_bytes|mb}}, which is
-{{b1.footprint.ratio_vs_otlp_zstd|x.2f}} the per-trace zstd OTLP floor and
-{{b1.d.store_vs_canonical_x|x,.0f}} smaller than canonical OTLP/JSON. Storage is therefore not where
-the headroom is. Reads are: fetching one model input reads a median {{b1.queries.Q2_call_input.read_amplification_vs_zstd.p50|x,.0f}}
-the compressed size of the answer, and opening one trace touches {{b1.queries.Q1_trace_open.io.files_opened.p50|int}} files.
-Layout tuning alone recovers {{b1t.d.vs_b1.Q1_trace_open.bytes_x|x.1f}} on trace open and
-{{b1t.d.vs_b1.Q2_call_input.bytes_x|x.1f}} on model-input fetch. The larger gap is in how traces are consumed:
+byte-exactly, and B1 stores the corpus in {{b1.footprint.store_bytes|mb}}: {{b1.d.store_vs_canonical_x|x,.0f}}
+smaller than canonical OTLP/JSON, {{b1.footprint.ratio_vs_otlp_zstd|x.2f}} per-trace zstd OTLP, and within
+{{an.d.b1_vs_per_file_zstd9_long_x|.1f}}× of the strongest generic compression we tried. Storage is therefore not
+where most of the headroom is. Reads are: on demand reads, fetching one model input reads a median
+{{b1.queries.Q2_call_input.read_amplification_vs_zstd.p50|x,.0f}} the compressed size of the answer, and opening one
+trace touches {{b1.queries.Q1_trace_open.io.files_opened.p50|int}} files because nothing maps a trace to its file.
+Layout tuning does not close this gap: across the sweep, smaller row groups raise the point-query
+objective (only full-trace reconstruction improves slightly), and the selected variant (a bloom filter on `trace_id`) matches B1's demand-read bytes within
+{{b1t.d.vs_b1.Q5_retry_chain.bytes_x|.2f}}× while issuing more read requests; it helps only when the
+engine prefetches, cutting model-input transfer {{b1t.d.vs_b1.Q2_call_input.prefetch_bytes_x|x.1f}}. Measuring this
+also showed that DuckDB's default prefetching makes byte counts nondeterministic and, for B1, reads
+{{b1.queries.Q2_call_input.read_amplification_vs_zstd_engine_default.p50|x,.0f}} the compressed answer. The larger gap is in how traces are consumed:
 a median raw trace is {{an.context.tokens.raw.p50|int}} tokens, {{an.context.fit_rate.raw.128k|pct}} of runs fit a
 128k window, and head-truncated raw traces keep complete evidence for few diagnostic questions. All results are
 medians over {{b1.repeats.n}} independent repetitions with fresh ingest, on locked inputs, and pass every gate.
@@ -84,8 +89,9 @@ canonical JSON line in its own zstd-3 frame, in one file per UTC day of trace st
 original under four declared normalizations (null-valued fields absent; empty string ≡ null for parent ID
 and status message; timestamps compared as integer nanoseconds; spans compared as a set). Result:
 {{corpus.source_fidelity.rows_exact|int}} of {{corpus.source_fidelity.rows_checked|int}} rows exact
-({{corpus.source_fidelity.exact_rate|pct}}), {{corpus.source_fidelity.rows_not_representable|int}} not
-representable.
+({{corpus.source_fidelity.exact_rate|pct}}). {{corpus.source_fidelity.rows_not_representable|int}} rows contain spans
+from two trace IDs, so they are not one trace; they round-trip but are excluded from the corpus, which leaves
+{{corpus.totals.traces|int}} traces.
 
 **Sample.** Tier `{{b1.tier}}`: rows are taken in `sha256(seed:session_id)` order within each benchmark,
 proportionally to benchmark size (seed {{corpus.seed}}). The corpus spans {{an.corpus.days.distinct}} days
@@ -123,8 +129,9 @@ error types are:
 {{table:error_types|side,type,count}}
 
 Two further limits: the corpus has no tenants or access scopes, so access-control gates cannot be tested
-on it; and mutation is concentrated in a few harnesses, so designs that exploit prefix sharing look better
-here than they might on production traffic with heavier context editing. §8 gives a scale-up plan.
+on it; and context mutation is rare here ({{an.shape.call_input_class_share.mutated|pct}} of calls), so designs that
+exploit prefix sharing look better here than they might on production traffic, where TrajectoryDB reports
+far more context editing (with a session-level definition that is not directly comparable). §8 gives a scale-up plan.
 
 ## 3 Systems under test
 
@@ -143,7 +150,7 @@ per-trace zstd-19 with long-distance matching, and one zstd-9 long-window stream
 - remaining string attributes in `map<string,string>`; non-string attributes kept exactly as AnyValue JSON;
 - events and links as JSON; resource and scope attributes per row;
 - one file per UTC day (`date=YYYY-MM-DD`), rows sorted by `(trace_id, start_time, span_id)`, zstd-3,
-  row groups cut at {{b1.manifest.engine.parquet.row_group_target_uncompressed_payload_bytes|mb}} of
+  row groups cut at {{b1.manifest.engine.parquet.row_group_target_uncompressed_payload_bytes|mib}} of
   *uncompressed payload weight*, which in practice yields
   {{b1.ingest.counts.row_groups|int}} row groups for {{b1.ingest.counts.files|int}} files;
 - no trace locator, no content deduplication, no page index or bloom filters.
@@ -269,22 +276,26 @@ The stronger B0 variants show what generic compression alone can reach: B1 is
 {{an.d.b1_vs_per_trace_zstd19_long_x|x.2f}} per-trace zstd-19 and {{an.d.b1_vs_per_file_zstd9_long_x|x.2f}}
 a cross-trace long-window stream. Payload deduplication at message granularity would shrink B1's payload
 columns by {{an.d.payload_vs_per_trace_floor_x|x.2f}} (within each run) to {{an.d.payload_vs_global_floor_x|x.2f}}
-(across runs). Cross-run dedup grows with corpus size:
+(across runs). Cross-run sharing does **not** grow with corpus size at this scale: unique bytes per trace
+after global dedup stay flat across nested subsets, so the shared content is mostly within runs and harness
+templates, and it is already captured once a few hundred runs are present.
 
 {{table:dedup_scaling|traces,unique_bytes_per_trace,unique_zstd_bytes_per_trace}}
 
-**Answer to RQ1.** Yes. A standard span table is lossless and already at or below the generic compression
-floor, because zstd absorbs most of the repeated conversation history within a row group. The remaining
-storage headroom (message-level dedup) is at most {{an.d.payload_vs_global_floor_x|x.1f}} on payload, which
-matters less than read cost.
+**Answer to RQ1.** Yes, losslessly, and within 2× of every floor we built or computed. B1 is smaller than
+per-trace zstd-3 because zstd over a row group absorbs repeated conversation history across neighbouring
+spans; stronger generic compression (zstd-19 long, or a cross-trace stream) is
+{{an.d.b1_vs_per_trace_zstd19_long_x|.2f}}–{{an.d.b1_vs_per_file_zstd9_long_x|.2f}}× smaller, and message-level dedup
+would shrink payload {{an.d.payload_vs_per_trace_floor_x|.2f}}–{{an.d.payload_vs_global_floor_x|.2f}}×. Storage headroom
+is real but bounded by about 2×; it matters less than read cost.
 
 ### 6.2 RQ2: read path
 
-{{table:queries|system,query,instances,warm_p50_ms,warm_p50_ms_min,warm_p50_ms_max,cpu_ms_p50,bytes_read_mb_p50,read_calls_p50,files_opened_p50,read_amp_vs_zstd_p50,store_fraction_read_p50,prefetch_mb_p50,prefetch_read_calls_p50,usd_per_1m}}
+{{table:queries|system,query,instances,warm_p50_ms,warm_p50_ms_min,warm_p50_ms_max,cpu_ms_p50,bytes_read_mb_p50,read_calls_p50,files_opened_p50,read_amp_vs_zstd_p50,store_fraction_read_p50,prefetch_mb_p50,prefetch_read_calls_p50,usd_per_1m,usd_per_1m_prefetch}}
 
 *Table 4. Per-class results. Latency in ms (warm, p50 over instances, with min–max of that p50 across
 repetitions); I/O from the demand-read accounting pass; `prefetch_*` from the engine-default pass (median
-over repetitions). Cost prices demand read calls as GETs.*
+over repetitions). `usd_per_1m` prices demand read calls as GETs, `usd_per_1m_prefetch` the prefetching reader's calls.*
 
 **No locator.** B1 has no map from trace ID to file, so Q1 opens {{b1.queries.Q1_trace_open.io.files_opened.p50|int}}
 files (footers of every daily file, then the matching one) and reads {{b1.queries.Q1_trace_open.io.bytes_read.p50|mb}}
@@ -302,18 +313,27 @@ repetitions) in {{b1.queries.Q2_call_input.io_engine_default.read_calls.p50|int}
 the right trade on an object store, but on this layout it multiplies the transfer. Our earlier report quoted
 the prefetching figure as Q2's cost; the demand-read figure is the layout's floor.
 
-**Tuning.** B1′ reduces median bytes read by {{b1t.d.vs_b1.Q1_trace_open.bytes_x|x.1f}} (Q1),
-{{b1t.d.vs_b1.Q2_call_input.bytes_x|x.1f}} (Q2), {{b1t.d.vs_b1.Q5_retry_chain.bytes_x|x.1f}} (Q5) and
-{{b1t.d.vs_b1.Q7_reconstruct.bytes_x|x.1f}} (Q7) at {{b1t.d.footprint_vs_b1_x|x.2f}} the footprint, but still
-opens {{b1t.queries.Q1_trace_open.io.files_opened.p50|int}} files for Q1 and reads
-{{b1t.queries.Q2_call_input.read_amplification_vs_zstd.p50|x,.0f}} the compressed answer for Q2.
+**Tuning (W1: is B1 a strawman?).** No. In the sweep (Table 3), every smaller row-group target is worse on
+Q1, Q2, Q5 and the selection objective (Q7 improves slightly at 32 MiB), and a page index adds bytes at every row-group size. The pre-declared rule selected
+the bloom-filter variant, but its gain on demand reads is marginal: median bytes fall
+{{b1t.d.vs_b1.Q1_trace_open.bytes_x|.2f}}× (Q1), {{b1t.d.vs_b1.Q2_call_input.bytes_x|.2f}}× (Q2),
+{{b1t.d.vs_b1.Q5_retry_chain.bytes_x|.2f}}× (Q5) and {{b1t.d.vs_b1.Q7_reconstruct.bytes_x|.2f}}× (Q7), while read
+calls rise {{b1t.d.vs_b1.Q1_trace_open.read_calls_x|x.1f}} (Q1) and {{b1t.d.vs_b1.Q7_reconstruct.read_calls_x|x.1f}} (Q7),
+because the reader probes a filter per row group. Priced per request, B1′'s mixed workload costs
+{{b1t.d.mixed_get_cost_x|x.1f}} B1's. Under DuckDB's default prefetching the picture flips: the filter keeps
+the engine from prefetching non-matching row groups, so Q2 transfers {{b1t.d.vs_b1.Q2_call_input.prefetch_bytes_x|x.1f}}
+less and Q5 {{b1t.d.vs_b1.Q5_retry_chain.prefetch_bytes_x|x.1f}} less, with {{b1t.d.vs_b1.Q2_call_input.prefetch_read_calls_x|.2f}}×
+the requests on Q2. The rule optimized demand bytes only and should also have bounded read calls; we keep its
+result as declared and amend the rule (bytes subject to read calls ≤ 1.1× B1) for later experiments.
+Either way B1′ still opens {{b1t.queries.Q1_trace_open.io.files_opened.p50|int}} files for Q1: no layout knob
+replaces a locator.
 
 **CPU.** Median process CPU per Q1 is {{b1.queries.Q1_trace_open.cpu_ms_per_query.p50|.1f}} ms against
 {{b1.queries.Q1_trace_open.warm_ms.p50|.1f}} ms wall: DuckDB parallelizes decode across
 {{b1.manifest.threads}} threads.
 
 **Answer to RQ2.** Point access is where B1 spends: every trace-native lookup pays for file discovery and
-page-sized decompression. Layout tuning recovers a constant factor; the structural fixes (a trace locator,
+page-sized decompression. Layout tuning buys little and its sign depends on the reader's prefetch policy; the structural fixes (a trace locator,
 payloads addressable by content ID, edge tables for retries) are the next experiments.
 
 ### 6.3 RQ3: serving
@@ -331,7 +351,8 @@ operation ({{b1.mixed.io_density.fs_mb_per_s_at_peak_workers|,.0f}} MB/s).
 
 **Append.** Commit takes a median {{b1.append.commit_ms.p50|.1f}} ms per batch of {{b1.append.batch_traces}} traces. The
 first reader poll that sees the batch ends a median {{b1.append.visible_after_commit_ms.p50|.1f}} ms after the commit
-returns, within one poll ({{b1.append.poll_ms.p50|.1f}} ms): for a file-per-batch store, visibility is bounded by
+returns, within one poll ({{b1.append.poll_ms.p50|.1f}} ms); in {{b1.append.batches_missed_after_commit}} of the batches
+a poll that ended after the commit still missed it, so visibility lags commit by up to one listing. For a file-per-batch store, visibility is bounded by
 how fast a reader can list and open files, not by the writer. The cost is fragmentation: files go from
 {{b1.append.files_before}} to {{b1.append.files_after}} ({{b1.d.append_files_x|x.1f}}), and Q1 opens
 {{b1.d.q1_files_after_append_x|x.1f}} the files and reads {{b1.d.q1_bytes_after_append_x|x.1f}} the bytes.
@@ -363,6 +384,13 @@ We report the share of traces whose items are *all* covered (complete rate) at 3
 Fit rates: raw {{an.context.fit_rate.raw.32k|pct}} at 32k and {{an.context.fit_rate.raw.128k|pct}} at 128k;
 final call {{an.context.fit_rate.final.32k|pct}} at 32k; skinny {{an.context.fit_rate.skinny.32k|pct}} at 32k.
 
+No single view covers all four questions. Raw truncation keeps complete evidence for failed calls and
+tool errors in under 10% of traces at 32k. The final call covers the final answer but no outcomes or
+failed calls (these are recorded outside the conversation). The skinny timeline covers outcomes and
+failed calls almost always, but tool errors completely in only
+{{an.context.coverage.skinny_head.32k.CQ3_tool_errors.complete_rate|pct}} of traces, because full tool errors exceed
+its 300-byte cap.
+
 **Answer to RQ4.** Raw traces are the wrong unit to hand a model: they are {{an.d.raw_over_gold_medians_x|x,.0f}}
 the gold evidence at the median, most do not fit 128k, and truncating them loses evidence that is cheap to
 locate structurally. The final-call view is short but misses outcomes and failed tool calls that
@@ -372,11 +400,12 @@ model-in-the-loop evaluation, which this report does not run.
 
 ## 7 Threats to validity
 
-- **One host.** Apple {{b1.manifest.hardware.cpu}}, {{b1.manifest.hardware.cpus}} CPUs, local SSD
+- **One host.** {{b1.manifest.hardware.cpu}}, {{b1.manifest.hardware.cpus}} CPUs, local SSD
   ({{b1.manifest.storage.fs}}). Results do not include object-store latency. Read-call counts and the GET
   cost are the transferable signals.
 - **Benchmark traffic, partly reconstructed.** Timing inside traces is partly synthetic (§2), there are no
-  tenants, and retries are dominated by rate limits. Shape statistics may not hold for production agents.
+  tenants, and the most common model-call error is a provider rate limit
+  ({{an.corpus.overall.chat_error_types.RateLimitError|int}} calls). Shape statistics may not hold for production agents.
 - **Scale.** {{an.corpus.overall.runs|int}} runs over {{an.corpus.days.distinct}} days. File counts, dedup ratios and
   per-query I/O all depend on corpus size; §8 describes larger tiers.
 - **Oracle coupling.** The oracle and adapters share the attribute-promotion rules (`semconv.py`); a bug there
@@ -417,7 +446,8 @@ refuses to run with uncommitted changes under `src/`.
 
 | item | value |
 |---|---|
-| commit | `{{b1.manifest.git.commit}}` |
+| run commit | `{{b1.manifest.git.commit}}` (B1′: `{{b1t.manifest.git.commit}}`) |
+| report commit | `{{report.git.commit}}` (renders this text; numbers come only from the runs) |
 | command | `{{b1.manifest.command}}` |
 | Python / DuckDB / pyarrow | {{b1.manifest.python}} / {{b1.manifest.engine.duckdb}} / {{b1.manifest.engine.pyarrow}} |
 | uv.lock sha256 | `{{b1.manifest.environment.uv_lock_sha256}}` |
