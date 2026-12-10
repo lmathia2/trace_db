@@ -7,8 +7,10 @@ from collections.abc import Iterator
 from typing import Any, Literal, Protocol
 
 # warm: engine caches on · cold: fresh instance (OS page cache not dropped) · accounting: 1 thread, caches
-# off, reads counted · warm_counted: like warm (caches on, N threads) but reads counted at the FS boundary
-Mode = Literal["warm", "cold", "accounting", "warm_counted"]
+# off, engine prefetching off, reads counted (deterministic demand reads) · accounting_prefetch: as
+# accounting but with the engine's default prefetching (realistic, not deterministic) · warm_counted: like
+# warm (caches on, N threads) but reads counted at the FS boundary
+Mode = Literal["warm", "cold", "accounting", "accounting_prefetch", "warm_counted"]
 
 
 class Connection(Protocol):

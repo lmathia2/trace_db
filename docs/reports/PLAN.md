@@ -27,6 +27,10 @@ metrics; data review and scale-up plan.
 - [x] A11 `trace-bench reproduce --tier T`: verify → corpus → verify → workload → verify → analyze → run
       → report.
 - [x] A12 dev: `reproduce` rebuilt corpus + workload from shards; lock verified bit-identical; both systems valid.
+- [x] A15 Pilot s1k ×10 failed the determinism gate: DuckDB parquet prefetching makes bytes/read calls
+      vary run to run (same file, 1 thread; Q2 7.9–8.5 MB vs 1.05 MB demand-read). Fix: accounting = demand
+      reads (prefetch off, verified 394/394 instances stable ×3); engine-default prefetch I/O reported
+      separately with spread. The gate did its job.
 - [~] A13 s1k: `trace-bench reproduce --tier s1k --repeats 10 --relock` (workload changed: Q7) on a clean commit.
 - [x] A14 Fixed: counted file handles leaked FDs across accounting connections (EMFILE); regression test.
 

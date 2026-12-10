@@ -125,6 +125,8 @@ def derived(scs: dict[str, dict[str, Any]], an: dict[str, Any], sens: dict[str, 
         for c in q:
             lo, hi = _spread(sc, f"queries.{c}.warm_ms.p50")
             d[f"{a}.d.{c}.warm_p50_min"], d[f"{a}.d.{c}.warm_p50_max"] = lo, hi
+            lo, hi = _spread(sc, f"queries.{c}.io_engine_default.bytes_read.p50")
+            d[f"{a}.d.{c}.prefetch_bytes_p50_min"], d[f"{a}.d.{c}.prefetch_bytes_p50_max"] = lo, hi
         m = sc.get("mixed", {})
         if "levels" in m:
             best = max(m["levels"].values(), key=lambda v: v["qps"])
@@ -225,6 +227,8 @@ def datasets(
                 "read_calls_p50": r["io"].get("read_calls", {}).get("p50"),
                 "files_opened_p50": r["io"].get("files_opened", {}).get("p50"),
                 "read_amp_vs_zstd_p50": r.get("read_amplification_vs_zstd", {}).get("p50"),
+                "prefetch_mb_p50": round(r.get("io_engine_default", {}).get("bytes_read", {}).get("p50", 0) / MB, 3),
+                "prefetch_read_calls_p50": r.get("io_engine_default", {}).get("read_calls", {}).get("p50"),
                 "store_fraction_read_p50": r.get("store_fraction_read", {}).get("p50"),
                 "usd_per_1m": sc["cost"]["get_usd_per_1m_queries"].get(c),
             })  # fmt: skip

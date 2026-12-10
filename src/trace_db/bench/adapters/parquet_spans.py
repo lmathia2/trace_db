@@ -459,13 +459,17 @@ class DuckConn:
     def __init__(self, files: list[str], mode: Mode, threads: int):
         self.mode = mode
         # Accounting runs single-threaded so read-call counts are stable run to run.
-        self.con = duckdb.connect(config={"threads": 1 if mode == "accounting" else threads})
+        self.con = duckdb.connect(config={"threads": 1 if mode.startswith("accounting") else threads})
         self.fs: CountingFS | None = None
-        if mode in ("accounting", "warm_counted"):
+        if mode in ("accounting", "accounting_prefetch", "warm_counted"):
             self.fs = CountingFS()
             self.con.register_filesystem(self.fs)
-            if mode == "accounting":
+            if mode.startswith("accounting"):
                 self.con.execute("SET enable_external_file_cache = false")
+            if mode == "accounting":
+                # DuckDB's parquet prefetch coalesces ranges speculatively and nondeterministically
+                # (same query, same file: 7.9-8.5 MB vs 1.05 MB demand-read); off = deterministic
+                self.con.execute("SET disable_parquet_prefetching = true")
             files = [f"{PROTOCOL}://{f}" for f in files]
         file_list = ", ".join("'" + f.replace("'", "''") + "'" for f in files)
         self.con.execute(f"CREATE VIEW spans AS SELECT * FROM read_parquet([{file_list}])")

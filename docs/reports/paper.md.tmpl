@@ -203,9 +203,12 @@ the batch is committed.
 Durability (crash during publish) and access scope are *not tested* in this report.
 
 **Deterministic I/O.** Each query instance also runs once in an accounting mode: a fresh DuckDB instance
-with one thread and its file cache off, reading through a filesystem that counts files opened, read calls
-(a proxy for object-store range GETs) and bytes. These counts are identical across repetitions (determinism
-gate) and are the preferred signal for comparing layouts.
+with one thread, its file cache off and **Parquet prefetching off**, reading through a filesystem that
+counts files opened, read calls (a proxy for object-store range GETs) and bytes. These *demand reads* are
+identical across repetitions (determinism gate) and are the signal for comparing layouts. A second pass
+keeps DuckDB's default prefetching, which coalesces nearby ranges into fewer, larger reads. Its counts
+vary from run to run even on identical files with one thread (a pilot 10-repetition run failed the
+determinism gate for this reason), so they are reported as medians with min–max and are not gated.
 
 **Read amplification** is bytes read divided by the **zstd-3 size** of the query's answer, so 1× is a floor
 no store can beat without precomputation. For scans and aggregates (Q3, Q4, Q6) we report the fraction of
@@ -277,19 +280,27 @@ matters less than read cost.
 
 ### 6.2 RQ2: read path
 
-{{table:queries|system,query,instances,warm_p50_ms,warm_p50_ms_min,warm_p50_ms_max,cpu_ms_p50,bytes_read_mb_p50,read_calls_p50,files_opened_p50,read_amp_vs_zstd_p50,store_fraction_read_p50,usd_per_1m}}
+{{table:queries|system,query,instances,warm_p50_ms,warm_p50_ms_min,warm_p50_ms_max,cpu_ms_p50,bytes_read_mb_p50,read_calls_p50,files_opened_p50,read_amp_vs_zstd_p50,store_fraction_read_p50,prefetch_mb_p50,prefetch_read_calls_p50,usd_per_1m}}
 
 *Table 4. Per-class results. Latency in ms (warm, p50 over instances, with min–max of that p50 across
-repetitions); I/O from the accounting pass.*
+repetitions); I/O from the demand-read accounting pass; `prefetch_*` from the engine-default pass (median
+over repetitions). Cost prices demand read calls as GETs.*
 
 **No locator.** B1 has no map from trace ID to file, so Q1 opens {{b1.queries.Q1_trace_open.io.files_opened.p50|int}}
 files (footers of every daily file, then the matching one) and reads {{b1.queries.Q1_trace_open.io.bytes_read.p50|mb}}
 to return a {{b1.queries.Q1_trace_open.result_bytes.p50|int}}-byte skinny tree: {{b1.queries.Q1_trace_open.read_amplification_vs_zstd.p50|x,.0f}}
 the compressed answer.
 
-**Page granularity.** Q2 needs one value from one row, but Parquet decompresses whole pages: it reads
-{{b1.queries.Q2_call_input.io.bytes_read.p50|mb}} for a {{b1.queries.Q2_call_input.result_bytes.p50|int}}-byte input
-({{b1.queries.Q2_call_input.read_amplification_vs_zstd.p50|x,.0f}}).
+**Page granularity.** Q2 needs one value from one row, but Parquet decompresses whole pages: it
+demand-reads {{b1.queries.Q2_call_input.io.bytes_read.p50|mb}} for a {{b1.queries.Q2_call_input.result_bytes.p50|int}}-byte
+input ({{b1.queries.Q2_call_input.read_amplification_vs_zstd.p50|x,.0f}} the compressed answer).
+
+**Prefetching.** With DuckDB's default prefetching, Q2 instead reads {{b1.queries.Q2_call_input.io_engine_default.bytes_read.p50|mb}}
+(range {{b1.d.Q2_call_input.prefetch_bytes_p50_min|mb}}–{{b1.d.Q2_call_input.prefetch_bytes_p50_max|mb}} across
+repetitions) in {{b1.queries.Q2_call_input.io_engine_default.read_calls.p50|int}} instead of
+{{b1.queries.Q2_call_input.io.read_calls.p50|int}} read calls. The engine trades bytes for requests, which is
+the right trade on an object store, but on this layout it multiplies the transfer. Our earlier report quoted
+the prefetching figure as Q2's cost; the demand-read figure is the layout's floor.
 
 **Tuning.** B1′ reduces median bytes read by {{b1t.d.vs_b1.Q1_trace_open.bytes_x|x.1f}} (Q1),
 {{b1t.d.vs_b1.Q2_call_input.bytes_x|x.1f}} (Q2), {{b1t.d.vs_b1.Q5_retry_chain.bytes_x|x.1f}} (Q5) and

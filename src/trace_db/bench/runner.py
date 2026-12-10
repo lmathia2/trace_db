@@ -434,6 +434,21 @@ def _run_once(adapter_name: str, tier: str, out_dir: Path, analysis_: dict[str, 
             frac[q["class"]].append(counters["bytes_read"] / max(1, store_bytes))
         samples.append({"qid": q["qid"], "class": q["class"], "mode": "accounting", "result_bytes": rb, **counters})
 
+    log("[queries] engine-default I/O pass (prefetching on; not deterministic, reported with spread) ...")
+    io_pf: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+    amp_pf: dict[str, list[float]] = defaultdict(list)
+    for q in queries:
+        conn = adapter.connect(tier, "accounting_prefetch", threads)
+        _check(q, conn.run(q), expected, bad)
+        counters = conn.io() or {}
+        conn.close()
+        for k, v in counters.items():
+            io_pf[q["class"]][k].append(v)
+        rz = expected[q["qid"]].get("result_zstd_bytes", 0)
+        if rz > 0 and counters.get("bytes_read"):
+            amp_pf[q["class"]].append(counters["bytes_read"] / rz)
+        samples.append({"qid": q["qid"], "class": q["class"], "mode": "accounting_prefetch", **counters})
+
     log(f"[queries] warm pass: 1 warmup + {trials} trials on one connection ...")
     warm: dict[str, list[float]] = defaultdict(list)
     warm_by_q: dict[str, list[float]] = defaultdict(list)
@@ -488,6 +503,8 @@ def _run_once(adapter_name: str, tier: str, out_dir: Path, analysis_: dict[str, 
             "read_amplification": _dist(amp[c], 1),
             "read_amplification_vs_zstd": _dist(amp_z[c], 1),
             "store_fraction_read": _dist(frac[c], 4),
+            "io_engine_default": {k: _dist(v, 1) for k, v in io_pf[c].items()},
+            "read_amplification_vs_zstd_engine_default": _dist(amp_pf[c], 1),
         }
 
     # ---------------- load experiments
@@ -579,8 +596,10 @@ def _run_once(adapter_name: str, tier: str, out_dir: Path, analysis_: dict[str, 
             "cache_modes": {
                 "warm": "one connection, 1 unmeasured warmup pass; engine caches on (DuckDB external file cache)",
                 "fresh_conn": "new in-process DuckDB instance per query; OS page cache NOT dropped (not a cold read)",
-                "accounting": "new instance per query, 1 thread, external file cache off, "
-                "reads via counting fsspec layer",
+                "accounting": "new instance per query, 1 thread, external file cache off, parquet prefetching "
+                "off (demand reads; deterministic), reads via counting fsspec layer",
+                "accounting_prefetch": "as accounting, but DuckDB's default parquet prefetching on "
+                "(fewer, larger reads; varies run to run)",
             },
             "python": sys.version.split()[0],
             "hardware": _hardware(),
