@@ -168,6 +168,7 @@ uv run trace-bench reproduce --tier s1k --repeats 10
 Single steps: `corpus`, `workload`, `analyze`, `sensitivity`, `run --adapter A [--repeats N]`,
 `report RUN_DIR...`, `lock`, `verify`. `run --require-clean` (and `reproduce` by default)
 refuse to run with uncommitted changes under `src/`, so every result maps to a commit.
+
 Experiments run in parallel git worktrees (`git worktree add ../trace_db-worktrees/<name> -b exp/<name>`).
 Raw shards and corpora are shared from the main checkout's `data/`. Workloads and
 stores are per worktree. Results from every worktree go to the main checkout's `runs/`,
@@ -175,35 +176,6 @@ tagged `<stamp>_<experiment>`.
 
 To add a candidate, implement `trace_db.bench.adapters.base.Adapter` and register it in
 `adapters/__init__.py`.
-
-
-
-The run is valid: fidelity 998/998 and parity 343/343.
-
-| | |
-|---|---|
-| canonical OTLP / OTLP+zstd / B1 store | 5,205 MB / 69.3 MB / **43.9 MB** (0.63× the floor) |
-| B1 by category | payload 34.6 MB · attributes 4.9 · structure 3.4 · other 1.0 |
-| ingest | 18.6 s · 3.1k spans/s · 279 MB/s canonical · peak RSS 7.7 GB |
-
-| class | warm p50 / p95 ms | bytes read p50 / p95 | read calls p50 |
-|---|---|---|---|
-| Q1 trace_open | 2.1 / 2.3 | 1.0 / 1.2 MB | 51 |
-| Q2 call_input | 6.2 / 13.7 | 8.0 / 8.5 MB | 73 |
-| Q3 filter | 2.3 / 2.6 | 1.3 / 1.5 MB | 46 |
-| Q4 text_search | 6.5 / 11.1 | 15.5 / 20.9 MB | 110 |
-| Q5 retry_chain | 13.6 / 36.5 | 9.8 / 10.5 MB | 124 |
-| Q6 cohort | 5.0 / 9.5 | 1.4 / 29.9 MB | 76 |
-
-Raw-trace context is p50 275K tokens and p95 5.4M (estimated). 68.5% of traces exceed
-128K tokens and 22.7% exceed 1M.
-
-How to read this: zstd already removes most of the quadratic prompt repetition *at
-rest* (118× on canonical bytes), so storage-only dedup has less headroom than the
-"92 GB → 1.5 GB" figure suggests, because that one is measured against uncompressed
-data. The repetition still costs **at read time** (Q2 decompresses ~8 MB to return one
-prompt, Q1 opens every file's footer) and **in LLM context** (most traces don't fit a
-128K window). Those are the axes to climb.
 
 ## Reference results
 
