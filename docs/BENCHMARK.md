@@ -47,17 +47,30 @@ table shape (ClickHouse `otel_traces`, Tempo vParquet):
 Every LLM span stores its full message history, so storage grows as O(n²) in the number
 of steps. B1 is set up fairly (sorted, typed, compressed) so that later gains are real.
 
-## Gates (a run is `valid` only if these pass)
+**B1′: B1 with a rule-selected layout (`parquet_spans@rg=<MiB>,pi=<0|1>,bloom=<ndv>`).**
+`trace-bench sensitivity --tier T` builds a 16-point grid (row-group target 128/32/8/2 MiB ×
+page index × bloom filter on `trace_id`), checks parity for each variant, and picks the one
+with the lowest geometric mean of p50 bytes read over Q1, Q2, Q5 and Q7 whose footprint is
+≤ 1.25× B1. The rule is fixed in `sensitivity.py`. Candidates report headroom against both
+B1 and B1′.
+
+## Gates (a run is `valid` only if every required gate *passes*; skipped is not a pass)
 
 | gate | rule |
 |---|---|
-| fidelity | every trace reconstructed from the store has the same canonical OTLP sha256 as the corpus |
+| source_fidelity | every selected source row round-trips row → OTLP → row (declared normalizations only) |
+| fidelity | every trace reconstructed from the store has the corpus's canonical OTLP bytes |
 | parity | every query instance's normalized result digest equals the oracle's |
+| parity_under_concurrency | every op in the mixed sweep matches the oracle |
+| parity_after_append, fidelity_after_append | after appends, the workload and every trace still match |
+| visibility | every appended batch is visible to an independent reader within 30 s |
+| determinism | deterministic metrics (footprint, I/O, amplification, cost, fidelity counts) are identical across repetitions |
+| inputs_locked | shard, corpus and workload digests equal `bench.lock.json` |
 | durability | *not yet tested*: zero acked events lost after crash, no partial batch visible |
 | access | *not yet tested*: zero results from out-of-scope data |
 
 The oracle (`trace_db.bench.workload.Oracle`) is plain Python over B0 and shares no query
-engine with any adapter.
+engine with any adapter (it does share the attribute-promotion rules in `semconv.py`).
 
 ## Workload (frozen per tier: `data/workload/<tier>/queries.json`)
 
@@ -69,22 +82,31 @@ engine with any adapter.
 | Q4 text_search | exact substring in `status.message` / `error.type` / tool result, plus a zero-hit control | 9 |
 | Q5 retry_chain | chat spans with the same parent and identical input (≥2) + run score outcome | 100 (half with retries) |
 | Q6 cohort | full-corpus aggregates: benchmark×model, benchmark×harness, tool | 3 |
+| Q7 reconstruct | the complete trace as canonical OTLP/JSON (sha256 + bytes), plus a missing-ID control | 51 |
 
-## Metrics (scorecard v2)
+Instance counts are for `s1k`. Q7 makes faithful reconstruction a query class: it gets parity,
+I/O, latency and amplification like every other query.
+
+## Metrics (scorecard v3)
 
 **Climb on deterministic metrics, guard with timing.** Every metric is computed by
 `trace-bench`. "Ideal" is a computed floor, so each metric also shows how much headroom
 is left.
 
-### Gates
-| gate | rule |
+### Repetitions (baked in)
+`run` defaults to **5 repetitions** (reported results use 10), each with a fresh ingest, and 10
+warm trials per query instance. The scorecard's top-level values are per-leaf medians across
+repetitions; `repeats.spread` gives min/max/CV for every metric that varies. Latency
+percentiles are over per-instance medians (n = instances, no pseudo-replication); p95 needs
+n ≥ 20 and p99 n ≥ 1000.
+
+### Faithful reconstruction (tracked, not only gated)
+| metric | definition |
 |---|---|
-| fidelity | every stored trace reconstructs to the corpus's canonical OTLP digest |
-| parity | every query instance matches the oracle (single client) |
-| parity_under_concurrency | every op in the mixed sweep matches the oracle |
-| parity_after_append | after the held-out traces are re-appended, the full workload matches the oracle |
-| visibility | every appended batch becomes visible to an independent reader within 30 s |
-| durability, access | *not yet tested* (crash/partial-publish and scoped-access fixtures) |
+| `corpus.source_fidelity` | rows checked / exact / not representable, mismatch classes, declared normalizations |
+| `fidelity.store` | exact rate, missing, extra, structural mismatch classes (`otlp.diff`), bulk traces/s and MB/s |
+| Q7 | per-trace reconstruction latency, bytes read, amplification |
+| `fidelity.after_append` | mismatches after the append batches |
 
 ### Store-independent (`trace-bench analyze` → `data/workload/<tier>/analysis.json`)
 | family | metric | definition |
@@ -94,36 +116,40 @@ is left.
 | shape | traces with mutation, traces with fork | fork = an earlier input extended by ≥2 different later inputs |
 | shape | prefix-shared input share | bytes of each input already covered by an earlier input's prefix |
 | dedup | payload ceilings | payload bytes: raw → exact-value dedup → message-level dedup (per trace / global), each also zstd-3 compressed |
-| context | tokens per representation | raw trace, skinny timeline (no payloads; tool results ≤300 B, outputs ≤1 KB), gold evidence only |
+| context | tokens per representation | raw trace, final model call (input + output), skinny timeline (no payloads; tool results ≤300 B, outputs ≤1 KB), gold evidence only |
 | context | fit rate | share of traces fitting in 8K / 32K / 128K tokens |
-| context | evidence coverage @ budget | gold evidence derived from trace structure for CQ1 outcome, CQ2 failed LLM calls, CQ3 tool errors and CQ4 final answer. **unit recall** and **complete rate** under raw-head, raw-tail and skinny-head truncation |
+| context | evidence coverage @ budget | uncapped gold evidence for CQ1 outcome, CQ2 failed LLM calls, CQ3 tool errors and CQ4 final answer. **unit recall** and **complete rate** under raw head/tail, final-call head/tail and skinny-head truncation. Skinny coverage is an upper bound for structure-only views |
+| corpus | by benchmark, days, data quality | runs, spans, calls, sizes, success; rebuilt / zero-duration / estimated-token shares; error types |
+| floors | B0 variants; dedup scaling | per-trace zstd-19 long, per-file zstd-9 long window; global dedup on nested 1/8…1 subsets |
 
-Tokens are estimated as UTF-8 bytes / 4 until a pinned offline tokenizer is staged.
+Tokens are UTF-8 bytes ÷ the corpus's median per-call bytes per provider-reported input token
+(`token_calibration`; source-estimated counts excluded). bytes/4 is reported for comparison.
 
 ### Store-dependent
 | family | metric | deterministic? |
 |---|---|---|
 | footprint | store / OTLP+zstd; bytes by category; payload / dedup ceiling | yes |
 | read I/O | bytes read, read calls (≈ range GETs), files opened per query class | yes |
-| read amplification | bytes read ÷ bytes the query returns (Q2: the prompt's size) | yes |
-| latency | warm (10 trials) and cold p50/p95/max; **p99 only when n ≥ 1000** | no |
+| read amplification | bytes read ÷ **zstd-3 size** of the answer (≥ 1× floor); logical-size ratio kept for reference | yes |
+| store fraction read | bytes read ÷ store bytes (the meaningful figure for scans and aggregates) | yes |
+| latency | warm (10 trials) and fresh-connection p50/p95/max over per-instance medians | no |
 | CPU | process CPU-ms per query (all engine threads) | no |
-| concurrency | closed-loop sweep over 1/2/4/8/16 workers, 1000 ops each, mix 70% Q1 / 15% Q3 / 10% Q4 / 5% Q6: QPS, p50/p95/p99, **max QPS with p95 ≤ 50 ms** | no |
-| IO density | bytes read/s at peak QPS ÷ bytes stored ("data temperature") | derived |
-| append | 100 held-out traces in batches of 10: commit latency, **commit→visible** for a separate reader process (5 ms polls), files added, Q1 IO before/after (fragmentation cost) | partly |
+| concurrency | closed loop, workers doubling from 1 until p95 > 50 ms (cap 64; `censored` if never breached), 1000 ops each, mix 70% Q1 / 15% Q3 / 10% Q4 / 5% Q6: QPS, p50/p95/p99, process CPU utilization, **max QPS with p95 ≤ 50 ms** | no |
+| IO under load | filesystem bytes and read calls per op, measured in a counted pass at the peak worker count (engine caches on) | no |
+| append | 100 held-out traces in batches of 10: commit latency, **commit→visible** for a separate reader that polls from before the commit (resolution = one poll), files added, per-class IO before/after (fragmentation cost) | partly |
 | ingest | bulk build spans/s, MB/s, CPU-s, peak RSS | no |
 | cost | S3 Standard list prices × stored GB and read calls: $/month, $/month per 1M traces, $ per 1M queries (mixed and per class) | yes (given prices) |
 
 Cache modes:
 - **warm**: one connection, unmeasured warmup pass, engine caches on.
-- **cold**: a fresh in-process DuckDB per query. The OS page cache is *not* dropped.
+- **fresh connection**: a fresh in-process DuckDB per query. The OS page cache is *not* dropped, so this is not a cold-storage measurement.
 - **accounting**: a fresh instance per query, 1 thread, file cache off, every read going
   through a counting fsspec layer.
 
 ## Hill-climbing rule
 
 A new candidate's scorecard counts as an improvement only if all of these hold:
-1. `valid == true` on the same tier, seed and `queries_sha256`.
+1. `valid == true` on the same tier and locked inputs (`inputs_locked` passes), with ≥ 5 repetitions.
 2. It improves its target metric.
 3. No query class gets worse than 1.10× the baseline in p95 bytes read, or 1.25× in p95
    warm latency.
@@ -133,15 +159,15 @@ A new candidate's scorecard counts as an improvement only if all of these hold:
 
 ```bash
 uv sync --extra all
-uv run trace-bench fetch                 # once, needs network (~470 MB)
-uv run trace-bench corpus   --tier s1k
-uv run trace-bench workload --tier s1k
-uv run trace-bench analyze  --tier s1k
-uv run trace-bench ingest   --tier s1k --adapter parquet_spans
-uv run trace-bench run      --tier s1k --adapter parquet_spans
-# -> <main checkout>/runs/s1k/parquet_spans/<stamp>_<experiment>/{scorecard.json,samples.jsonl,summary.md}
+uv run trace-bench fetch                       # once, needs network (~470 MB); shards are then locked
+uv run trace-bench reproduce --tier s1k --repeats 10
+# verify shards -> corpus -> workload -> lock check -> analyze -> sensitivity (B1') -> run B1, B1' -> report
+# -> runs/s1k/reproduce/<stamp>_<exp>/reproduce.json, runs/s1k/report/<stamp>_<exp>/{paper.md,numbers.json,datasets/}
 ```
 
+Single steps: `corpus`, `workload`, `analyze`, `sensitivity`, `run --adapter A [--repeats N]`,
+`report RUN_DIR...`, `lock`, `verify`. `run --require-clean` (and `reproduce` by default)
+refuse to run with uncommitted changes under `src/`, so every result maps to a commit.
 Experiments run in parallel git worktrees (`git worktree add ../trace_db-worktrees/<name> -b exp/<name>`).
 Raw shards and corpora are shared from the main checkout's `data/`. Workloads and
 stores are per worktree. Results from every worktree go to the main checkout's `runs/`,
@@ -150,7 +176,7 @@ tagged `<stamp>_<experiment>`.
 To add a candidate, implement `trace_db.bench.adapters.base.Adapter` and register it in
 `adapters/__init__.py`.
 
-## Reference result: B1 `parquet_spans`, tier `s1k` (2026-12-10, M4 Max, DuckDB 2.0.1)
+
 
 The run is valid: fidelity 998/998 and parity 343/343.
 
@@ -178,3 +204,9 @@ rest* (118× on canonical bytes), so storage-only dedup has less headroom than t
 data. The repetition still costs **at read time** (Q2 decompresses ~8 MB to return one
 prompt, Q1 opens every file's footer) and **in LLM context** (most traces don't fit a
 128K window). Those are the axes to climb.
+
+## Reference results
+
+Reference numbers are not kept in this file, because hand-copied numbers drift (they did). The
+current reference is the latest generated report: `runs/s1k/report/latest_<experiment>/paper.md`
+and `numbers.json`, produced by `trace-bench reproduce --tier s1k`.
