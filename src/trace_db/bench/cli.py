@@ -1,0 +1,79 @@
+"""``trace-bench``: build corpora and workloads, ingest stores, run scorecards."""
+
+from __future__ import annotations
+
+import argparse
+
+from trace_db.bench import paths
+
+
+def _fetch(args: argparse.Namespace) -> None:
+    from huggingface_hub import hf_hub_download
+
+    from trace_db.bench.corpus import SOURCE_REPO, SOURCE_REVISION
+
+    for i in range(9):
+        f = f"data/train/{i:04d}.parquet"
+        hf_hub_download(SOURCE_REPO, f, repo_type="dataset", revision=SOURCE_REVISION,
+                        local_dir=paths.RAW_EXGENTIC.parents[1])  # fmt: skip
+        print("ok", f)
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(prog="trace-bench")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("fetch", help="download the pinned Exgentic traces-v2 shards (needs network)")
+    c = sub.add_parser("corpus", help="sample a tier and write canonical OTLP (B0)")
+    c.add_argument("--tier", default="dev")
+    c.add_argument("--seed", type=int, default=0)
+    w = sub.add_parser("workload", help="generate frozen queries + oracle answers for a tier")
+    w.add_argument("--tier", default="dev")
+    w.add_argument("--seed", type=int, default=0)
+    w.add_argument("--n", type=int, default=100, help="instances per point-query class")
+    i = sub.add_parser("ingest", help="build an adapter's store from the tier corpus")
+    i.add_argument("--tier", default="dev")
+    i.add_argument("--adapter", default="parquet_spans")
+    r = sub.add_parser("run", help="gates + metrics -> runs/<tier>/<adapter>/<stamp>/scorecard.json")
+    r.add_argument("--tier", default="dev")
+    r.add_argument("--adapter", default="parquet_spans")
+    r.add_argument("--trials", type=int, default=3)
+    r.add_argument("--threads", type=int, default=8)
+    r.add_argument("--skip-fidelity", action="store_true")
+    r.add_argument("--classes", nargs="*")
+    a = sub.add_parser("all", help="corpus -> workload -> ingest -> run")
+    a.add_argument("--tier", default="dev")
+    a.add_argument("--adapter", default="parquet_spans")
+
+    args = p.parse_args(argv)
+    if args.cmd == "fetch":
+        _fetch(args)
+    elif args.cmd == "corpus":
+        from trace_db.bench import corpus
+
+        print(corpus.build(args.tier, seed=args.seed))
+    elif args.cmd == "workload":
+        from trace_db.bench import workload
+
+        print(workload.build(args.tier, seed=args.seed, n=args.n))
+    elif args.cmd == "ingest":
+        import json
+
+        from trace_db.bench import runner
+
+        print(json.dumps(runner.ingest(args.adapter, args.tier), indent=1))
+    elif args.cmd == "run":
+        from trace_db.bench import runner
+
+        runner.run(args.adapter, args.tier, trials=args.trials, threads=args.threads,
+                   fidelity=not args.skip_fidelity, classes=args.classes)  # fmt: skip
+    elif args.cmd == "all":
+        from trace_db.bench import corpus, runner, workload
+
+        corpus.build(args.tier)
+        workload.build(args.tier)
+        runner.ingest(args.adapter, args.tier)
+        runner.run(args.adapter, args.tier)
+
+
+if __name__ == "__main__":
+    main()

@@ -12,8 +12,11 @@ dependencies = []
 lance = ["pylance", "lancedb", "pyarrow"]
 duckdb = ["duckdb", "pyarrow"]
 parquet = ["pyarrow"]
-bench = ["trace-db[lance,duckdb]", "huggingface-hub"]
+bench = ["trace-db[lance,duckdb]", "huggingface-hub", "fsspec", "zstandard"]
 all = ["trace-db[lance,duckdb,bench]"]
+
+[project.scripts]
+trace-bench = "trace_db.bench.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.8", "mypy>=1.13"]
@@ -26,11 +29,16 @@ build-backend = "hatchling.build"
 packages = ["src/trace_db"]
 
 [tool.ruff]
-line-length = 100
+line-length = 120
 target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+# compact literal fixtures read better unwrapped
+"tests/*" = ["E501"]
+"src/trace_db/bench/synthetic.py" = ["E501"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -43,3 +51,7 @@ markers = [
 strict = true
 packages = ["trace_db"]
 mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = ["pyarrow", "pyarrow.*", "fsspec", "fsspec.*", "zstandard"]
+ignore_missing_imports = true

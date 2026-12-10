@@ -1,0 +1,39 @@
+"""Store adapter contract. Every candidate implements this; the runner owns timing,
+validation and reporting (see the execution plan's harness spec)."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from typing import Any, Literal, Protocol
+
+Mode = Literal["warm", "cold", "accounting"]
+
+
+class Connection(Protocol):
+    def run(self, query: dict[str, Any]) -> Any:
+        """Execute one query instance and return its raw (un-normalized) result."""
+
+    def io(self) -> dict[str, int] | None:
+        """Cumulative I/O counters (accounting mode only), else None."""
+
+    def close(self) -> None: ...
+
+
+class Adapter(Protocol):
+    name: str
+    description: str
+
+    def ingest(self, tier: str) -> dict[str, Any]:
+        """Build the store from the tier's canonical OTLP corpus. Returns counts."""
+
+    def footprint(self, tier: str) -> dict[str, Any]:
+        """Retained bytes, total and by category (payload, attributes, structure, ...)."""
+
+    def reconstruct(self, tier: str) -> Iterator[tuple[str, str]]:
+        """Yield (trace_id, canonical OTLP digest) for every stored trace."""
+
+    def connect(self, tier: str, mode: Mode, threads: int) -> Connection:
+        """Open a query connection. ``cold`` must not share caches with prior connections."""
+
+    def settings(self) -> dict[str, Any]:
+        """Engine versions and settings to record in the run manifest."""

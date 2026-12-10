@@ -15,6 +15,7 @@ def test_core_has_no_engine_imports() -> None:
     for mod in ("lance", "lancedb", "duckdb", "pyarrow"):
         sys.modules.pop(mod, None)
     importlib.reload(trace_db)
+    importlib.import_module("trace_db.otlp")
     for mod in ("lance", "lancedb", "duckdb", "pyarrow"):
         assert mod not in sys.modules, f"core import pulled in {mod}"
 
