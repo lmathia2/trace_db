@@ -45,6 +45,26 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--threads", type=int, default=None, help="engine threads per query (default 8)")
     r.add_argument("--skip-fidelity", action="store_true")
     r.add_argument("--classes", nargs="*")
+    r.add_argument("--require-clean", action="store_true", help="refuse to run with uncommitted src/ changes")
+    rp = sub.add_parser("reproduce", help="verify inputs -> corpus -> workload -> analyze -> sensitivity -> run")
+    rp.add_argument("--tier", default="dev")
+    rp.add_argument(
+        "--adapters",
+        nargs="*",
+        default=["parquet_spans", "tuned"],
+        help="adapters to run; 'tuned' = the B1' chosen by the sensitivity sweep",
+    )
+    rp.add_argument("--repeats", type=int, default=None)
+    rp.add_argument("--relock", action="store_true", help="accept changed inputs and rewrite the tier's lock")
+    rp.add_argument("--allow-dirty", action="store_true")
+    sv = sub.add_parser("sensitivity", help="B1 layout sweep on deterministic metrics; picks B1' by a fixed rule")
+    sv.add_argument("--tier", default="dev")
+    sv.add_argument("--variants", nargs="*", help="layout specs like rg=8,pi=1,bloom=256 (default: full grid)")
+    rpt = sub.add_parser("report", help="report datasets, numbers.json and paper.md from scorecards only")
+    rpt.add_argument("runs", nargs="+", help="run directories (each with scorecard.json)")
+    rpt.add_argument("--tier", default="dev")
+    rpt.add_argument("--sensitivity", default=None, help="sensitivity run dir (default: latest for this experiment)")
+    rpt.add_argument("--template", default=None)
     lk = sub.add_parser("lock", help="record the tier's input digests (shards, corpus, workload) in bench.lock.json")
     lk.add_argument("--tier", default="dev")
     vf = sub.add_parser("verify", help="check the tier's inputs against bench.lock.json")
@@ -83,7 +103,23 @@ def main(argv: list[str] | None = None) -> None:
         runner.run(args.adapter, args.tier, repeats=args.repeats or runner.REPEATS,
                    trials=args.trials or runner.TRIALS, threads=args.threads or runner.THREADS,
                    fidelity=not args.skip_fidelity, classes=args.classes, mixed=not args.no_mixed,
-                   append=not args.no_append)  # fmt: skip
+                   append=not args.no_append, require_clean=args.require_clean)  # fmt: skip
+    elif args.cmd == "reproduce":
+        from trace_db.bench import reproduce
+
+        reproduce.run(args.tier, adapters=args.adapters, repeats=args.repeats, relock=args.relock,
+                      require_clean=not args.allow_dirty)  # fmt: skip
+    elif args.cmd == "sensitivity":
+        from trace_db.bench import sensitivity
+
+        sensitivity.run(args.tier, args.variants)
+    elif args.cmd == "report":
+        from pathlib import Path
+
+        from trace_db.bench import report
+
+        report.build(args.runs, tier=args.tier, sensitivity_dir=args.sensitivity,
+                     template=Path(args.template) if args.template else None)  # fmt: skip
     elif args.cmd in ("lock", "verify"):
         import json
 

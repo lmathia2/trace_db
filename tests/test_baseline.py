@@ -129,3 +129,22 @@ def test_aggregate_medians_and_determinism_gate() -> None:
     bad = runner.aggregate([sc(1.0, 10), sc(1.0, 11)])
     assert bad["gates"]["determinism"]["status"] == "fail" and not bad["valid"]
     assert bad["gates"]["determinism"]["varying_deterministic_metrics"] == ["queries.Q1.io.bytes_read.p50"]
+
+
+def test_accounting_connections_do_not_leak_file_descriptors(tmp_path: Path) -> None:
+    import os
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from trace_db.bench.adapters.parquet_spans import DuckConn
+
+    f = tmp_path / "x.parquet"
+    pq.write_table(pa.table({"trace_id": ["a", "b"]}), f)
+    fd_dir = "/dev/fd" if os.path.isdir("/dev/fd") else f"/proc/{os.getpid()}/fd"
+    before = len(os.listdir(fd_dir))
+    for _ in range(50):
+        c = DuckConn([str(f)], "accounting", 1)
+        c.con.execute("SELECT count(*) FROM spans").fetchall()
+        c.close()
+    assert len(os.listdir(fd_dir)) - before < 5

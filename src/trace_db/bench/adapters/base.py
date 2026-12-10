@@ -6,7 +6,9 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any, Literal, Protocol
 
-Mode = Literal["warm", "cold", "accounting"]
+# warm: engine caches on · cold: fresh instance (OS page cache not dropped) · accounting: 1 thread, caches
+# off, reads counted · warm_counted: like warm (caches on, N threads) but reads counted at the FS boundary
+Mode = Literal["warm", "cold", "accounting", "warm_counted"]
 
 
 class Connection(Protocol):

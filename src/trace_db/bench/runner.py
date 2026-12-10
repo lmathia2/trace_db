@@ -102,6 +102,31 @@ def _git() -> dict[str, Any]:
         return {}
 
 
+def _storage(path: Path) -> dict[str, Any]:
+    """Filesystem and device backing ``path`` (stores live here)."""
+    out: dict[str, Any] = {}
+    try:
+        df = subprocess.run(["df", "-P", str(path)], capture_output=True, text=True).stdout.splitlines()[-1].split()
+        out["device"], out["mount"] = df[0], df[-1]
+        for line in subprocess.run(["mount"], capture_output=True, text=True).stdout.splitlines():
+            if line.startswith(df[0] + " on " + df[-1]):
+                out["fs"] = line.split("(", 1)[1].split(",", 1)[0]
+        if sys.platform == "darwin":
+            info = subprocess.run(["diskutil", "info", df[0]], capture_output=True, text=True).stdout
+            for line in info.splitlines():
+                k, _, v = line.strip().partition(":")
+                if k in ("Solid State", "Device / Media Name", "Protocol", "File System Personality"):
+                    out[k.lower().replace(" / ", "_").replace(" ", "_")] = v.strip()
+    except (OSError, IndexError):
+        pass
+    return out
+
+
+def _env_lock() -> dict[str, Any]:
+    p = paths.ROOT / "uv.lock"
+    return {"uv_lock_sha256": hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else None}
+
+
 def _hardware() -> dict[str, Any]:
     hw: dict[str, Any] = {
         "platform": platform.platform(),
@@ -219,8 +244,10 @@ def _headroom(fp: dict[str, Any], analysis_: dict[str, Any] | None, qreport: dic
 
 def run(adapter_name: str, tier: str, *, repeats: int = REPEATS, trials: int = TRIALS, threads: int = THREADS,
         fidelity: bool = True, classes: list[str] | None = None, mixed: bool = True, append: bool = True,
-        reingest: bool = True) -> Path:  # fmt: skip
+        reingest: bool = True, require_clean: bool = False) -> Path:  # fmt: skip
     """Run ``repeats`` independent repetitions (fresh ingest each) and write the aggregate scorecard."""
+    if require_clean and _git().get("dirty_src", True):
+        raise SystemExit("refusing to run: uncommitted changes under src/ (results must map to a commit)")
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     run_id = f"{stamp}_{paths.EXPERIMENT}"
     out_dir = paths.RUNS / tier / adapter_name / run_id
@@ -470,15 +497,15 @@ def _run_once(adapter_name: str, tier: str, out_dir: Path, analysis_: dict[str, 
         mixed_report = loadtest.mixed(
             adapter, tier, queries, expected, threads=threads, levels=loadtest.LEVELS, ops=loadtest.OPS_PER_LEVEL
         )
-        mb = {c: sum(m["bytes_read"]) / len(m["bytes_read"]) for c, m in io.items() if m.get("bytes_read")}
+        il = mixed_report["io_during_load"]
         best = max(mixed_report["levels"].values(), key=lambda v: v["qps"])
-        w = sum(mixed_report["mix"].values())
-        bytes_per_query = sum(mb.get(c, 0) * wt / w for c, wt in mixed_report["mix"].items())
         mixed_report["io_density"] = {
-            "bytes_per_query_mean": round(bytes_per_query),
-            "gb_read_per_s_at_peak": round(best["qps"] * bytes_per_query / 1e9, 4),
-            "read_per_s_per_gb_stored": round(best["qps"] * bytes_per_query / max(1, fp["total_bytes"]), 2),
-            "note": "derived: accounting bytes per class x achieved peak QPS",
+            "bytes_per_op_under_load": il["bytes_per_op"],
+            "fs_mb_per_s_at_peak_workers": il["measured_mb_per_s"],
+            "fs_reads_per_s_per_gb_stored": round(il["bytes_read"] / il["wall_s"] / max(1, fp["total_bytes"]), 3),
+            "peak_qps": best["qps"],
+            "cpu_utilization_at_peak": best["cpu_utilization"],
+            "note": "measured: filesystem bytes during a counted pass at the peak worker count, engine caches on",
         }
     append_report: dict[str, Any] = {"status": "skipped"}
     if append:
@@ -557,6 +584,8 @@ def _run_once(adapter_name: str, tier: str, out_dir: Path, analysis_: dict[str, 
             },
             "python": sys.version.split()[0],
             "hardware": _hardware(),
+            "storage": _storage(paths.store_dir(tier, adapter_name)),
+            "environment": _env_lock(),
             "git": _git(),
         },
     }

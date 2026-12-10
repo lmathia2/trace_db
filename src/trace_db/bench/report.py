@@ -1,0 +1,272 @@
+"""Generate report artifacts from scorecards only: ``trace-bench report RUN_DIR [RUN_DIR ...]``.
+
+Outputs, under ``runs/<tier>/report/<stamp>_<experiment>/``:
+
+datasets/*.json   chart/table data as ``{rows, meta}``; meta names this module (with its source) and the
+                  exact scorecards used, so every figure traces back to a run
+numbers.json      every scorecard, the analysis and the sensitivity sweep flattened to ``alias.path`` keys
+paper.md          the paper template rendered with ``{{alias.path|format}}`` placeholders resolved from
+                  numbers.json; an unresolved placeholder is an error, so the paper cannot carry a stale
+                  or hand-typed figure
+
+Aliases: ``b1`` = parquet_spans, ``b1t`` = the B1' layout variant (``parquet_spans@...``), ``an`` = the
+store-independent analysis, ``sens`` = the sensitivity sweep, ``corpus`` = the corpus manifest summary.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from trace_db.bench import analysis, corpus, paths
+
+MB = 1e6
+CLASS_LABELS = {
+    "Q1_trace_open": "Q1 open trace", "Q2_call_input": "Q2 one LLM input", "Q3_filter": "Q3 filter",
+    "Q4_text_search": "Q4 text search", "Q5_retry_chain": "Q5 retry chain", "Q6_cohort": "Q6 cohort",
+    "Q7_reconstruct": "Q7 reconstruct trace",
+}  # fmt: skip
+TEMPLATE = paths.ROOT / "docs" / "reports" / "paper.md.tmpl"
+
+
+def _alias(adapter: str) -> str:
+    return "b1" if adapter == "parquet_spans" else "b1t" if adapter.startswith("parquet_spans@") else adapter
+
+
+def flatten(d: Any, prefix: str = "", out: dict[str, Any] | None = None) -> dict[str, Any]:
+    out = {} if out is None else out
+    if isinstance(d, dict):
+        for k, v in d.items():
+            flatten(v, f"{prefix}.{k}" if prefix else str(k), out)
+    elif isinstance(d, list):
+        for i, v in enumerate(d):
+            flatten(v, f"{prefix}[{i}]", out)
+    else:
+        out[prefix] = d
+    return out
+
+
+def _spread(sc: dict[str, Any], path: str) -> tuple[Any, Any]:
+    s = sc.get("repeats", {}).get("spread", {}).get(path)
+    v = flatten(sc).get(path)
+    return (s["min"], s["max"]) if s else (v, v)
+
+
+_PLACEHOLDER = re.compile(r"\{\{\s*([^}|]+?)\s*(?:\|\s*([^}]+?)\s*)?\}\}")
+
+
+def render_template(text: str, numbers: dict[str, Any]) -> str:
+    """Replace ``{{key|fmt}}``. fmt is a Python format spec, or one of: mb (bytes→MB), x (ratio×),
+    pct (share→%), int, or a spec prefixed with '/1e6' etc. is not supported: derive values in numbers."""
+    missing: list[str] = []
+
+    def sub(m: re.Match[str]) -> str:
+        key, fmt = m.group(1), m.group(2) or ""
+        if key not in numbers or numbers[key] is None:
+            missing.append(key)
+            return "??"
+        v = numbers[key]
+        if fmt == "mb":
+            return f"{v / MB:,.1f} MB"
+        if fmt == "pct":
+            return f"{v * 100:.1f}%"
+        if fmt.startswith("x"):
+            return f"{v:{fmt[1:] or ',.1f'}}×"
+        if fmt == "int":
+            return f"{round(v):,}"
+        return f"{v:{fmt}}" if fmt else str(v)
+
+    out = _PLACEHOLDER.sub(sub, text)
+    if missing:
+        raise SystemExit(f"paper template references values not in numbers.json: {sorted(set(missing))[:20]}")
+    return out
+
+
+def derived(scs: dict[str, dict[str, Any]], an: dict[str, Any], sens: dict[str, Any] | None) -> dict[str, Any]:
+    """Ratios and conversions the paper quotes, computed here (never by hand)."""
+    d: dict[str, Any] = {}
+    for a, sc in scs.items():
+        fp, q = sc["footprint"], sc["queries"]
+        d[f"{a}.d.store_vs_canonical_x"] = fp["canonical_otlp_bytes"] / fp["store_bytes"]
+        d[f"{a}.d.peak_rss_gib"] = sc["ingest"]["peak_rss_mb"] / 1024
+        for c in q:
+            lo, hi = _spread(sc, f"queries.{c}.warm_ms.p50")
+            d[f"{a}.d.{c}.warm_p50_min"], d[f"{a}.d.{c}.warm_p50_max"] = lo, hi
+        m = sc.get("mixed", {})
+        if "levels" in m:
+            best = max(m["levels"].values(), key=lambda v: v["qps"])
+            d[f"{a}.d.peak_qps"], d[f"{a}.d.peak_workers"] = best["qps"], best["workers"]
+            lo, hi = _spread(sc, "mixed.max_qps_at_slo")
+            d[f"{a}.d.max_qps_at_slo_min"], d[f"{a}.d.max_qps_at_slo_max"] = lo, hi
+        ap = sc.get("append", {})
+        if "files_before" in ap:
+            d[f"{a}.d.append_files_x"] = ap["files_after"] / ap["files_before"]
+            d[f"{a}.d.q1_files_after_append_x"] = ap["q1_io_after"]["files_opened"] / ap["q1_io_before"]["files_opened"]
+            d[f"{a}.d.q1_bytes_after_append_x"] = ap["q1_io_after"]["bytes_read"] / ap["q1_io_before"]["bytes_read"]
+    b0 = an.get("b0_floor", {}).get("bytes", {})
+    tot = an["corpus"]["overall"]
+    if "b1" in scs:
+        fp = scs["b1"]["footprint"]
+        for k, v in b0.items():
+            d[f"an.d.b0.{k}_mb"] = v / MB
+            d[f"an.d.b1_vs_{k}_x"] = fp["store_bytes"] / v
+        dd = an["dedup"]
+        payload = fp["by_category"]["payload"]
+        d["an.d.payload_vs_per_trace_floor_x"] = payload / dd["message_dedup_per_trace_zstd_bytes"]
+        d["an.d.payload_vs_global_floor_x"] = payload / dd["message_dedup_global_zstd_bytes"]
+    cx = an["context"]["tokens"]
+    d["an.d.raw_over_gold_medians_x"] = cx["raw"]["p50"] / max(1, cx["gold_minimal"]["p50"])
+    d["an.d.runs"] = tot["runs"]
+    if sens:
+        d["sens.d.variants"] = len(sens["variants"])
+    return {k: (round(v, 6) if isinstance(v, float) and math.isfinite(v) else v) for k, v in d.items()}
+
+
+def datasets(
+    scs: dict[str, dict[str, Any]], an: dict[str, Any], sens: dict[str, Any] | None
+) -> dict[str, list[dict[str, Any]]]:
+    ds: dict[str, list[dict[str, Any]]] = {}
+    ds["corpus_by_benchmark"] = [
+        {"benchmark": b, "runs": v["runs"], "spans": v["spans"], "chat_calls_p50": v["chat_calls_per_run"]["p50"],
+         "tool_calls_p50": v["tool_calls_per_run"]["p50"], "raw_mb_p50": v["raw_mb_per_run"]["p50"],
+         "raw_mb_max": v["raw_mb_per_run"]["max"], "duration_s_p50": v["duration_s"]["p50"],
+         "success_rate": v["success_rate"], "harnesses": len(v["harnesses"]), "models": len(v["models"]),
+         "rebuilt_span_share": v["quality"]["spans_rebuilt_share"],
+         "zero_duration_share": v["quality"]["spans_zero_duration_share"]}
+        for b, v in an["corpus"]["by_benchmark"].items()
+    ]  # fmt: skip
+    q = an["corpus"]["overall"]["quality"]
+    ds["data_quality"] = [{"flag": k.removesuffix("_share"), "share": v} for k, v in q.items() if k.endswith("_share")]
+    ds["gates"] = [
+        {"system": a, "gate": g, "status": v["status"]} for a, sc in scs.items() for g, v in sc["gates"].items()
+    ]
+    ds["fidelity"] = [
+        {"system": a, "source_exact_rate": sc["fidelity"]["source"].get("exact_rate"),
+         "store_exact_rate": sc["fidelity"]["store"].get("exact_rate"),
+         "store_traces": sc["fidelity"]["store"].get("traces"),
+         "after_append_mismatched": sc["fidelity"]["after_append"].get("mismatched"),
+         "bulk_traces_per_s": sc["fidelity"]["store"].get("traces_per_s"),
+         "q7_bytes_read_mb_p50": sc["queries"].get("Q7_reconstruct", {}).get("io", {}).get("bytes_read", {}).get("p50", 0) / MB,
+         "q7_warm_ms_p50": sc["queries"].get("Q7_reconstruct", {}).get("warm_ms", {}).get("p50")}
+        for a, sc in scs.items()
+    ]  # fmt: skip
+    fp_rows = [
+        {
+            "system": "B0 OTLP JSON + zstd-3 per trace",
+            "mb": scs[next(iter(scs))]["footprint"]["otlp_zstd_bytes"] / MB,
+            "kind": "floor",
+        }
+    ]
+    for k, v in an.get("b0_floor", {}).get("bytes", {}).items():
+        fp_rows.append({"system": f"B0 {k}", "mb": v / MB, "kind": "floor"})
+    for a, sc in scs.items():
+        fp_rows.append({"system": f"{a} store", "mb": sc["footprint"]["store_bytes"] / MB, "kind": "store"})
+        fp_rows.append(
+            {"system": f"{a} payload columns", "mb": sc["footprint"]["by_category"]["payload"] / MB, "kind": "payload"}
+        )
+    dd = an["dedup"]
+    fp_rows += [{"system": "payload floor: per-run message dedup + zstd", "mb": dd["message_dedup_per_trace_zstd_bytes"] / MB, "kind": "ceiling"},
+                {"system": "payload floor: global message dedup + zstd", "mb": dd["message_dedup_global_zstd_bytes"] / MB, "kind": "ceiling"}]  # fmt: skip
+    ds["footprint"] = [{**r, "mb": round(r["mb"], 2)} for r in fp_rows]
+    ds["dedup_scaling"] = dd.get("global_scaling", [])
+    rows = []
+    for a, sc in scs.items():
+        for c, r in sc["queries"].items():
+            lo, hi = _spread(sc, f"queries.{c}.warm_ms.p50")
+            rows.append({
+                "system": a, "query": CLASS_LABELS.get(c, c), "instances": r["instances"],
+                "warm_p50_ms": r["warm_ms"].get("p50"), "warm_p50_ms_min": lo, "warm_p50_ms_max": hi,
+                "warm_p95_ms": r["warm_ms"].get("p95"), "cpu_ms_p50": r["cpu_ms_per_query"].get("p50"),
+                "bytes_read_mb_p50": round(r["io"].get("bytes_read", {}).get("p50", 0) / MB, 3),
+                "read_calls_p50": r["io"].get("read_calls", {}).get("p50"),
+                "files_opened_p50": r["io"].get("files_opened", {}).get("p50"),
+                "read_amp_vs_zstd_p50": r.get("read_amplification_vs_zstd", {}).get("p50"),
+                "store_fraction_read_p50": r.get("store_fraction_read", {}).get("p50"),
+                "usd_per_1m": sc["cost"]["get_usd_per_1m_queries"].get(c),
+            })  # fmt: skip
+    ds["queries"] = rows
+    ds["mixed"] = [
+        {"system": a, "workers": v["workers"], "qps": v["qps"], "p50_ms": v["latency_ms"]["p50"], "p95_ms": v["latency_ms"].get("p95"),
+         "p99_ms": v["latency_ms"].get("p99"), "cpu_utilization": v.get("cpu_utilization"),
+         "qps_min": _spread(sc, f"mixed.levels.{k}.qps")[0], "qps_max": _spread(sc, f"mixed.levels.{k}.qps")[1]}
+        for a, sc in scs.items() if "levels" in sc.get("mixed", {}) for k, v in sc["mixed"]["levels"].items()
+    ]  # fmt: skip
+    ds["append_io"] = [
+        {"system": a, "query": CLASS_LABELS.get(c, c), "files_bulk": sc["queries"][c]["io"]["files_opened"]["mean"],
+         "files_after_append": v["files_opened"], "mb_bulk": round(sc["queries"][c]["io"]["bytes_read"]["mean"] / MB, 3),
+         "mb_after_append": round(v["bytes_read"] / MB, 3)}
+        for a, sc in scs.items() for c, v in sc.get("append", {}).get("io_after_append_by_class", {}).items() if c in sc["queries"]
+    ]  # fmt: skip
+    cx = an["context"]
+    ds["context_tokens"] = [
+        {"representation": k, **{p: round(v[p]) for p in ("p50", "p90", "p99")}} for k, v in cx["tokens"].items()
+    ]
+    ds["context_cov"] = [
+        {"representation": rep, "budget": b, "question": qq, "complete_rate": v["complete_rate"],
+         "unit_recall": v["unit_recall"], "traces": v["traces"]}
+        for rep, bs in cx["coverage"].items() for b, qs in bs.items() for qq, v in qs.items()
+    ]  # fmt: skip
+    sh = an["shape"]
+    ds["shape"] = [{"class": k, "calls": sh["call_input_classes"][k], "share": sh["call_input_class_share"][k]}
+                   for k in ("extends", "identical", "new", "mutated")]  # fmt: skip
+    ds["error_types"] = [{"side": side, "type": k, "count": v}
+                         for side in ("chat_error_types", "tool_error_types")
+                         for k, v in list(an["corpus"]["overall"][side].items())[:8]]  # fmt: skip
+    if sens:
+        ds["sensitivity"] = [
+            {"variant": r["adapter"].split("@", 1)[1], "chosen": r["adapter"] == sens["chosen"],
+             "footprint_mb": round(r["footprint_bytes"] / MB, 2), "row_groups": r["row_groups"],
+             "point_bytes_geomean_kb": round(r["point_bytes_geomean"] / 1e3, 1),
+             **{f"{c.split('_')[0]}_mb": round(r["p50"].get(c, {}).get("bytes_read", 0) / MB, 3) for c in CLASS_LABELS},
+             "parity_mismatches": r["parity_mismatches"]}
+            for r in sens["variants"]
+        ]  # fmt: skip
+    return ds
+
+
+def build(run_dirs: list[str], *, tier: str, sensitivity_dir: str | None = None, template: Path | None = None) -> Path:
+    scs = {}
+    for rd in run_dirs:
+        sc = json.loads((Path(rd) / "scorecard.json").read_text())
+        scs[_alias(sc["adapter"])] = sc
+    an = analysis.load(tier)
+    if an is None:
+        raise SystemExit(f"no analysis for {tier}; run `trace-bench analyze --tier {tier}`")
+    sdir = (
+        Path(sensitivity_dir) if sensitivity_dir else paths.RUNS / tier / "sensitivity" / f"latest_{paths.EXPERIMENT}"
+    )
+    sens = json.loads((sdir / "sensitivity.json").read_text()) if (sdir / "sensitivity.json").exists() else None
+    man = corpus.load_manifest(tier)
+
+    numbers: dict[str, Any] = {}
+    for a, sc in scs.items():
+        flatten(sc, a, numbers)
+    flatten(an, "an", numbers)
+    flatten({k: v for k, v in man.items() if k != "traces"}, "corpus", numbers)
+    if sens:
+        flatten({k: v for k, v in sens.items() if k != "variants"}, "sens", numbers)
+    numbers.update(derived(scs, an, sens))
+
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    out = paths.RUNS / tier / "report" / f"{stamp}_{paths.EXPERIMENT}"
+    (out / "datasets").mkdir(parents=True)
+    meta = [
+        {"label": "report.py", "value": Path(__file__).read_text(), "type": "code", "lang": "python"},
+        {"label": "Scorecards", "value": ", ".join(f"{a}: {sc['run_id']}" for a, sc in scs.items())},
+        {"label": "Tier", "value": tier},
+    ]
+    for name, rows in datasets(scs, an, sens).items():
+        (out / "datasets" / f"{name}.json").write_text(json.dumps({"rows": rows, "meta": meta}))
+    (out / "numbers.json").write_text(json.dumps(numbers, indent=1, sort_keys=True, default=str))
+    tmpl = template or TEMPLATE
+    if tmpl.exists():
+        (out / "paper.md").write_text(render_template(tmpl.read_text(), numbers))
+    latest = paths.RUNS / tier / "report" / f"latest_{paths.EXPERIMENT}"
+    latest.unlink(missing_ok=True)
+    latest.symlink_to(out.name)
+    print(f"[report] wrote {out}")
+    return out

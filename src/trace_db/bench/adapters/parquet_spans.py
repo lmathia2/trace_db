@@ -262,6 +262,18 @@ def _reconstruct_file(path: str) -> list[tuple[str, str]]:
 class ParquetSpans:
     name = "parquet_spans"
     description = "B1 baseline: span-per-row Parquet (zstd-3, sorted by trace_id, daily files) + DuckDB"
+    # Row groups close when the rows' *uncompressed* payload weight (see _row_weight) reaches this.
+    row_group_target_bytes = ROW_GROUP_TARGET_BYTES
+    write_page_index = False
+    bloom_columns: tuple[str, ...] = ()
+
+    def _writer_opts(self, n_rows: int) -> dict[str, Any]:
+        opts: dict[str, Any] = {"compression": "zstd", "compression_level": ZSTD_LEVEL, "write_statistics": True}
+        if self.write_page_index:
+            opts["write_page_index"] = True
+        if self.bloom_columns:
+            opts["bloom_filter_options"] = {c: {"ndv": max(1, n_rows), "fpp": 0.01} for c in self.bloom_columns}
+        return opts
 
     def __init__(self, root: Path | None = None):
         self.root = root  # override the store location (e.g. for append experiments)
@@ -273,6 +285,8 @@ class ParquetSpans:
         return sorted(self.store(tier).glob("date=*/*.parquet"))
 
     # ----------------------------------------------------------------- ingest
+    _ndv_hint = 1 << 16  # bloom filter NDV per row group (only used when bloom_columns is set)
+
     def ingest(self, tier: str, exclude: set[str] | None = None) -> dict[str, Any]:
         cdir = paths.corpus_dir(tier)
         out = self.store(tier)
@@ -285,8 +299,8 @@ class ParquetSpans:
             day = src.name.split("=", 1)[1].split(".", 1)[0]
             ddir = out / f"date={day}"
             ddir.mkdir(parents=True)
-            writer = pq.ParquetWriter(ddir / "part-0000.parquet", SCHEMA, compression="zstd",
-                                      compression_level=ZSTD_LEVEL, write_statistics=True)  # fmt: skip
+            writer = pq.ParquetWriter(ddir / "part-0000.parquet", SCHEMA,
+                                      **self._writer_opts(self._ndv_hint))  # fmt: skip
             buf: list[dict[str, Any]] = []
             weight = 0
             last_trace = ""
@@ -301,7 +315,7 @@ class ParquetSpans:
                 weight += sum(_row_weight(r) for r in rows)
                 n_traces += 1
                 n_spans += len(rows)
-                if weight >= ROW_GROUP_TARGET_BYTES:
+                if weight >= self.row_group_target_bytes:
                     writer.write_table(pa.Table.from_pylist(buf, SCHEMA), row_group_size=len(buf))
                     n_groups += 1
                     buf, weight = [], 0
@@ -334,8 +348,7 @@ class ParquetSpans:
             ddir.mkdir(parents=True, exist_ok=True)
             final = ddir / f"part-append-{batch:05d}.parquet"
             tmp = final.with_suffix(".parquet.tmp")
-            pq.write_table(pa.Table.from_pylist(rows, SCHEMA), tmp, compression="zstd",
-                           compression_level=ZSTD_LEVEL, write_statistics=True)  # fmt: skip
+            pq.write_table(pa.Table.from_pylist(rows, SCHEMA), tmp, **self._writer_opts(len(rows)))
             with open(tmp, "rb") as fh:
                 os.fsync(fh.fileno())
             os.replace(tmp, final)
@@ -385,7 +398,9 @@ class ParquetSpans:
         return {
             "duckdb": duckdb.__version__,
             "pyarrow": pa.__version__,
-            "parquet": {"compression": f"zstd-{ZSTD_LEVEL}", "row_group_target_bytes": ROW_GROUP_TARGET_BYTES,
+            "parquet": {"compression": f"zstd-{ZSTD_LEVEL}",
+                        "row_group_target_uncompressed_payload_bytes": self.row_group_target_bytes,
+                        "page_index": self.write_page_index, "bloom_filters": list(self.bloom_columns),
                         "partitioning": "date=YYYY-MM-DD by trace start", "sort": "trace_id, start_time, span_id"},
         }  # fmt: skip
 
@@ -446,10 +461,11 @@ class DuckConn:
         # Accounting runs single-threaded so read-call counts are stable run to run.
         self.con = duckdb.connect(config={"threads": 1 if mode == "accounting" else threads})
         self.fs: CountingFS | None = None
-        if mode == "accounting":
+        if mode in ("accounting", "warm_counted"):
             self.fs = CountingFS()
             self.con.register_filesystem(self.fs)
-            self.con.execute("SET enable_external_file_cache = false")
+            if mode == "accounting":
+                self.con.execute("SET enable_external_file_cache = false")
             files = [f"{PROTOCOL}://{f}" for f in files]
         file_list = ", ".join("'" + f.replace("'", "''") + "'" for f in files)
         self.con.execute(f"CREATE VIEW spans AS SELECT * FROM read_parquet([{file_list}])")
@@ -502,8 +518,32 @@ class DuckConn:
     def cursor(self) -> DuckConn:
         """A per-thread cursor on the same database (shares its caches) for concurrent runs."""
         c = object.__new__(DuckConn)
-        c.mode, c.fs, c.con = self.mode, None, self.con.cursor()
+        c.mode, c.fs, c.con = self.mode, self.fs, self.con.cursor()
         return c
 
     def close(self) -> None:
         self.con.close()
+        if self.fs is not None:
+            self.fs.close_all()
+
+
+def layout_variant(spec: str, root: Path | None = None) -> ParquetSpans:
+    """B1 with layout knobs from ``rg=<MiB>,pi=<0|1>,bloom=<ndv|0>``; the name keeps the spec.
+
+    rg     row-group target in MiB of uncompressed payload weight (B1: 128)
+    pi     write the Parquet page index
+    bloom  bloom filters on trace_id and span_id with this NDV per row group (0 = none)
+    """
+    kv = dict(part.split("=", 1) for part in spec.split(",") if part)
+    unknown = set(kv) - {"rg", "pi", "bloom"}
+    if unknown:
+        raise SystemExit(f"unknown layout knobs {sorted(unknown)}; use rg, pi, bloom")
+    a = ParquetSpans(root)
+    a.name = f"parquet_spans@{spec}"
+    a.row_group_target_bytes = int(float(kv.get("rg", 128)) * 1024 * 1024)
+    a.write_page_index = kv.get("pi", "0") == "1"
+    ndv = int(kv.get("bloom", "0"))
+    a.bloom_columns = ("trace_id", "span_id") if ndv else ()
+    a._ndv_hint = max(1, ndv)
+    a.description = f"B1 layout variant {spec}"
+    return a

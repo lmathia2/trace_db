@@ -16,7 +16,9 @@ append   build the store without a held-out set of traces, then commit them in s
 from __future__ import annotations
 
 import multiprocessing as mp
+import os
 import random
+import resource
 import shutil
 import threading
 import time
@@ -49,7 +51,9 @@ def _pct(xs: list[float], p: float) -> float:
 def _lat(xs: list[float]) -> dict[str, Any]:
     if not xs:
         return {"n": 0}
-    out = {"n": len(xs), "p50": round(_pct(xs, 0.5), 3), "p95": round(_pct(xs, 0.95), 3), "max": round(max(xs), 3)}
+    out = {"n": len(xs), "p50": round(_pct(xs, 0.5), 3), "max": round(max(xs), 3)}
+    if len(xs) >= 20:  # same floors as runner.MIN_N_P95 / MIN_N_P99
+        out["p95"] = round(_pct(xs, 0.95), 3)
     if len(xs) >= 1000:
         out["p99"] = round(_pct(xs, 0.99), 3)
     return out
@@ -87,24 +91,34 @@ def mixed(adapter: Any, tier: str, queries: list[dict[str, Any]], expected: dict
     report: dict[str, Any] = {"mix": mix, "slo_p95_ms": SLO_P95_MS, "ops_per_level": ops, "levels": {}}
     mismatches = 0
     total_ops = 0
+
+    def cpu_s() -> float:
+        ru = resource.getrusage(resource.RUSAGE_SELF)
+        return ru.ru_utime + ru.ru_stime
+
     for n in levels:
         rng = random.Random(f"{seed}:{n}")
         tasks = [rng.choice(by_class[c]) for c in rng.choices(classes, weights, k=ops)]
         results.clear()
+        c0 = cpu_s()
         t0 = time.perf_counter()
         with ThreadPoolExecutor(max_workers=n) as pool:
             list(pool.map(work, tasks))
         wall = time.perf_counter() - t0
+        cpu_util = (cpu_s() - c0) / wall / (os.cpu_count() or 1)
         lat = [ms for _, ms, _ in results]
         mismatches += sum(1 for *_, ok in results if not ok)
         per_class = {c: _lat([ms for k, ms, _ in results if k == c]) for c in classes}
         report["levels"][str(n)] = {"workers": n, "qps": round(ops / wall, 1), "latency_ms": _lat(lat),
-                                    "per_class_ms": per_class}  # fmt: skip
+                                    "cpu_utilization": round(cpu_util, 3), "per_class_ms": per_class}  # fmt: skip
         total_ops += ops
-        if report["levels"][str(n)]["latency_ms"]["p95"] > SLO_P95_MS:
+        if report["levels"][str(n)]["latency_ms"].get("p95", 0) > SLO_P95_MS:
             break  # SLO breached: higher levels only add queueing
     base.close()
-    ok_levels = [v for v in report["levels"].values() if v["latency_ms"]["p95"] <= SLO_P95_MS]
+    report["io_during_load"] = _counted_load(adapter, tier, queries, by_class, classes, weights, threads=threads,
+                                             workers=max(report["levels"].values(), key=lambda v: v["qps"])["workers"],
+                                             seed=seed, ops=ops)  # fmt: skip
+    ok_levels = [v for v in report["levels"].values() if v["latency_ms"].get("p95", 0) <= SLO_P95_MS]
     report["max_qps_at_slo"] = max((v["qps"] for v in ok_levels), default=0.0)
     report["slo_breached"] = len(ok_levels) < len(report["levels"])
     report["censored"] = not report["slo_breached"]  # sweep hit MAX_WORKERS without breaching the SLO
@@ -113,6 +127,40 @@ def mixed(adapter: Any, tier: str, queries: list[dict[str, Any]], expected: dict
     report["note"] = (f"closed loop; DuckDB threads={threads} per query; service latency (excludes queue wait); "
                       "cursors share one warm database")  # fmt: skip
     return report
+
+
+def _counted_load(adapter: Any, tier: str, queries: list[dict[str, Any]], by_class: dict[str, list[dict[str, Any]]],
+                  classes: list[str], weights: list[float], *, threads: int, workers: int, seed: int,
+                  ops: int) -> dict[str, Any]:  # fmt: skip
+    """Bytes actually requested from the filesystem under load (engine caches on), at the peak level.
+
+    A separate pass through the counting filesystem, so the latency sweep stays uninstrumented."""
+    conn = adapter.connect(tier, "warm_counted", threads)
+    for q in queries:
+        conn.run(q)
+    conn.fs.reset()
+    local = threading.local()
+    rng = random.Random(f"{seed}:counted")
+    tasks = [rng.choice(by_class[c]) for c in rng.choices(classes, weights, k=ops)]
+
+    def work(q: dict[str, Any]) -> None:
+        if not hasattr(local, "cur"):
+            local.cur = conn.cursor()
+        local.cur.run(q)
+
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(work, tasks))
+    wall = time.perf_counter() - t0
+    snap = conn.io() or {}
+    conn.close()
+    return {
+        "workers": workers, "ops": ops, "wall_s": round(wall, 3),
+        "bytes_read": snap.get("bytes_read", 0), "read_calls": snap.get("read_calls", 0),
+        "bytes_per_op": round(snap.get("bytes_read", 0) / ops), "read_calls_per_op": round(snap.get("read_calls", 0) / ops, 2),
+        "measured_mb_per_s": round(snap.get("bytes_read", 0) / wall / 1e6, 2),
+        "note": "warm engine caches; reads counted at the filesystem boundary (OS page cache not involved)",
+    }  # fmt: skip
 
 
 # --------------------------------------------------------------------------- append + freshness
@@ -124,20 +172,23 @@ def _reader(adapter_name: str, root: str, tier: str, req: Any, resp: Any) -> Non
         msg = req.get()
         if msg is None:
             return
-        trace_id, t_commit = msg
+        trace_id = msg
         q = {"class": "Q1_trace_open", "params": {"trace_id": trace_id}}
-        polls, t_visible = 0, None
+        polls, t_visible, poll_ns, last_miss = 0, None, 0, None
         deadline = time.monotonic() + VISIBLE_TIMEOUT_S
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline:  # polling starts before the writer commits
             polls += 1
+            p0 = time.monotonic_ns()
             conn = adapter.connect(tier, "cold", 2)
             rows = conn.run(q)
             conn.close()
+            p1 = time.monotonic_ns()
             if rows:
-                t_visible = time.monotonic_ns()
+                t_visible, poll_ns = p1, p1 - p0
                 break
+            last_miss = p1
             time.sleep(POLL_S)
-        resp.put((trace_id, t_commit, t_visible, polls))
+        resp.put((trace_id, last_miss, t_visible, poll_ns, polls))
 
 
 def _io_pass(
@@ -181,15 +232,20 @@ def append_freshness(adapter_name: str, tier: str, queries: list[dict[str, Any]]
     for b in range(0, len(held), APPEND_BATCH):
         chunk = held[b : b + APPEND_BATCH]
         docs = [corpus.read_trace(cdir, t) for t in chunk]
+        req.put(chunk[-1]["trace_id"])  # reader starts polling now, before the commit
+        time.sleep(0.05)
         t0 = time.monotonic_ns()
         info = adapter.append(tier, docs, b // APPEND_BATCH)
         t_commit = time.monotonic_ns()
-        req.put((chunk[-1]["trace_id"], t_commit))
-        _tid, _tc, t_visible, polls = resp.get(timeout=VISIBLE_TIMEOUT_S + 30)
+        _tid, last_miss, t_visible, poll_ns, polls = resp.get(timeout=VISIBLE_TIMEOUT_S + 30)
         batches.append({
             "traces": len(chunk), "spans": sum(t["n_spans"] for t in chunk), "files": info["files"],
             "bytes": info["bytes"], "commit_ms": round((t_commit - t0) / 1e6, 3),
-            "visible_ms": round((t_visible - t_commit) / 1e6, 3) if t_visible else None, "polls": polls,
+            # first successful poll ended this long after the commit returned; a poll that *started*
+            # before the commit returned can end after it, so the value is bounded by one poll
+            "visible_ms": round((t_visible - t_commit) / 1e6, 3) if t_visible else None,
+            "poll_ms": round(poll_ns / 1e6, 3), "missed_after_commit": bool(last_miss and last_miss > t_commit),
+            "polls": polls,
         })  # fmt: skip
     req.put(None)
     reader.join(timeout=10)
@@ -208,8 +264,11 @@ def append_freshness(adapter_name: str, tier: str, queries: list[dict[str, Any]]
         "commit_ms": _lat(commit),
         "commit_spans_per_s": round(sum(b["spans"] for b in batches) / (sum(commit) / 1e3), 1),
         "visible_after_commit_ms": _lat(visible),
+        "poll_ms": _lat([b["poll_ms"] for b in batches if b["poll_ms"]]),
+        "batches_missed_after_commit": sum(1 for b in batches if b["missed_after_commit"]),
         "not_visible_within_timeout": sum(1 for b in batches if b["visible_ms"] is None),
-        "reader": f"separate process; fresh connection per poll; poll interval {POLL_S * 1e3:.0f} ms",
+        "reader": f"separate process polling continuously from before the commit; fresh connection per poll; "
+        f"{POLL_S * 1e3:.0f} ms sleep between polls; resolution = one poll (poll_ms)",
         "files_before": files_before,
         "files_after": len(adapter.files(tier)),
         "q1_io_before": io_before.get("Q1_trace_open", {}),

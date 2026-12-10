@@ -27,6 +27,7 @@ class CountingFS(LocalFileSystem):  # type: ignore[misc]
 
     def reset(self) -> None:
         self._lock = threading.Lock()
+        self._readers: list[_CountingReader] = getattr(self, "_readers", [])
         self.files_opened = 0
         self.read_calls = 0
         self.bytes_read = 0
@@ -48,9 +49,19 @@ class CountingFS(LocalFileSystem):  # type: ignore[misc]
     def _open(self, path: str, mode: str = "rb", **kwargs: Any) -> Any:
         if "r" not in mode or "+" in mode:
             return super()._open(path, mode, **kwargs)
+        reader = _CountingReader(self._strip_protocol(path), self)
         with self._lock:
             self.files_opened += 1
-        return _CountingReader(self._strip_protocol(path), self)
+            self._readers = [r for r in self._readers if not r.closed]
+            self._readers.append(reader)
+        return reader
+
+    def close_all(self) -> None:
+        """Close every handle this filesystem opened (the engine does not always close them)."""
+        with self._lock:
+            readers, self._readers = self._readers, []
+        for r in readers:
+            r.close()
 
     def _count(self, n: int) -> None:
         with self._lock:
@@ -126,6 +137,9 @@ class _CountingReader:
         if not self.closed:
             os.close(self._fd)
             self.closed = True
+
+    def __del__(self) -> None:
+        self.close()
 
     def __enter__(self) -> _CountingReader:
         return self

@@ -33,9 +33,9 @@ from trace_db.bench import corpus, paths
 from trace_db.bench.semconv import PAYLOAD_KEYS, promoted_value, score_outcome
 from trace_db.otlp import attrs_index, from_any, iter_spans, unix_nano_to_day
 
-SCHEMA = "trace-bench/analysis/v2"
+SCHEMA = "trace-bench/analysis/v3"
 ZSTD_LEVEL = 3
-BYTES_PER_TOKEN = 4  # estimate; see TOKENIZER
+BYTES_PER_TOKEN = 4  # naive estimate, reported for comparison; budgets use the calibrated value
 TOKENIZER = "utf8_bytes/4 estimate"
 BUDGETS = {"8k": 8_000, "32k": 32_000, "128k": 128_000}
 QUESTIONS = {
@@ -44,7 +44,12 @@ QUESTIONS = {
     "CQ3_tool_errors": "Which tool calls errored? (tool spans with ERROR status or Traceback/Error in result)",
     "CQ4_final_answer": "What did the agent finally answer? (output of the last successful chat call)",
 }
-REPRESENTATIONS = ("raw_head", "raw_tail", "skinny_head")
+REPRESENTATIONS = ("raw_head", "raw_tail", "skinny_head", "final_head", "final_tail")
+B0_VARIANTS = {
+    "per_trace_zstd19_long": "each trace its own frame, zstd-19, long-distance matching, 128 MiB window",
+    "per_file_zstd9_long": "each day file one stream (cross-trace), zstd-9, long-distance matching, 128 MiB window",
+}
+SUBSET_FRACTIONS = (0.125, 0.25, 0.5, 1.0)  # nested subsets for dedup-ceiling scaling
 SKINNY_OUTPUT_CAP = 1000
 SKINNY_RESULT_CAP = 300
 
@@ -81,12 +86,18 @@ def _shape_and_dedup(spans: list[dict[str, Any]], aidx: list[dict[str, Any]]) ->
     children: dict[int, set[str]] = defaultdict(set)
     lcp_bytes = 0
     input_bytes = 0
-    n_chat = n_tool = n_err = 0
+    n_chat = n_tool = n_err = n_unclassified = 0
+    err_types: dict[str, int] = defaultdict(int)
+    tool_err_types: dict[str, int] = defaultdict(int)
     for s, a in zip(spans, aidx, strict=True):
         op = promoted_value(a, "gen_ai.operation.name")
+        failed = (s.get("status") or {}).get("code") == 2
         n_chat += op == "chat"
         n_tool += op == "execute_tool"
-        n_err += op == "chat" and (s.get("status") or {}).get("code") == 2
+        n_err += op == "chat" and failed
+        if failed:
+            et = promoted_value(a, "error.type") or "(none)"
+            (err_types if op == "chat" else tool_err_types)[str(et)] += 1
         for key in PAYLOAD_KEYS:
             v = promoted_value(a, key)
             if not isinstance(v, str) or not v:
@@ -100,6 +111,7 @@ def _shape_and_dedup(spans: list[dict[str, Any]], aidx: list[dict[str, Any]]) ->
         inp = promoted_value(a, "gen_ai.input.messages")
         msgs = _messages(inp) if op == "chat" else None
         if msgs is None:
+            n_unclassified += op == "chat"
             continue
         input_bytes += len(inp.encode())
         chain, prefixes, cum, best_parent, best_len, lcp = "", [], 0, None, -1, 0
@@ -130,6 +142,9 @@ def _shape_and_dedup(spans: list[dict[str, Any]], aidx: list[dict[str, Any]]) ->
         "n_chat": n_chat,
         "n_tool": n_tool,
         "n_chat_err": n_err,
+        "n_chat_unclassified": n_unclassified,
+        "err_types": dict(err_types),
+        "tool_err_types": dict(tool_err_types),
         "classes": classes,
         "forks": sum(1 for c in children.values() if len(c) >= 2),
         "payload_raw": raw_payload,
@@ -140,15 +155,30 @@ def _shape_and_dedup(spans: list[dict[str, Any]], aidx: list[dict[str, Any]]) ->
     }
 
 
+def _final_call_text(spans: list[dict[str, Any]], aidx: list[dict[str, Any]]) -> tuple[str, int | None]:
+    """The last LLM call's input + output: what a practitioner would hand a model. (text, output offset)"""
+    for a in reversed(aidx):
+        if promoted_value(a, "gen_ai.operation.name") == "chat":
+            inp = promoted_value(a, "gen_ai.input.messages") or ""
+            out = promoted_value(a, "gen_ai.output.messages") or ""
+            return f"{inp}\n{out}", len(f"{inp}\n".encode()) if out else None
+    return "", None
+
+
 def _context(spans: list[dict[str, Any]], aidx: list[dict[str, Any]]) -> dict[str, Any]:
-    """Gold evidence intervals per question, in raw and skinny serializations."""
+    """Gold evidence units per question, located in each representation (byte intervals).
+
+    Gold evidence is the *full* evidence item (no caps), so a representation that truncates a
+    field (the skinny timeline caps tool results and outputs) only covers the item when the whole
+    item survives. Coverage at a token budget is computed in ``analyze`` with calibrated tokens.
+    """
     order = sorted(range(len(spans)), key=lambda i: (int(spans[i]["startTimeUnixNano"]), spans[i]["spanId"]))
     t0 = int(spans[order[0]]["startTimeUnixNano"]) if spans else 0
-    raw_parts: list[str] = []
-    skinny_parts: list[str] = []
+    final_text, final_out_at = _final_call_text([spans[i] for i in order], [aidx[i] for i in order])
+    final_bytes = len(final_text.encode())
     raw_pos = skinny_pos = 0
     gold: dict[str, list[dict[str, Any]]] = {q: [] for q in QUESTIONS}
-    last_ok_chat: tuple[int, int] | None = None  # (order position, span index)
+    last_ok: dict[str, Any] | None = None
 
     def locate(text: str, base: int, needle: str) -> tuple[int, int] | None:
         k = text.find(needle)
@@ -157,7 +187,15 @@ def _context(spans: list[dict[str, Any]], aidx: list[dict[str, Any]]) -> dict[st
         start = base + len(text[:k].encode())
         return start, start + len(needle.encode())
 
-    for pos, i in enumerate(order):
+    def in_final(value: str) -> tuple[int, int] | None:
+        # values sit JSON-escaped inside the messages JSON; try the escaped form first
+        for needle in (json.dumps(value, ensure_ascii=False)[1:-1], value):
+            iv = locate(final_text, 0, needle) if needle else None
+            if iv:
+                return iv
+        return None
+
+    for i in order:
         s, a = spans[i], aidx[i]
         status = (s.get("status") or {}).get("code", 0)
         op = promoted_value(a, "gen_ai.operation.name")
@@ -187,12 +225,14 @@ def _context(spans: list[dict[str, Any]], aidx: list[dict[str, Any]]) -> dict[st
         skinny_text = _dumps(line)
         skinny_iv = (skinny_pos, skinny_pos + len(skinny_text.encode()))
 
-        def unit(q: str, needle: str | None, minimal: str, raw_text: str = raw_text, raw_pos: int = raw_pos,
+        def unit(q: str, needle: str | None, minimal: str, skinny_ok: bool = True,
+                 final: tuple[int, int] | None = None, raw_text: str = raw_text, raw_pos: int = raw_pos,
                  skinny_iv: tuple[int, int] = skinny_iv) -> None:  # fmt: skip
             raw_iv = locate(raw_text, raw_pos, needle) if needle else None
             if raw_iv is None:  # fall back to the whole span
                 raw_iv = (raw_pos, raw_pos + len(raw_text.encode()))
-            gold[q].append({"raw": raw_iv, "skinny": skinny_iv, "minimal": len(minimal.encode())})
+            gold[q].append({"raw": raw_iv, "skinny": skinny_iv if skinny_ok else None, "final": final,
+                            "minimal": len(minimal.encode())})  # fmt: skip
 
         if outcome:
             unit("CQ1_outcome", _dumps(s.get("events")), _dumps(outcome))
@@ -205,42 +245,35 @@ def _context(spans: list[dict[str, Any]], aidx: list[dict[str, Any]]) -> dict[st
         ):
             rv = a.get("gen_ai.tool.call.result")
             needle = _dumps({"key": "gen_ai.tool.call.result", "value": rv}) if rv else None
-            unit("CQ3_tool_errors", needle, _dumps([line.get("tool"), (result or "")[:SKINNY_RESULT_CAP]]))
+            full = result or ""
+            unit("CQ3_tool_errors", needle, _dumps([line.get("tool"), full]),
+                 skinny_ok=len(full) <= SKINNY_RESULT_CAP, final=in_final(full) if full else None)  # fmt: skip
         if op == "chat" and status != 2 and isinstance(output, str):
-            last_ok_chat = (pos, i)
-        raw_parts.append(raw_text)
-        skinny_parts.append(skinny_text)
+            out_kv = a.get("gen_ai.output.messages")
+            last_ok = {
+                "raw": locate(raw_text, raw_pos, _dumps({"key": "gen_ai.output.messages", "value": out_kv})),
+                "skinny": skinny_iv if len(output) <= SKINNY_OUTPUT_CAP else None,
+                "span": s["spanId"],
+                "minimal": len(output.encode()),
+                "bytes": len(output.encode()),
+            }
         raw_pos += len(raw_text.encode()) + 1
         skinny_pos += len(skinny_text.encode()) + 1
-        if last_ok_chat and last_ok_chat[0] == pos:
-            out_kv = a.get("gen_ai.output.messages")
-            gold_final = {
-                "raw": locate(raw_text, raw_pos - len(raw_text.encode()) - 1,
-                              _dumps({"key": "gen_ai.output.messages", "value": out_kv})),
-                "skinny": skinny_iv,
-                "minimal": len((output or "")[:SKINNY_OUTPUT_CAP].encode()),
-            }  # fmt: skip
-    if last_ok_chat:
-        gold["CQ4_final_answer"] = [gold_final]
-    raw_total, skinny_total = raw_pos, skinny_pos
-    cov: dict[str, Any] = {}
-    for rep in REPRESENTATIONS:
-        total = skinny_total if rep.startswith("skinny") else raw_total
-        key = "skinny" if rep.startswith("skinny") else "raw"
-        for bname, btok in BUDGETS.items():
-            window = btok * BYTES_PER_TOKEN
-            lo, hi = (0, window) if rep.endswith("head") else (max(0, total - window), total)
-            for q, units in gold.items():
-                if not units:
-                    continue
-                ok = sum(1 for u in units if u[key] and lo <= u[key][0] and u[key][1] <= hi)
-                cov[f"{rep}|{bname}|{q}"] = (ok, len(units))
+    if last_ok:
+        # the final call's output is the final answer only if the last call succeeded
+        last_chat = next((spans[i] for i in reversed(order)
+                          if promoted_value(aidx[i], "gen_ai.operation.name") == "chat"), None)  # fmt: skip
+        final_iv = None
+        if last_chat is not None and last_chat["spanId"] == last_ok["span"] and final_out_at is not None:
+            final_iv = (final_out_at, final_out_at + last_ok["bytes"])
+        gold["CQ4_final_answer"] = [{"raw": last_ok["raw"], "skinny": last_ok["skinny"], "final": final_iv,
+                                     "minimal": last_ok["minimal"]}]  # fmt: skip
     return {
-        "raw_bytes": raw_total,
-        "skinny_bytes": skinny_total,
+        "raw_bytes": raw_pos,
+        "skinny_bytes": skinny_pos,
+        "final_bytes": final_bytes,
         "gold_minimal_bytes": sum(u["minimal"] for us in gold.values() for u in us),
-        "gold_units": {q: len(us) for q, us in gold.items()},
-        "coverage": cov,
+        "gold": {q: [(u["raw"], u["skinny"], u["final"]) for u in us] for q, us in gold.items() if us},
     }
 
 
@@ -253,7 +286,26 @@ def _meta(doc: dict[str, Any], spans: list[dict[str, Any]], aidx: list[dict[str,
     models = sorted({m for a in aidx if isinstance(m := promoted_value(a, "gen_ai.request.model"), str)})
     starts = [int(s["startTimeUnixNano"]) for s in spans]
     ends = [int(s.get("endTimeUnixNano") or s["startTimeUnixNano"]) for s in spans]
+
+    def flag(a: dict[str, Any], key: str) -> bool:
+        v = from_any(a[key]) if key in a else None
+        return v is True or (isinstance(v, str) and v.lower() in ("true", "1", "yes"))
+
+    chats = [a for a in aidx if promoted_value(a, "gen_ai.operation.name") == "chat"]
+    quality = {
+        "spans_rebuilt": sum(flag(a, "exgentic.rebuilt") for a in aidx),
+        "spans_parent_synthetic": sum(flag(a, "exgentic.rebuilt.parent_synthetic") for a in aidx),
+        "spans_timestamps_backfilled": sum(flag(a, "exgentic.rebuilt.timestamps.backfilled") for a in aidx),
+        "spans_zero_duration": sum(
+            1 for s in spans if int(s.get("endTimeUnixNano") or 0) <= int(s["startTimeUnixNano"])
+        ),
+        "chat_tokens_estimated": sum(flag(a, "exgentic.usage.tokens_estimated") for a in chats),
+        "chat_missing_input_tokens": sum(promoted_value(a, "gen_ai.usage.input_tokens") is None for a in chats),
+        "chat_missing_input_messages": sum(not promoted_value(a, "gen_ai.input.messages") for a in chats),
+    }
     return {
+        "quality": quality,
+        "status": str(res.get("exgentic.row.status")),
         "benchmark": str(res.get("exgentic.row.benchmark")),
         "harness": str(res.get("exgentic.row.harness")),
         "success": res.get("exgentic.row.success"),
@@ -264,8 +316,8 @@ def _meta(doc: dict[str, Any], spans: list[dict[str, Any]], aidx: list[dict[str,
     }
 
 
-def _calib(aidx: list[dict[str, Any]]) -> list[tuple[str, int, int, int, int]]:
-    """Per LLM call: (model, input bytes, reported input tokens, output bytes, reported output tokens).
+def _calib(aidx: list[dict[str, Any]]) -> list[tuple[str, int, int, int, int, bool]]:
+    """Per LLM call: (model, input bytes, input tokens, output bytes, output tokens, tokens estimated?).
 
     Input bytes count every field the provider tokenizes as input here: messages, system
     instructions and tool definitions."""
@@ -280,7 +332,9 @@ def _calib(aidx: list[dict[str, Any]]) -> list[tuple[str, int, int, int, int]]:
         out_v = promoted_value(a, "gen_ai.output.messages")
         bout = len(out_v.encode()) if isinstance(out_v, str) else 0
         model = promoted_value(a, "gen_ai.request.model") or "unknown"
-        out.append((model, bin_, tin if isinstance(tin, int) else 0, bout, tout if isinstance(tout, int) else 0))
+        v = from_any(a["exgentic.usage.tokens_estimated"]) if "exgentic.usage.tokens_estimated" in a else None
+        est = v is True or (isinstance(v, str) and v.lower() == "true")
+        out.append((model, bin_, tin if isinstance(tin, int) else 0, bout, tout if isinstance(tout, int) else 0, est))
     return out
 
 
@@ -292,22 +346,37 @@ def _trace(doc: dict[str, Any]) -> dict[str, Any]:
             "calib": _calib(aidx), **_shape_and_dedup(spans, aidx), **_context(spans, aidx)}  # fmt: skip
 
 
+def _zstd_long(level: int) -> zstandard.ZstdCompressor:
+    params = zstandard.ZstdCompressionParameters.from_level(level, window_log=27, enable_ldm=True)
+    return zstandard.ZstdCompressor(compression_params=params)
+
+
 def _file(path: str) -> dict[str, Any]:
+    from trace_db.otlp import canonical_bytes
+
     cctx = zstandard.ZstdCompressor(level=ZSTD_LEVEL)
+    c19 = _zstd_long(19)
+    file_stream = _zstd_long(9).compressobj()
+    b0 = {"per_trace_zstd19_long": 0, "per_file_zstd9_long": 0}
     traces = []
     units: dict[str, bytes] = {}
     per_trace_unique = per_trace_unique_zstd = 0
     for doc in corpus.iter_file_traces(Path(path)):
+        data = canonical_bytes(doc, already_canonical=True) + b"\n"
+        b0["per_trace_zstd19_long"] += len(c19.compress(data))
+        b0["per_file_zstd9_long"] += len(file_stream.compress(data))
         t = _trace(doc)
         u = t.pop("unit_bytes")
+        t["unit_keys"] = list(u)
         stream = b"\n".join(u.values())
         per_trace_unique += len(stream)
         per_trace_unique_zstd += len(cctx.compress(stream))
         for k, v in u.items():
             units.setdefault(k, v)
         traces.append(t)
+    b0["per_file_zstd9_long"] += len(file_stream.flush())
     return {"traces": traces, "units": units, "per_trace_unique": per_trace_unique,
-            "per_trace_unique_zstd": per_trace_unique_zstd}  # fmt: skip
+            "per_trace_unique_zstd": per_trace_unique_zstd, "b0": b0}  # fmt: skip
 
 
 # --------------------------------------------------------------------------- aggregate
@@ -348,6 +417,11 @@ def _corpus(traces: list[dict[str, Any]]) -> dict[str, Any]:
             "duration_s": _dist([round(t["meta"]["duration_s"], 1) for t in ts]),
             "success_rate": round(sum(succ) / len(succ), 4) if succ else None,
             "harnesses": dict(sorted(harness.items(), key=lambda kv: -kv[1])),
+            "run_status": dict(sorted(_count(t["meta"]["status"] for t in ts).items(), key=lambda kv: -kv[1])),
+            "quality": _quality(ts),
+            "chat_error_types": _merge_counts(t["err_types"] for t in ts),
+            "tool_error_types": _merge_counts(t["tool_err_types"] for t in ts),
+            "chat_calls_unclassified": sum(t["n_chat_unclassified"] for t in ts),
             "models": dict(sorted(models.items(), key=lambda kv: -kv[1])),
         }
 
@@ -357,12 +431,49 @@ def _corpus(traces: list[dict[str, Any]]) -> dict[str, Any]:
                      "distinct": len(set(days))}}  # fmt: skip
 
 
+def _count(xs: Any) -> dict[str, int]:
+    out: dict[str, int] = defaultdict(int)
+    for x in xs:
+        out[x] += 1
+    return out
+
+
+def _merge_counts(ds: Any) -> dict[str, int]:
+    out: dict[str, int] = defaultdict(int)
+    for d in ds:
+        for k, v in d.items():
+            out[k] += v
+    return dict(sorted(out.items(), key=lambda kv: -kv[1]))
+
+
+def _quality(ts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Data-quality flags: how much of the source is reconstructed, estimated or missing."""
+    spans = sum(t["meta"]["n_spans"] for t in ts) or 1
+    chats = sum(t["n_chat"] for t in ts) or 1
+    q = _merge_counts(t["meta"]["quality"] for t in ts)
+    out: dict[str, Any] = {k: v for k, v in q.items()}
+    for k in ("spans_rebuilt", "spans_parent_synthetic", "spans_timestamps_backfilled", "spans_zero_duration"):
+        out[f"{k}_share"] = round(q.get(k, 0) / spans, 4)
+    for k in ("chat_tokens_estimated", "chat_missing_input_tokens", "chat_missing_input_messages"):
+        out[f"{k}_share"] = round(q.get(k, 0) / chats, 4)
+    out["runs_with_rebuilt_spans_share"] = round(
+        sum(1 for t in ts if t["meta"]["quality"]["spans_rebuilt"]) / len(ts), 4
+    )
+    return out
+
+
 def _calibration(traces: list[dict[str, Any]]) -> dict[str, Any]:
-    """Bytes per provider-reported token; the estimate assumes BYTES_PER_TOKEN."""
+    """Bytes per token on calls with provider-reported usage (source-estimated counts excluded).
+
+    The calibration constant is the **median per-call** input bytes/token: the aggregate ratio is
+    dominated by a few calls whose reported tokens include context the trace does not record
+    (cached or hidden system prompts), so it is reported but not used.
+    """
     calls = [c for t in traces for c in t["calib"]]
-    res: dict[str, Any] = {"assumed_bytes_per_token": BYTES_PER_TOKEN}
+    res: dict[str, Any] = {"naive_bytes_per_token": BYTES_PER_TOKEN,
+                           "calls_source_estimated": sum(1 for c in calls if c[5])}  # fmt: skip
     for side, bi, ti in (("input", 1, 2), ("output", 3, 4)):
-        ok = [c for c in calls if c[ti] > 0 and c[bi] > 0]
+        ok = [c for c in calls if c[ti] > 0 and c[bi] > 0 and not c[5]]
         by_model: dict[str, list[tuple[int, int]]] = defaultdict(list)
         for c in ok:
             by_model[c[0]].append((c[bi], c[ti]))
@@ -371,10 +482,56 @@ def _calibration(traces: list[dict[str, Any]]) -> dict[str, Any]:
             "calls_total": len(calls),
             "bytes_per_token": _dist([round(c[bi] / c[ti], 3) for c in ok]),
             "aggregate_bytes_per_token": round(sum(c[bi] for c in ok) / max(1, sum(c[ti] for c in ok)), 3),
+            "median_bytes_per_token": round(_pct([c[bi] / c[ti] for c in ok], 0.5), 3) if ok else None,
             "by_model": {m: {"calls": len(v), "aggregate_bytes_per_token": round(sum(b for b, _ in v) / sum(t for _, t in v), 3)}
                          for m, v in sorted(by_model.items(), key=lambda kv: -len(kv[1]))[:10]},
         }  # fmt: skip
     return res
+
+
+def _coverage(traces: list[dict[str, Any]], bpt: float) -> dict[str, Any]:
+    """Share of evidence items (unit_recall) and of traces (complete_rate) that survive each budget."""
+    out: dict[str, Any] = {}
+    totals = {"raw": "raw_bytes", "skinny": "skinny_bytes", "final": "final_bytes"}
+    slot = {"raw": 0, "skinny": 1, "final": 2}
+    for rep in REPRESENTATIONS:
+        kind, end = rep.rsplit("_", 1)
+        for bname, btok in BUDGETS.items():
+            window = btok * bpt
+            for q in QUESTIONS:
+                rows = []
+                for t in traces:
+                    units = t["gold"].get(q)
+                    if not units:
+                        continue
+                    total = t[totals[kind]]
+                    lo, hi = (0, window) if end == "head" else (max(0, total - window), total)
+                    ok = sum(1 for u in units if (iv := u[slot[kind]]) and lo <= iv[0] and iv[1] <= hi)
+                    rows.append((ok, len(units)))
+                if rows:
+                    ok_n, tot = sum(r[0] for r in rows), sum(r[1] for r in rows)
+                    out.setdefault(rep, {}).setdefault(bname, {})[q] = {
+                        "unit_recall": round(ok_n / tot, 4),
+                        "complete_rate": round(sum(1 for r in rows if r[0] == r[1]) / len(rows), 4),
+                        "traces": len(rows),
+                    }
+    return out
+
+
+def _dedup_scaling(traces: list[dict[str, Any]], units: dict[str, bytes]) -> list[dict[str, Any]]:
+    """Global message-dedup ceiling on nested subsets (stable order by sha256(trace_id))."""
+    order = sorted(traces, key=lambda t: _h(t["trace_id"]))
+    rows = []
+    for frac in SUBSET_FRACTIONS:
+        sub = order[: max(1, round(frac * len(order)))]
+        keys: dict[str, None] = {}
+        for t in sub:
+            keys.update(dict.fromkeys(t["unit_keys"]))
+        stream = b"\n".join(units[k] for k in keys)
+        z = len(zstandard.ZstdCompressor(level=ZSTD_LEVEL).compress(stream))
+        rows.append({"traces": len(sub), "unique_bytes_per_trace": round(len(stream) / len(sub)),
+                     "unique_zstd_bytes_per_trace": round(z / len(sub))})  # fmt: skip
+    return rows
 
 
 def analyze(tier: str, workers: int | None = None) -> dict[str, Any]:
@@ -382,6 +539,7 @@ def analyze(tier: str, workers: int | None = None) -> dict[str, Any]:
     traces: list[dict[str, Any]] = []
     units: dict[str, bytes] = {}
     ptu = ptuz = 0
+    b0: dict[str, int] = defaultdict(int)
     with ProcessPoolExecutor(max_workers=workers) as ex:
         for res in ex.map(_file, files):
             traces.extend(res["traces"])
@@ -389,6 +547,9 @@ def analyze(tier: str, workers: int | None = None) -> dict[str, Any]:
                 units.setdefault(k, v)
             ptu += res["per_trace_unique"]
             ptuz += res["per_trace_unique_zstd"]
+            for k, v in res["b0"].items():
+                b0[k] += v
+    traces.sort(key=lambda t: t["trace_id"])  # deterministic regardless of worker scheduling
     global_stream = b"\n".join(units.values())
     global_zstd = len(zstandard.ZstdCompressor(level=ZSTD_LEVEL).compress(global_stream))
 
@@ -417,41 +578,38 @@ def analyze(tier: str, workers: int | None = None) -> dict[str, Any]:
         "message_dedup_global_bytes": len(global_stream),
         "message_dedup_global_zstd_bytes": global_zstd,
         "unit": "input/output messages split per message; other payload fields as whole values",
+        "global_scaling": _dedup_scaling(traces, units),
     }
+    calib = _calibration(traces)
+    bpt = calib["input"]["median_bytes_per_token"] or BYTES_PER_TOKEN
     context: dict[str, Any] = {
-        "tokenizer": TOKENIZER,
+        "tokenizer": f"calibrated: UTF-8 bytes / {bpt} (median per-call bytes per provider-reported input token)",
+        "bytes_per_token": bpt,
         "questions": QUESTIONS,
         "tokens": {
-            "raw": _dist([t["raw_bytes"] / BYTES_PER_TOKEN for t in traces]),
-            "skinny_timeline": _dist([t["skinny_bytes"] / BYTES_PER_TOKEN for t in traces]),
-            "gold_minimal": _dist([t["gold_minimal_bytes"] / BYTES_PER_TOKEN for t in traces]),
+            "raw": _dist([t["raw_bytes"] / bpt for t in traces]),
+            "skinny_timeline": _dist([t["skinny_bytes"] / bpt for t in traces]),
+            "final_call": _dist([t["final_bytes"] / bpt for t in traces]),
+            "gold_minimal": _dist([t["gold_minimal_bytes"] / bpt for t in traces]),
         },
+        "tokens_naive_bytes4": {"raw": _dist([t["raw_bytes"] / BYTES_PER_TOKEN for t in traces])},
         "raw_to_gold_ratio": _dist([t["raw_bytes"] / max(1, t["gold_minimal_bytes"]) for t in traces]),
         "fit_rate": {
-            rep: {b: round(sum(1 for t in traces if t[f"{rep}_bytes"] <= n * BYTES_PER_TOKEN) / len(traces), 4)
+            rep: {b: round(sum(1 for t in traces if t[f"{rep}_bytes"] <= n * bpt) / len(traces), 4)
                   for b, n in BUDGETS.items()}
-            for rep in ("raw", "skinny")
+            for rep in ("raw", "skinny", "final")
         },
-        "coverage": {},
+        "coverage": _coverage(traces, bpt),
+        "note": "gold evidence is the full item (uncapped); skinny covers an item only if the whole item is in "
+                "its line, so skinny coverage is an upper bound for structure-only views, not a model result",
     }  # fmt: skip
-    for rep in REPRESENTATIONS:
-        for b in BUDGETS:
-            for q in QUESTIONS:
-                k = f"{rep}|{b}|{q}"
-                rows = [t["coverage"][k] for t in traces if k in t["coverage"]]
-                if not rows:
-                    continue
-                ok, tot = sum(r[0] for r in rows), sum(r[1] for r in rows)
-                context["coverage"].setdefault(rep, {}).setdefault(b, {})[q] = {
-                    "unit_recall": round(ok / tot, 4),
-                    "complete_rate": round(sum(1 for r in rows if r[0] == r[1]) / len(rows), 4),
-                    "traces": len(rows),
-                }
+    canonical = sum(t["raw_bytes"] for t in traces)
     out = {
         "schema": SCHEMA,
         "tier": tier,
         "corpus": _corpus(traces),
-        "token_calibration": _calibration(traces),
+        "token_calibration": calib,
+        "b0_floor": {"variants": B0_VARIANTS, "bytes": dict(b0), "canonical_bytes_approx": canonical},
         "shape": shape,
         "dedup": dedup,
         "context": context,

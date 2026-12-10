@@ -20,13 +20,15 @@ metrics; data review and scale-up plan.
 - [x] A7 Input lock `bench.lock.json` (shard sha256, corpus digest, workload digests); `trace-bench
       lock|verify`; gate `inputs_locked`; dev rebuild verified bit-identical.
 - [x] A8 `valid` requires every required gate to *pass* (skipped ≠ pass). (W9)
-- [ ] A9 Manifest: storage device + filesystem, `uv.lock` sha256, exact command, refuse dirty tree for
+- [x] A9 Manifest: storage device + filesystem, `uv.lock` sha256, exact command, refuse dirty tree for
       reported runs. (W9)
-- [ ] A10 `trace-bench report <run>`: report datasets + paper numbers generated from the scorecard only
+- [x] A10 `trace-bench report <run>`: report datasets + paper numbers generated from the scorecard only
       (replaces `scripts/report_data.py`). (W7)
-- [ ] A11 `trace-bench reproduce --tier T`: verify → corpus → verify → workload → verify → analyze → run
+- [x] A11 `trace-bench reproduce --tier T`: verify → corpus → verify → workload → verify → analyze → run
       → report.
-- [ ] A12 Re-lock s1k after the workload change (Q7) and verify a from-scratch rebuild is bit-identical.
+- [x] A12 dev: `reproduce` rebuilt corpus + workload from shards; lock verified bit-identical; both systems valid.
+- [~] A13 s1k: `trace-bench reproduce --tier s1k --repeats 10 --relock` (workload changed: Q7) on a clean commit.
+- [x] A14 Fixed: counted file handles leaked FDs across accounting connections (EMFILE); regression test.
 
 ## F. Faithful reconstruction (tracked metrics, not just a gate)
 
@@ -45,23 +47,25 @@ metrics; data review and scale-up plan.
 
 - [x] R1 Read amplification vs zstd-compressed result (correct ≥1× floor) + store fraction read for
       scans/aggregates; logical-bytes ratio kept but no longer headlined. (W2)
-- [ ] R2 Tuned baseline B1′ (`parquet_spans_tuned`): small row groups, page index, bloom filter on
-      trace_id; same schema. Headroom stated against B1′. (W1, M3)
-- [ ] R3 Mixed sweep: measured filesystem bytes during the sweep (counted warm pass at peak level) and
+- [x] R2 Tuned baseline B1′: a guessed config was *worse* (Q1 4.5 MB vs 1.0 MB), so B1′ is chosen by
+      `trace-bench sensitivity`: 16-variant layout grid (row group 128/32/8/2 MiB × page index × bloom),
+      deterministic metrics + parity, selection rule fixed in code (min geomean point-query bytes,
+      footprint ≤ 1.25× B1). (W1, M3)
+- [x] R3 Mixed sweep: measured filesystem bytes during the sweep (counted warm pass at peak level) and
       process CPU utilization per level; drop the derived GB/s figure. (W3, W4)
-- [ ] R4 Visibility: reader polls continuously from before commit; report poll resolution; claim
+- [x] R4 Visibility: reader polls continuously from before commit; report poll resolution; claim
       reframed. (W8)
-- [ ] R5 Context: uncapped gold evidence (no circularity); comparators final-call conversation and raw
+- [x] R5 Context: uncapped gold evidence (no circularity); comparators final-call conversation and raw
       tail; calibrated tokens; skinny reported as structure-only upper bound. (M5, W5)
-- [ ] R6 Storage floor: B0 variants (per-trace zstd-19 long, per-file long-window); dedup ceiling scaling
+- [x] R6 Storage floor: B0 variants (per-trace zstd-19 long, per-file long-window); dedup ceiling scaling
       over nested subsets (250/500/1000; s10k later). (W6)
-- [ ] R7 Backing data for claims: error-type distribution; unclassified-call denominator; mutation
+- [x] R7 Backing data for claims: error-type distribution; unclassified-call denominator; mutation
       definition stated. (minors)
 - [x] R8 Corpus characterization + token calibration in `analyze`. (M2, M7)
 
 ## C. Runs
 
-- [ ] C1 Final s1k: B1 and B1′, `--repeats 10`, clean commit, locked inputs, all gates pass.
+- [~] C1 Final s1k: B1 and B1′, `--repeats 10`, clean commit, locked inputs, all gates pass (running).
 
 ## D. Paper
 
@@ -78,5 +82,10 @@ metrics; data review and scale-up plan.
 
 ## S. Data review and scale (user request)
 
-- [~] S1 Data review + scale-up options (background research).
+- [x] S1 Data review + scale-up options. Findings: 27% of spans rebuilt, 20.5% zero-duration (fabricated
+      timing), retries mostly rate limits, mutation mostly one harness; no tenants/scopes; no public 10^6+
+      dataset with full per-call inputs. Recommended tiers: s1k/s10k real → synthetic twin validated on s10k
+      → m1 (10^6 hybrid) → m10 (10^7) → 10^8/10^9 only as cloud metadata stress tests.
+- [x] S1b Data-quality flags now computed in `analyze` (rebuilt/zero-duration/estimated-token shares,
+      error types, run status), so the paper cites them reproducibly.
 - [ ] S2 Fold findings into paper §Data and a scale-up plan (tiers, generator design) for a later experiment.
