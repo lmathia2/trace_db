@@ -32,7 +32,7 @@ from trace_db.bench import corpus, paths
 from trace_db.bench.adapters.base import Mode
 from trace_db.bench.iocount import PROTOCOL, CountingFS
 from trace_db.bench.semconv import PAYLOAD_KEYS, PROMOTED
-from trace_db.otlp import any_kind, dumps_any, iter_spans, trace_digest
+from trace_db.otlp import any_kind, dumps_any, iter_spans, trace_digest, unix_nano_to_day
 
 ROW_GROUP_TARGET_BYTES = 128 * 1024 * 1024
 ZSTD_LEVEL = 3
@@ -263,13 +263,19 @@ class ParquetSpans:
     name = "parquet_spans"
     description = "B1 baseline: span-per-row Parquet (zstd-3, sorted by trace_id, daily files) + DuckDB"
 
+    def __init__(self, root: Path | None = None):
+        self.root = root  # override the store location (e.g. for append experiments)
+
+    def store(self, tier: str) -> Path:
+        return self.root or paths.store_dir(tier, self.name)
+
     def files(self, tier: str) -> list[Path]:
-        return sorted(paths.store_dir(tier, self.name).glob("date=*/*.parquet"))
+        return sorted(self.store(tier).glob("date=*/*.parquet"))
 
     # ----------------------------------------------------------------- ingest
-    def ingest(self, tier: str) -> dict[str, Any]:
+    def ingest(self, tier: str, exclude: set[str] | None = None) -> dict[str, Any]:
         cdir = paths.corpus_dir(tier)
-        out = paths.store_dir(tier, self.name)
+        out = self.store(tier)
         if out.exists():
             import shutil
 
@@ -286,6 +292,8 @@ class ParquetSpans:
             last_trace = ""
             for doc in corpus.iter_file_traces(src):
                 rows = span_rows(doc)
+                if exclude and rows and rows[0]["trace_id"] in exclude:
+                    continue
                 if rows and rows[0]["trace_id"] < last_trace:
                     raise RuntimeError("corpus not sorted by trace_id within day")
                 last_trace = rows[0]["trace_id"] if rows else last_trace
@@ -307,6 +315,32 @@ class ParquetSpans:
             "row_groups": n_groups,
             "files": len(self.files(tier)),
         }
+
+    def append(self, tier: str, docs: list[dict[str, Any]], batch: int) -> dict[str, Any]:
+        """Commit a small batch as new files (one per day touched): write temp, then atomic rename.
+
+        This is the baseline's only append path: no compaction, so each batch adds files.
+        """
+        by_day: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for doc in docs:
+            rows = span_rows(doc)
+            if rows:
+                day = unix_nano_to_day(min(r["start_time"] for r in rows))
+                by_day[day].extend(rows)
+        written = 0
+        for day, rows in sorted(by_day.items()):
+            rows.sort(key=lambda r: (r["trace_id"], r["start_time"], r["span_id"]))
+            ddir = self.store(tier) / f"date={day}"
+            ddir.mkdir(parents=True, exist_ok=True)
+            final = ddir / f"part-append-{batch:05d}.parquet"
+            tmp = final.with_suffix(".parquet.tmp")
+            pq.write_table(pa.Table.from_pylist(rows, SCHEMA), tmp, compression="zstd",
+                           compression_level=ZSTD_LEVEL, write_statistics=True)  # fmt: skip
+            with open(tmp, "rb") as fh:
+                os.fsync(fh.fileno())
+            os.replace(tmp, final)
+            written += final.stat().st_size
+        return {"files": len(by_day), "bytes": written}
 
     # ----------------------------------------------------------------- footprint
     def footprint(self, tier: str) -> dict[str, Any]:
@@ -446,6 +480,12 @@ class DuckConn:
 
     def io(self) -> dict[str, int] | None:
         return self.fs.snapshot() if self.fs else None
+
+    def cursor(self) -> DuckConn:
+        """A per-thread cursor on the same database (shares its caches) for concurrent runs."""
+        c = object.__new__(DuckConn)
+        c.mode, c.fs, c.con = self.mode, None, self.con.cursor()
+        return c
 
     def close(self) -> None:
         self.con.close()

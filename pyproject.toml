@@ -39,6 +39,10 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 # compact literal fixtures read better unwrapped
 "tests/*" = ["E501"]
 "src/trace_db/bench/synthetic.py" = ["E501"]
+# report renderers and summaries are long f-strings
+"src/trace_db/bench/runner.py" = ["E501"]
+"src/trace_db/bench/analysis.py" = ["E501"]
+"scripts/*" = ["E501"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

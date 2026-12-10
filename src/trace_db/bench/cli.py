@@ -30,13 +30,17 @@ def main(argv: list[str] | None = None) -> None:
     w.add_argument("--tier", default="dev")
     w.add_argument("--seed", type=int, default=0)
     w.add_argument("--n", type=int, default=100, help="instances per point-query class")
+    an = sub.add_parser("analyze", help="store-independent shape / dedup ceiling / context headroom")
+    an.add_argument("--tier", default="dev")
     i = sub.add_parser("ingest", help="build an adapter's store from the tier corpus")
     i.add_argument("--tier", default="dev")
     i.add_argument("--adapter", default="parquet_spans")
     r = sub.add_parser("run", help="gates + metrics -> runs/<tier>/<adapter>/<stamp>/scorecard.json")
     r.add_argument("--tier", default="dev")
     r.add_argument("--adapter", default="parquet_spans")
-    r.add_argument("--trials", type=int, default=3)
+    r.add_argument("--trials", type=int, default=10)
+    r.add_argument("--no-mixed", action="store_true", help="skip the concurrent mixed workload")
+    r.add_argument("--no-append", action="store_true", help="skip the append/freshness experiment")
     r.add_argument("--threads", type=int, default=8)
     r.add_argument("--skip-fidelity", action="store_true")
     r.add_argument("--classes", nargs="*")
@@ -55,6 +59,13 @@ def main(argv: list[str] | None = None) -> None:
         from trace_db.bench import workload
 
         print(workload.build(args.tier, seed=args.seed, n=args.n))
+    elif args.cmd == "analyze":
+        import json
+
+        from trace_db.bench import analysis
+
+        res = analysis.analyze(args.tier)
+        print(json.dumps({k: res[k] for k in ("shape", "dedup")}, indent=1))
     elif args.cmd == "ingest":
         import json
 
@@ -65,12 +76,14 @@ def main(argv: list[str] | None = None) -> None:
         from trace_db.bench import runner
 
         runner.run(args.adapter, args.tier, trials=args.trials, threads=args.threads,
-                   fidelity=not args.skip_fidelity, classes=args.classes)  # fmt: skip
+                   fidelity=not args.skip_fidelity, classes=args.classes, mixed=not args.no_mixed,
+                   append=not args.no_append)  # fmt: skip
     elif args.cmd == "all":
-        from trace_db.bench import corpus, runner, workload
+        from trace_db.bench import analysis, corpus, runner, workload
 
         corpus.build(args.tier)
         workload.build(args.tier)
+        analysis.analyze(args.tier)
         runner.ingest(args.adapter, args.tier)
         runner.run(args.adapter, args.tier)
 

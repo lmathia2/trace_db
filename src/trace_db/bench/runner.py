@@ -1,11 +1,16 @@
-"""Benchmark runner: gates, footprint, ingest, query timing/IO, context -> scorecard.
+"""Benchmark runner: gates, footprint, ingest, queries, load, cost, headroom -> scorecard.
 
-Scorecard sections (schema ``trace-bench/scorecard/v1``):
-  gates      fidelity + parity must pass or the run is invalid; others are reported
-  footprint  retained bytes vs the B0 OTLP-zstd floor, by category
-  ingest     throughput and resources of the adapter's build from the corpus
-  queries    per class: warm/cold latency, deterministic IO (bytes, read calls, files)
-  context    size of the raw-trace LLM context the baseline would hand a model
+Scorecard sections (schema ``trace-bench/scorecard/v2``):
+  gates      fidelity, parity (single, concurrent, after append), visibility must pass
+  footprint  retained bytes vs the B0 OTLP-zstd floor and the dedup ceilings
+  ingest     throughput and resources of the adapter's bulk build
+  queries    per class: warm/cold latency (p99 when n >= 1000), CPU per query,
+             deterministic IO (bytes, read calls, files) and read amplification
+  mixed      closed-loop concurrency sweep: QPS, latency, max QPS at SLO, IO density
+  append     small-batch commits: commit latency, commit-to-visible, fragmentation cost
+  cost       S3 list-price model from stored bytes and read calls
+  shape / dedup / context   store-independent corpus analysis (see analysis.py)
+  headroom   baseline vs ideal per axis
 """
 
 from __future__ import annotations
@@ -23,11 +28,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from trace_db.bench import corpus, paths, workload
+from trace_db.bench import analysis, corpus, loadtest, paths, workload
 from trace_db.bench.adapters import get_adapter
 
-SCORECARD_SCHEMA = "trace-bench/scorecard/v1"
-TOKEN_EST = "utf8_bytes/4 (estimate; swap for a pinned tokenizer)"
+SCORECARD_SCHEMA = "trace-bench/scorecard/v2"
+# S3 Standard, us-east-1 list prices (fixed inputs so cost is reproducible).
+PRICES = {"storage_gb_month": 0.023, "get_per_1k": 0.0004, "put_per_1k": 0.005}
 
 
 def _peak_rss_mb() -> float:
@@ -50,10 +56,14 @@ def _pct(xs: list[float], p: float) -> float:
 
 
 def _dist(xs: list[float], digits: int = 3) -> dict[str, Any]:
+    """Distribution summary; p99 only with >= 1000 observations (else it is noise)."""
     if not xs:
         return {"n": 0}
-    return {"n": len(xs), "mean": round(sum(xs) / len(xs), digits), "p50": round(_pct(xs, 0.5), digits),
-            "p95": round(_pct(xs, 0.95), digits), "max": round(max(xs), digits)}  # fmt: skip
+    out = {"n": len(xs), "mean": round(sum(xs) / len(xs), digits), "p50": round(_pct(xs, 0.5), digits),
+           "p95": round(_pct(xs, 0.95), digits), "max": round(max(xs), digits)}  # fmt: skip
+    if len(xs) >= 1000:
+        out["p99"] = round(_pct(xs, 0.99), digits)
+    return out
 
 
 def _git() -> dict[str, Any]:
@@ -110,14 +120,64 @@ def ingest(adapter_name: str, tier: str) -> dict[str, Any]:
 # --------------------------------------------------------------------------- run
 
 
-def _check(qs: dict[str, Any], q: dict[str, Any], raw: Any, expected: dict[str, Any], bad: dict[str, str]) -> None:
+def _check(q: dict[str, Any], raw: Any, expected: dict[str, Any], bad: dict[str, str]) -> None:
     d = workload.digest(workload.normalize(q["class"], raw))
     if d != expected[q["qid"]]["digest"]:
         bad[q["qid"]] = d
 
 
-def run(adapter_name: str, tier: str, *, trials: int = 3, threads: int = 8, fidelity: bool = True,
-        classes: list[str] | None = None) -> Path:  # fmt: skip
+def _cost(store_bytes: int, traces: int, io_by_class: dict[str, dict[str, list[float]]],
+          mix: dict[str, float]) -> dict[str, Any]:  # fmt: skip
+    p = PRICES
+    per_class = {
+        c: round(sum(m["read_calls"]) / len(m["read_calls"]) * 1e6 / 1000 * p["get_per_1k"], 4)
+        for c, m in io_by_class.items() if m.get("read_calls")
+    }  # fmt: skip
+    mixed = sum(per_class.get(c, 0.0) * w for c, w in mix.items()) / max(1e-9, sum(mix.values()))
+    return {
+        "prices": p,
+        "storage_usd_month": round(store_bytes / 1e9 * p["storage_gb_month"], 6),
+        "storage_usd_month_per_1m_traces": round(store_bytes / traces * 1e6 / 1e9 * p["storage_gb_month"], 4),
+        "get_usd_per_1m_queries": per_class,
+        "get_usd_per_1m_mixed_queries": round(mixed, 4),
+        "note": "each local read call priced as one S3 range GET (upper bound; S3 readers coalesce)",
+    }
+
+
+def _headroom(fp: dict[str, Any], analysis_: dict[str, Any] | None, qreport: dict[str, Any],
+              cost: dict[str, Any]) -> list[dict[str, Any]]:  # fmt: skip
+    """Baseline value vs. a computed floor/ceiling for each axis. ratio = how far from ideal."""
+    rows: list[dict[str, Any]] = []
+    if analysis_:
+        d = analysis_["dedup"]
+        payload = fp["by_category"].get("payload", 0)
+        for name, key in (("payload vs per-trace message dedup + zstd", "message_dedup_per_trace_zstd_bytes"),
+                          ("payload vs global message dedup + zstd", "message_dedup_global_zstd_bytes")):  # fmt: skip
+            rows.append({"axis": "footprint", "metric": name, "baseline": payload, "ideal": d[key],
+                         "ratio": round(payload / max(1, d[key]), 2), "unit": "bytes"})  # fmt: skip
+        cx = analysis_["context"]
+        rows.append({"axis": "context", "metric": "raw trace tokens vs gold-evidence tokens (p50)",
+                     "baseline": cx["tokens"]["raw"]["p50"], "ideal": cx["tokens"]["gold_minimal"]["p50"],
+                     "ratio": round(cx["tokens"]["raw"]["p50"] / max(1, cx["tokens"]["gold_minimal"]["p50"]), 1),
+                     "unit": "tokens"})  # fmt: skip
+        rows.append({"axis": "context", "metric": "complete-evidence rate @32K, raw head vs skinny timeline (CQ2)",
+                     "baseline": cx["coverage"]["raw_head"]["32k"].get("CQ2_failed_calls", {}).get("complete_rate"),
+                     "ideal": cx["coverage"]["skinny_head"]["32k"].get("CQ2_failed_calls", {}).get("complete_rate"),
+                     "ratio": None, "unit": "share"})  # fmt: skip
+    for c, r in qreport.items():
+        ra = r.get("read_amplification", {})
+        if ra.get("p50") is not None:
+            rows.append({"axis": "read", "metric": f"{c} read amplification (p50, bytes read / bytes returned)",
+                         "baseline": ra["p50"], "ideal": 1.0, "ratio": ra["p50"], "unit": "x"})  # fmt: skip
+    q1 = qreport.get("Q1_trace_open", {}).get("io", {}).get("files_opened", {})
+    if q1:
+        rows.append({"axis": "read", "metric": "Q1 files opened per trace lookup (p50)", "baseline": q1["p50"],
+                     "ideal": 1, "ratio": q1["p50"], "unit": "files"})  # fmt: skip
+    return rows
+
+
+def run(adapter_name: str, tier: str, *, trials: int = 10, threads: int = 8, fidelity: bool = True,
+        classes: list[str] | None = None, mixed: bool = True, append: bool = True) -> Path:  # fmt: skip
     adapter = get_adapter(adapter_name)
     manifest = corpus.load_manifest(tier)
     queries, expected = workload.load(tier)
@@ -125,9 +185,13 @@ def run(adapter_name: str, tier: str, *, trials: int = 3, threads: int = 8, fide
         queries = [q for q in queries if q["class"] in classes]
     tot = manifest["totals"]
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    out_dir = paths.RUNS / tier / adapter_name / stamp
+    out_dir = paths.RUNS / tier / adapter_name / f"{stamp}_{paths.EXPERIMENT}"
     out_dir.mkdir(parents=True)
     log = print
+    analysis_ = analysis.load(tier)
+    if analysis_ is None:
+        log("[analysis] computing corpus shape / dedup / context headroom ...")
+        analysis_ = analysis.analyze(tier)
 
     # ---------------- gates: fidelity
     gates: dict[str, Any] = {}
@@ -157,6 +221,10 @@ def run(adapter_name: str, tier: str, *, trials: int = 3, threads: int = 8, fide
         "ratio_vs_canonical": round(fp["total_bytes"] / tot["canonical_bytes"], 6),
         "bytes_per_span": round(fp["total_bytes"] / tot["spans"], 1),
         "bytes_per_trace": round(fp["total_bytes"] / tot["traces"], 1),
+        "payload_vs_dedup_ceiling": {
+            k: round(fp["by_category"].get("payload", 0) / max(1, analysis_["dedup"][k]), 2)
+            for k in ("message_dedup_per_trace_zstd_bytes", "message_dedup_global_zstd_bytes")
+        },
     }
     ingest_path = paths.store_dir(tier, adapter_name) / "_ingest.json"
     ingest_stats = json.loads(ingest_path.read_text()) if ingest_path.exists() else {"status": "missing"}
@@ -170,36 +238,37 @@ def run(adapter_name: str, tier: str, *, trials: int = 3, threads: int = 8, fide
 
     log(f"[queries] accounting pass ({len(queries)} instances, fresh connection each) ...")
     io: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+    amp: dict[str, list[float]] = defaultdict(list)
     for q in queries:
         conn = adapter.connect(tier, "accounting", threads)
         raw = conn.run(q)
         counters = conn.io() or {}
         conn.close()
-        _check({}, q, raw, expected, bad)
+        _check(q, raw, expected, bad)
         for k, v in counters.items():
             io[q["class"]][k].append(v)
-        samples.append({"qid": q["qid"], "class": q["class"], "mode": "accounting", **counters})
+        rb = expected[q["qid"]].get("result_bytes", 0)
+        if rb > 0 and counters.get("bytes_read"):
+            amp[q["class"]].append(counters["bytes_read"] / rb)
+        samples.append({"qid": q["qid"], "class": q["class"], "mode": "accounting", "result_bytes": rb, **counters})
 
     log(f"[queries] warm pass: 1 warmup + {trials} trials on one connection ...")
     warm: dict[str, list[float]] = defaultdict(list)
+    cpu: dict[str, list[float]] = defaultdict(list)
     conn = adapter.connect(tier, "warm", threads)
     for q in queries:
-        _check({}, q, conn.run(q), expected, bad)
+        _check(q, conn.run(q), expected, bad)
     for trial in range(trials):
         for q in queries:
+            c0 = _cpu_s()
             t0 = time.perf_counter()
             conn.run(q)
             ms = (time.perf_counter() - t0) * 1e3
+            cpu_ms = (_cpu_s() - c0) * 1e3
             warm[q["class"]].append(ms)
-            samples.append(
-                {
-                    "qid": q["qid"],
-                    "class": q["class"],
-                    "mode": "warm",
-                    "trial": trial,
-                    "ms": round(ms, 3),
-                }
-            )
+            cpu[q["class"]].append(cpu_ms)
+            samples.append({"qid": q["qid"], "class": q["class"], "mode": "warm", "trial": trial,
+                            "ms": round(ms, 3), "cpu_ms": round(cpu_ms, 3)})  # fmt: skip
     conn.close()
 
     log("[queries] cold pass: fresh DuckDB instance per query (OS page cache may be warm) ...")
@@ -213,51 +282,85 @@ def run(adapter_name: str, tier: str, *, trials: int = 3, threads: int = 8, fide
         cold[q["class"]].append(ms)
         samples.append({"qid": q["qid"], "class": q["class"], "mode": "cold", "ms": round(ms, 3)})
 
-    gates["parity"] = {"status": "pass" if not bad else "fail", "instances": len(queries), "mismatched": len(bad),
-                       "examples": sorted(bad)[:10]}  # fmt: skip
-    gates["durability"] = {
-        "status": "not_tested",
-        "note": "batch build; publish/crash fixtures not yet implemented",
-    }
-    gates["access"] = {"status": "not_tested", "note": "scoped access fixtures not yet implemented"}
-
     qreport: dict[str, Any] = {}
     for c in workload.QUERY_CLASSES:
         if c not in by_class:
             continue
         sizes = [expected[q["qid"]]["size"] for q in by_class[c]]
+        rbytes = [expected[q["qid"]].get("result_bytes", 0) for q in by_class[c]]
         qreport[c] = {
             "instances": len(by_class[c]),
             "result_size": _dist([float(s) for s in sizes], 1),
+            "result_bytes": _dist([float(b) for b in rbytes], 1),
             "warm_ms": _dist(warm[c]),
             "cold_ms": _dist(cold[c]),
+            "cpu_ms_per_query": _dist(cpu[c]),
             "io": {k: _dist(v, 1) for k, v in io[c].items()},
+            "read_amplification": _dist(amp[c], 1),
         }
 
-    # ---------------- context (baseline: hand the model the raw trace)
-    tok = [t["canonical_bytes"] / 4 for t in manifest["traces"]]
-    context = {
-        "representation": "raw canonical OTLP/JSON of the whole trace",
-        "tokenizer": TOKEN_EST,
-        "tokens_per_trace": _dist(tok, 0),
-        "share_over_128k": round(sum(x > 128_000 for x in tok) / len(tok), 4),
-        "share_over_1m": round(sum(x > 1_000_000 for x in tok) / len(tok), 4),
-        "decisive_evidence_recall": "1.0 by construction (everything included); budgeted variants come later",
-    }
+    # ---------------- load experiments
+    mixed_report: dict[str, Any] = {"status": "skipped"}
+    if mixed:
+        log(f"[mixed] closed-loop concurrency {loadtest.LEVELS} x {loadtest.OPS_PER_LEVEL} ops ...")
+        mixed_report = loadtest.mixed(
+            adapter, tier, queries, expected, threads=threads, levels=loadtest.LEVELS, ops=loadtest.OPS_PER_LEVEL
+        )
+        mb = {c: sum(m["bytes_read"]) / len(m["bytes_read"]) for c, m in io.items() if m.get("bytes_read")}
+        best = max(mixed_report["levels"].values(), key=lambda v: v["qps"])
+        w = sum(mixed_report["mix"].values())
+        bytes_per_query = sum(mb.get(c, 0) * wt / w for c, wt in mixed_report["mix"].items())
+        mixed_report["io_density"] = {
+            "bytes_per_query_mean": round(bytes_per_query),
+            "gb_read_per_s_at_peak": round(best["qps"] * bytes_per_query / 1e9, 4),
+            "read_per_s_per_gb_stored": round(best["qps"] * bytes_per_query / max(1, fp["total_bytes"]), 2),
+            "note": "derived: accounting bytes per class x achieved peak QPS",
+        }
+    append_report: dict[str, Any] = {"status": "skipped"}
+    if append:
+        log("[append] held-out traces committed in small batches; independent reader polls ...")
+        append_report = loadtest.append_freshness(adapter_name, tier, queries, expected)
 
+    gates["parity"] = {"status": "pass" if not bad else "fail", "instances": len(queries), "mismatched": len(bad),
+                       "examples": sorted(bad)[:10]}  # fmt: skip
+    if mixed:
+        gates["parity_under_concurrency"] = {
+            "status": "pass" if mixed_report["parity_mismatches"] == 0 else "fail",
+            "ops": loadtest.OPS_PER_LEVEL * len(loadtest.LEVELS), "mismatched": mixed_report["parity_mismatches"],
+        }  # fmt: skip
+    if append:
+        pa_ = append_report["parity_after_append"]
+        gates["parity_after_append"] = {"status": "pass" if pa_["mismatched"] == 0 else "fail", **pa_}
+        gates["visibility"] = {
+            "status": "pass" if append_report["not_visible_within_timeout"] == 0 else "fail",
+            "batches": len(append_report["batches"]),
+            "not_visible_within_timeout": append_report["not_visible_within_timeout"],
+        }
+    gates["durability"] = {"status": "not_tested", "note": "crash/partial-publish fixtures not yet implemented"}
+    gates["access"] = {"status": "not_tested", "note": "scoped access fixtures not yet implemented"}
+
+    cost = _cost(fp["total_bytes"], tot["traces"], io, loadtest.MIX)
     qfile = paths.workload_dir(tier) / "queries.json"
+    required = ("fidelity", "parity", "parity_under_concurrency", "parity_after_append", "visibility")
     scorecard = {
         "schema": SCORECARD_SCHEMA,
         "adapter": adapter_name,
         "description": adapter.description,
+        "experiment": paths.EXPERIMENT,
         "tier": tier,
-        "run_id": stamp,
-        "valid": gates["fidelity"]["status"] in ("pass", "skipped") and gates["parity"]["status"] == "pass",
+        "run_id": f"{stamp}_{paths.EXPERIMENT}",
+        "valid": all(gates[g]["status"] in ("pass", "skipped") for g in required if g in gates),
         "gates": gates,
         "footprint": footprint,
         "ingest": ingest_stats,
         "queries": qreport,
-        "context": context,
+        "mixed": mixed_report,
+        "append": append_report,
+        "cost": cost,
+        "shape": analysis_["shape"],
+        "dedup": analysis_["dedup"],
+        "context": analysis_["context"],
+        "headroom": _headroom(fp, analysis_, qreport, cost),
         "manifest": {
             "corpus": {
                 "source": manifest["source"],
@@ -265,10 +368,7 @@ def run(adapter_name: str, tier: str, *, trials: int = 3, threads: int = 8, fide
                 "totals": tot,
                 "eligible_by_benchmark": manifest["selection"]["eligible_by_benchmark"],
             },  # fmt: skip
-            "workload": {
-                "queries_sha256": hashlib.sha256(qfile.read_bytes()).hexdigest(),
-                "instances": len(queries),
-            },
+            "workload": {"queries_sha256": hashlib.sha256(qfile.read_bytes()).hexdigest(), "instances": len(queries)},
             "engine": adapter.settings(),
             "threads": threads,
             "trials": trials,
@@ -288,9 +388,9 @@ def run(adapter_name: str, tier: str, *, trials: int = 3, threads: int = 8, fide
         for s in samples:
             fh.write(json.dumps(s) + "\n")
     (out_dir / "summary.md").write_text(render(scorecard))
-    latest = paths.RUNS / tier / adapter_name / "latest"
+    latest = paths.RUNS / tier / adapter_name / f"latest_{paths.EXPERIMENT}"
     latest.unlink(missing_ok=True)
-    latest.symlink_to(stamp)
+    latest.symlink_to(out_dir.name)
     log(render(scorecard))
     log(f"\nwrote {out_dir}")
     return out_dir
@@ -300,43 +400,72 @@ def _mb(b: float) -> str:
     return f"{b / 1e6:,.1f} MB"
 
 
+def _g(d: dict[str, Any], k: str) -> Any:
+    return d.get(k, "–")
+
+
 def render(sc: dict[str, Any]) -> str:
-    fp, ing = sc["footprint"], sc["ingest"]
-    g = sc["gates"]
+    fp, ing, g = sc["footprint"], sc["ingest"], sc["gates"]
+    gate_txt = " · ".join(f"{k} {v['status']}" for k, v in g.items())
     lines = [
         f"# {sc['adapter']} · tier {sc['tier']} · {sc['run_id']}",
         "",
-        f"valid: **{sc['valid']}** · fidelity {g['fidelity']['status']} · parity {g['parity']['status']}"
-        f" ({g['parity']['mismatched']}/{g['parity']['instances']} mismatched)",
+        f"valid: **{sc['valid']}** · {gate_txt}",
         "",
         "## Footprint",
         f"- store {_mb(fp['store_bytes'])} · OTLP+zstd floor {_mb(fp['otlp_zstd_bytes'])}"
-        f" · canonical OTLP {_mb(fp['canonical_otlp_bytes'])}",
-        f"- ratio vs OTLP+zstd **{fp['ratio_vs_otlp_zstd']}** · {fp['bytes_per_span']:,} B/span",
+        f" · canonical OTLP {_mb(fp['canonical_otlp_bytes'])} · ratio vs floor **{fp['ratio_vs_otlp_zstd']}**",
         "- by category: " + ", ".join(f"{k} {_mb(v)}" for k, v in fp["by_category"].items()),
+        f"- payload vs dedup ceilings: {fp.get('payload_vs_dedup_ceiling')}",
         "",
         "## Ingest",
-        f"- {ing.get('wall_s')} s wall · {ing.get('spans_per_s')} spans/s · {ing.get('canonical_mb_per_s')} MB/s"
-        f" canonical · peak RSS {ing.get('peak_rss_mb')} MB",
+        f"- {_g(ing, 'wall_s')} s · {_g(ing, 'spans_per_s')} spans/s · {_g(ing, 'canonical_mb_per_s')} MB/s"
+        f" · peak RSS {_g(ing, 'peak_rss_mb')} MB",
         "",
-        "## Queries",
-        "| class | n | warm p50 / p95 ms | cold p50 / p95 ms | bytes read p50 / p95 | read calls p50 | files p50 |",
-        "|---|---|---|---|---|---|---|",
+        "## Queries (single client)",
+        "| class | n | warm p50/p95/p99 ms | cold p50/p95 | CPU ms p50 | bytes read p50/p95 | read amp p50 "
+        "| read calls p50 | files p50 |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for c, r in sc["queries"].items():
-        io = r["io"]
+        io, w = r["io"], r["warm_ms"]
         br = io.get("bytes_read", {})
         lines.append(
-            f"| {c} | {r['instances']} | {r['warm_ms'].get('p50')} / {r['warm_ms'].get('p95')}"
-            f" | {r['cold_ms'].get('p50')} / {r['cold_ms'].get('p95')}"
-            f" | {_mb(br.get('p50', 0))} / {_mb(br.get('p95', 0))}"
-            f" | {io.get('read_calls', {}).get('p50')} | {io.get('files_opened', {}).get('p50')} |"
+            f"| {c} | {r['instances']} | {_g(w, 'p50')} / {_g(w, 'p95')} / {_g(w, 'p99')}"
+            f" | {_g(r['cold_ms'], 'p50')} / {_g(r['cold_ms'], 'p95')} | {_g(r['cpu_ms_per_query'], 'p50')}"
+            f" | {_mb(br.get('p50', 0))} / {_mb(br.get('p95', 0))} | {_g(r['read_amplification'], 'p50')}x"
+            f" | {_g(io.get('read_calls', {}), 'p50')} | {_g(io.get('files_opened', {}), 'p50')} |"
         )
-    cx = sc["context"]["tokens_per_trace"]
-    lines += [
-        "",
-        "## Raw-trace LLM context (est. tokens)",
-        f"- p50 {cx['p50']:,.0f} · p95 {cx['p95']:,.0f} · max {cx['max']:,.0f}"
-        f" · over 128K: {sc['context']['share_over_128k']:.1%} · over 1M: {sc['context']['share_over_1m']:.1%}",
-    ]
+    m = sc["mixed"]
+    if "levels" in m:
+        lines += ["", f"## Mixed workload (closed loop, mix {m['mix']}, SLO p95 ≤ {m['slo_p95_ms']} ms)",
+                  "| workers | QPS | p50 | p95 | p99 |", "|---|---|---|---|---|"]  # fmt: skip
+        for v in m["levels"].values():
+            lat = v["latency_ms"]
+            lines.append(f"| {v['workers']} | {v['qps']} | {lat['p50']} | {lat['p95']} | {_g(lat, 'p99')} |")
+        lines.append(f"- max QPS at SLO: **{m['max_qps_at_slo']}** · IO density {m.get('io_density')}")
+    a = sc["append"]
+    if "batches" in a:
+        lines += ["", "## Append + freshness",
+                  f"- {a['held_out_traces']} held-out traces in batches of {a['batch_traces']}: commit p50"
+                  f" {a['commit_ms']['p50']} ms · visible-after-commit p50 {a['visible_after_commit_ms'].get('p50')} /"
+                  f" max {a['visible_after_commit_ms'].get('max')} ms",
+                  f"- files {a['files_before']} → {a['files_after']} · Q1 files opened {a['q1_io_before'].get('files_opened')}"
+                  f" → {a['q1_io_after'].get('files_opened')} · Q1 bytes {a['q1_io_before'].get('bytes_read')} →"
+                  f" {a['q1_io_after'].get('bytes_read')}"]  # fmt: skip
+    co = sc["cost"]
+    lines += ["", "## Cost model (S3 Standard list prices)",
+              f"- storage ${co['storage_usd_month']}/month (this tier) · ${co['storage_usd_month_per_1m_traces']}/month"
+              f" per 1M traces · GET ${co['get_usd_per_1m_mixed_queries']} per 1M mixed queries"]  # fmt: skip
+    sh, cx = sc["shape"], sc["context"]
+    lines += ["", "## Workload shape",
+              f"- chat calls/trace p50 {sh['chat_calls_per_trace']['p50']} · chat error rate {sh['chat_error_rate']}"
+              f" · call input classes {sh['call_input_class_share']} · traces with mutation {sh['traces_with_mutation']}"
+              f" · with fork {sh['traces_with_fork']}",
+              "", "## Context",
+              f"- tokens p50: raw {cx['tokens']['raw']['p50']:,.0f} · skinny {cx['tokens']['skinny_timeline']['p50']:,.0f}"
+              f" · gold {cx['tokens']['gold_minimal']['p50']:,.0f} · fit rate {cx['fit_rate']}",
+              "", "## Headroom (baseline vs ideal)", "| axis | metric | baseline | ideal | gap |", "|---|---|---|---|---|"]  # fmt: skip
+    for h in sc["headroom"]:
+        lines.append(f"| {h['axis']} | {h['metric']} | {h['baseline']} | {h['ideal']} | {h['ratio']} |")
     return "\n".join(lines) + "\n"

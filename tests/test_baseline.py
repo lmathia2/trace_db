@@ -8,7 +8,7 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("zstandard")
 
-from trace_db.bench import paths, runner, workload  # noqa: E402
+from trace_db.bench import analysis, loadtest, paths, runner, workload  # noqa: E402
 from trace_db.bench.adapters.parquet_spans import rows_to_doc, span_rows  # noqa: E402
 from trace_db.bench.corpus import write_docs  # noqa: E402
 from trace_db.bench.sources.exgentic import row_to_otlp  # noqa: E402
@@ -59,14 +59,26 @@ def test_exgentic_row_conversion() -> None:
 
 def test_end_to_end_scorecard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(paths, "DATA", tmp_path / "data")
+    monkeypatch.setattr(paths, "SHARED", tmp_path / "shared")
     monkeypatch.setattr(paths, "RUNS", tmp_path / "runs")
-    write_docs("t", make_corpus(12), source={"synthetic": True})
+    monkeypatch.setattr(loadtest, "LEVELS", (1, 4))
+    monkeypatch.setattr(loadtest, "OPS_PER_LEVEL", 40)
+    write_docs("t", make_corpus(20), source={"synthetic": True})
     workload.build("t", n=8)
+    analysis.analyze("t")
     runner.ingest("parquet_spans", "t")
     out = runner.run("parquet_spans", "t", trials=1, threads=2)
     sc = json.loads((out / "scorecard.json").read_text())
     assert sc["valid"], sc["gates"]
-    assert sc["gates"]["fidelity"]["traces"] == 12
+    assert sc["gates"]["fidelity"]["traces"] == 20
+    for g in ("parity_under_concurrency", "parity_after_append", "visibility"):
+        assert sc["gates"][g]["status"] == "pass", (g, sc["gates"][g])
+    assert sc["append"]["files_after"] > sc["append"]["files_before"]
+    assert sc["mixed"]["levels"]["4"]["qps"] > 0
+    assert all(sc["queries"][c]["read_amplification"]["n"] > 0 for c in ("Q1_trace_open", "Q2_call_input"))
+    shape = sc["shape"]["call_input_classes"]
+    assert shape["identical"] > 0 and shape["extends"] > 0  # synthetic retries + growing history
+    assert sc["dedup"]["message_dedup_global_bytes"] < sc["dedup"]["exact_value_dedup_bytes"]
     expected = json.loads((paths.workload_dir("t") / "expected.json").read_text())
     q5 = [v for k, v in expected.items() if k.startswith("Q5")]
     assert any(v["size"] > 0 for v in q5), "synthetic retry groups should be found"

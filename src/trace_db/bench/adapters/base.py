@@ -16,6 +16,9 @@ class Connection(Protocol):
     def io(self) -> dict[str, int] | None:
         """Cumulative I/O counters (accounting mode only), else None."""
 
+    def cursor(self) -> Connection:
+        """A connection for another thread that shares this one's database and caches."""
+
     def close(self) -> None: ...
 
 
@@ -23,8 +26,11 @@ class Adapter(Protocol):
     name: str
     description: str
 
-    def ingest(self, tier: str) -> dict[str, Any]:
-        """Build the store from the tier's canonical OTLP corpus. Returns counts."""
+    def ingest(self, tier: str, exclude: set[str] | None = None) -> dict[str, Any]:
+        """Build the store from the tier's canonical OTLP corpus (minus ``exclude``). Returns counts."""
+
+    def append(self, tier: str, docs: list[dict[str, Any]], batch: int) -> dict[str, Any]:
+        """Durably commit a small batch of traces; visible to readers that connect afterwards."""
 
     def footprint(self, tier: str) -> dict[str, Any]:
         """Retained bytes, total and by category (payload, attributes, structure, ...)."""

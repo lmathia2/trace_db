@@ -70,17 +70,49 @@ engine with any adapter.
 | Q5 retry_chain | chat spans with the same parent and identical input (≥2) + run score outcome | 100 (half with retries) |
 | Q6 cohort | full-corpus aggregates: benchmark×model, benchmark×harness, tool | 3 |
 
-## Metrics
+## Metrics (scorecard v2)
 
-**Climb on deterministic metrics, guard with timing.**
+**Climb on deterministic metrics, guard with timing.** Every metric is computed by
+`trace-bench`. "Ideal" is a computed floor, so each metric also shows how much headroom
+is left.
 
-| area | metric | deterministic? |
+### Gates
+| gate | rule |
+|---|---|
+| fidelity | every stored trace reconstructs to the corpus's canonical OTLP digest |
+| parity | every query instance matches the oracle (single client) |
+| parity_under_concurrency | every op in the mixed sweep matches the oracle |
+| parity_after_append | after the held-out traces are re-appended, the full workload matches the oracle |
+| visibility | every appended batch becomes visible to an independent reader within 30 s |
+| durability, access | *not yet tested* (crash/partial-publish and scoped-access fixtures) |
+
+### Store-independent (`trace-bench analyze` → `data/workload/<tier>/analysis.json`)
+| family | metric | definition |
 |---|---|---|
-| footprint | `store_bytes / otlp_zstd_bytes`, bytes by category (payload, attributes, structure, …) | yes |
-| query I/O | bytes read, read calls (≈ object-store GETs) and files opened per query, by class | yes |
-| query latency | warm and cold p50/p95/max per class (3 warm trials) | no |
-| ingest | spans/s, canonical MB/s, CPU-s, peak RSS | no |
-| context | tokens per trace for the LLM-context representation (baseline: the raw trace) | yes |
+| shape | calls per trace, chat error rate | from span ops and status |
+| shape | call-input classes | each LLM call's input is **new**, **identical** (a retry), **extends** an earlier input (message-level prefix), or **mutated** (shares a prefix but history was rewritten). This is the TrajectoryDB paper's "context mutation" statistic. |
+| shape | traces with mutation, traces with fork | fork = an earlier input extended by ≥2 different later inputs |
+| shape | prefix-shared input share | bytes of each input already covered by an earlier input's prefix |
+| dedup | payload ceilings | payload bytes: raw → exact-value dedup → message-level dedup (per trace / global), each also zstd-3 compressed |
+| context | tokens per representation | raw trace, skinny timeline (no payloads; tool results ≤300 B, outputs ≤1 KB), gold evidence only |
+| context | fit rate | share of traces fitting in 8K / 32K / 128K tokens |
+| context | evidence coverage @ budget | gold evidence derived from trace structure for CQ1 outcome, CQ2 failed LLM calls, CQ3 tool errors and CQ4 final answer. **unit recall** and **complete rate** under raw-head, raw-tail and skinny-head truncation |
+
+Tokens are estimated as UTF-8 bytes / 4 until a pinned offline tokenizer is staged.
+
+### Store-dependent
+| family | metric | deterministic? |
+|---|---|---|
+| footprint | store / OTLP+zstd; bytes by category; payload / dedup ceiling | yes |
+| read I/O | bytes read, read calls (≈ range GETs), files opened per query class | yes |
+| read amplification | bytes read ÷ bytes the query returns (Q2: the prompt's size) | yes |
+| latency | warm (10 trials) and cold p50/p95/max; **p99 only when n ≥ 1000** | no |
+| CPU | process CPU-ms per query (all engine threads) | no |
+| concurrency | closed-loop sweep over 1/2/4/8/16 workers, 1000 ops each, mix 70% Q1 / 15% Q3 / 10% Q4 / 5% Q6: QPS, p50/p95/p99, **max QPS with p95 ≤ 50 ms** | no |
+| IO density | bytes read/s at peak QPS ÷ bytes stored ("data temperature") | derived |
+| append | 100 held-out traces in batches of 10: commit latency, **commit→visible** for a separate reader process (5 ms polls), files added, Q1 IO before/after (fragmentation cost) | partly |
+| ingest | bulk build spans/s, MB/s, CPU-s, peak RSS | no |
+| cost | S3 Standard list prices × stored GB and read calls: $/month, $/month per 1M traces, $ per 1M queries (mixed and per class) | yes (given prices) |
 
 Cache modes:
 - **warm**: one connection, unmeasured warmup pass, engine caches on.
@@ -104,10 +136,16 @@ uv sync --extra all
 uv run trace-bench fetch                 # once, needs network (~470 MB)
 uv run trace-bench corpus   --tier s1k
 uv run trace-bench workload --tier s1k
+uv run trace-bench analyze  --tier s1k
 uv run trace-bench ingest   --tier s1k --adapter parquet_spans
 uv run trace-bench run      --tier s1k --adapter parquet_spans
-# -> runs/s1k/parquet_spans/<stamp>/{scorecard.json,samples.jsonl,summary.md}
+# -> <main checkout>/runs/s1k/parquet_spans/<stamp>_<experiment>/{scorecard.json,samples.jsonl,summary.md}
 ```
+
+Experiments run in parallel git worktrees (`git worktree add ../trace_db-worktrees/<name> -b exp/<name>`).
+Raw shards and corpora are shared from the main checkout's `data/`. Workloads and
+stores are per worktree. Results from every worktree go to the main checkout's `runs/`,
+tagged `<stamp>_<experiment>`.
 
 To add a candidate, implement `trace_db.bench.adapters.base.Adapter` and register it in
 `adapters/__init__.py`.

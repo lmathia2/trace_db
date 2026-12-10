@@ -141,6 +141,16 @@ def result_size(result: Any) -> int:
     return 0 if result is None else 1
 
 
+def result_bytes(q: dict[str, Any], result: Any) -> int:
+    """Logical bytes a query returns to its caller (denominator of read amplification).
+
+    Q2 returns the prompt itself, so its size is the prompt's bytes, not the digest's.
+    """
+    if q["class"] == "Q2_call_input":
+        return int(result["bytes"]) if result else 0
+    return len(json.dumps(result, separators=(",", ":")).encode()) if result else 0
+
+
 class Oracle:
     def __init__(self, facts: list[dict[str, Any]]):
         self.facts = facts
@@ -291,7 +301,7 @@ def build(tier: str, seed: int = 0, n: int = 100) -> Path:
     expected = {}
     for q in queries:
         r = oracle.answer(q)
-        expected[q["qid"]] = {"digest": digest(r), "size": result_size(r)}
+        expected[q["qid"]] = {"digest": digest(r), "size": result_size(r), "result_bytes": result_bytes(q, r)}
     wdir = paths.workload_dir(tier)
     wdir.mkdir(parents=True, exist_ok=True)
     (wdir / "queries.json").write_text(json.dumps({"schema": "trace-bench/queries/v1", "tier": tier, "seed": seed,
