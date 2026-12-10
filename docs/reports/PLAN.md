@@ -91,7 +91,8 @@ metrics; data review and scale-up plan.
 - [~] D7 Threats to validity, related work, reproducibility appendix. (m6–m8)
 - [~] D8 `BENCHMARK.md` reconciled to harness v3, hand-typed reference numbers removed (point to the
       generated report). Remaining: publish artifact page from the generated datasets.
-- [ ] D8b Publish artifact page + `docs/reports/` markdown from the same generated datasets; reconcile
+- [x] D8b Artifact page rewritten from the s1k generated datasets (+ `headline` dataset mapped key-by-key
+      from numbers.json). Was: Publish artifact page + `docs/reports/` markdown from the same generated datasets; reconcile
       `BENCHMARK.md` reference numbers (generated, not hand-typed). (W7)
 
 ## S. Data review and scale (user request)

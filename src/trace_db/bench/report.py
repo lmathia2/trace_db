@@ -290,6 +290,52 @@ def datasets(
     return ds
 
 
+HEADLINE = {  # page field -> numbers.json key (one row, for figures quoted in sentences)
+    "runs": "an.corpus.overall.runs", "spans": "an.corpus.overall.spans", "repeats": "b1.repeats.n",
+    "chosen": "sens.chosen", "store_mb": "b1.footprint.store_bytes", "canonical_mb": "b1.footprint.canonical_otlp_bytes",
+    "b0_mb": "b1.footprint.otlp_zstd_bytes", "store_vs_canonical_x": "b1.d.store_vs_canonical_x",
+    "store_vs_b0_x": "b1.footprint.ratio_vs_otlp_zstd", "vs_zstd19_x": "an.d.b1_vs_per_trace_zstd19_long_x",
+    "vs_stream_x": "an.d.b1_vs_per_file_zstd9_long_x", "payload_mb": "b1.footprint.by_category.payload",
+    "payload_floor_run_x": "an.d.payload_vs_per_trace_floor_x", "payload_floor_global_x": "an.d.payload_vs_global_floor_x",
+    "exact_rate": "b1.fidelity.store.exact_rate", "traces_checked": "b1.fidelity.store.traces",
+    "source_rows_exact": "corpus.source_fidelity.rows_exact", "q1_files": "b1.queries.Q1_trace_open.io.files_opened.p50",
+    "q1_mb": "b1.queries.Q1_trace_open.io.bytes_read.p50", "q2_mb": "b1.queries.Q2_call_input.io.bytes_read.p50",
+    "q2_result_kb": "b1.queries.Q2_call_input.result_bytes.p50", "q2_amp": "b1.queries.Q2_call_input.read_amplification_vs_zstd.p50",
+    "q2_prefetch_mb": "b1.queries.Q2_call_input.io_engine_default.bytes_read.p50",
+    "q2_prefetch_amp": "b1.queries.Q2_call_input.read_amplification_vs_zstd_engine_default.p50",
+    "b1t_q2_prefetch_x": "b1t.d.vs_b1.Q2_call_input.prefetch_bytes_x", "b1t_q1_calls_x": "b1t.d.vs_b1.Q1_trace_open.read_calls_x",
+    "b1t_q7_calls_x": "b1t.d.vs_b1.Q7_reconstruct.read_calls_x", "b1t_q2_bytes_x": "b1t.d.vs_b1.Q2_call_input.bytes_x",
+    "b1t_cost_x": "b1t.d.mixed_get_cost_x", "max_qps_slo": "b1.mixed.max_qps_at_slo", "peak_qps": "b1.d.peak_qps",
+    "peak_workers": "b1.d.peak_workers", "cpu_util_peak": "b1.mixed.io_density.cpu_utilization_at_peak",
+    "commit_ms": "b1.append.commit_ms.p50", "visible_ms": "b1.append.visible_after_commit_ms.p50", "poll_ms": "b1.append.poll_ms.p50",
+    "files_before": "b1.append.files_before", "files_after": "b1.append.files_after",
+    "q1_files_after_x": "b1.d.q1_files_after_append_x", "q1_bytes_after_x": "b1.d.q1_bytes_after_append_x",
+    "raw_tokens_p50": "an.context.tokens.raw.p50", "final_tokens_p50": "an.context.tokens.final_call.p50",
+    "skinny_tokens_p50": "an.context.tokens.skinny_timeline.p50", "gold_tokens_p50": "an.context.tokens.gold_minimal.p50",
+    "raw_fit_128k": "an.context.fit_rate.raw.128k", "raw_fit_32k": "an.context.fit_rate.raw.32k",
+    "bytes_per_token": "an.token_calibration.input.median_bytes_per_token",
+    "skinny_cq3_32k": "an.context.coverage.skinny_head.32k.CQ3_tool_errors.complete_rate",
+    "extends_share": "an.shape.call_input_class_share.extends", "identical_share": "an.shape.call_input_class_share.identical",
+    "mutated_share": "an.shape.call_input_class_share.mutated", "chat_error_rate": "an.shape.chat_error_rate",
+    "zero_duration_share": "an.corpus.overall.quality.spans_zero_duration_share",
+    "usd_month_per_1m": "b1.cost.storage_usd_month_per_1m_traces", "usd_per_1m_mixed": "b1.cost.get_usd_per_1m_mixed_queries",
+    "days": "an.corpus.days.distinct",
+}  # fmt: skip
+_HEADLINE_MB = {"store_mb", "canonical_mb", "b0_mb", "payload_mb", "q1_mb", "q2_mb", "q2_prefetch_mb"}
+
+
+def headline(numbers: dict[str, Any]) -> dict[str, Any]:
+    row: dict[str, Any] = {}
+    for f, k in HEADLINE.items():
+        v = numbers.get(k)
+        if v is None:
+            raise SystemExit(f"headline field {f}: {k} not in numbers.json")
+        row[f] = round(v / MB, 3) if f in _HEADLINE_MB else v
+    row["q2_result_kb"] = round(row["q2_result_kb"] / 1e3, 1)
+    row["slo_p95_ms"] = 50
+    return row
+
+
 def build(run_dirs: list[str], *, tier: str, sensitivity_dir: str | None = None, template: Path | None = None) -> Path:
     scs = {}
     for rd in run_dirs:
@@ -325,6 +371,7 @@ def build(run_dirs: list[str], *, tier: str, sensitivity_dir: str | None = None,
         {"label": "Tier", "value": tier},
     ]
     tables = datasets(scs, an, sens)
+    tables["headline"] = [headline(numbers)]
     for name, rows in tables.items():
         (out / "datasets" / f"{name}.json").write_text(json.dumps({"rows": rows, "meta": meta}))
     (out / "numbers.json").write_text(json.dumps(numbers, indent=1, sort_keys=True, default=str))
