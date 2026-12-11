@@ -75,6 +75,8 @@ def main(argv: list[str] | None = None) -> None:
     po = sub.add_parser("pool", help="convert every downloaded source into the v3 pool (resumable)")
     po.add_argument("--workers", type=int, default=12)
     po.add_argument("--only", help="substring of repo names to restrict to")
+    dd = sub.add_parser("dedup", help="label cross-repo duplicate runs in the v3 pool (resumable)")
+    dd.add_argument("--workers", type=int, default=12)
     fa = sub.add_parser("fetch-all", help="download every pinned source in sources/catalog.py (needs network)")
     fa.add_argument("--only", nargs="*", default=None)
     fa.add_argument("--max-gb", type=float, default=None)
@@ -141,6 +143,12 @@ def main(argv: list[str] | None = None) -> None:
         from trace_db.bench.pool import build as build_pool
 
         print(build_pool(workers=args.workers, only=args.only))
+    elif args.cmd == "dedup":
+        import json as _json
+
+        from trace_db.bench import dedup
+
+        print(_json.dumps(dedup.run(workers=args.workers), indent=1)[:4000])
     elif args.cmd == "fetch-all":
         _fetch_all(args)
     elif args.cmd == "corpus":
