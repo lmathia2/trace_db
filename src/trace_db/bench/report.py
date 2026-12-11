@@ -184,6 +184,41 @@ def derived(scs: dict[str, dict[str, Any]], an: dict[str, Any], sens: dict[str, 
     return {k: (round(v, 6) if isinstance(v, float) and math.isfinite(v) else v) for k, v in d.items()}
 
 
+BENCH_NAMES = {"appworld": "AppWorld", "browsecompplus": "BrowseCompPlus", "swebench": "SWE-bench Verified",
+               "tau2_airline": "τ²-bench airline", "tau2_retail": "τ²-bench retail", "tau2_telecom": "τ²-bench telecom",
+               "all": "All runs"}  # fmt: skip
+
+
+def data_views(an: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Datasets describing the corpus itself (the paper's introduction and data section)."""
+    ds: dict[str, list[dict[str, Any]]] = {}
+    bpt = an["context"]["bytes_per_token"]
+    rows = []
+    for b, v in an["composition"].items():
+        tot = v["bytes"]
+        hist = v["input_repeated_bytes"] / tot
+        static = sum(v["resent_static_bytes"].values()) / tot
+        meta = v["metadata_bytes"] / tot
+        rows.append({"benchmark": BENCH_NAMES.get(b, b), "key": b, "runs": v["runs"], "resent_history": round(hist, 4),
+                     "resent_definitions": round(static, 4), "first_time": round(1 - hist - static - meta, 4),
+                     "metadata": round(meta, 4), "resent_total": v["resent_share"],
+                     "tool_definitions": v["share"]["gen_ai.tool.definitions"], "input_messages": v["share"]["gen_ai.input.messages"],
+                     "tool_results": v["share"]["gen_ai.tool.call.result"], "outputs": v["share"]["gen_ai.output.messages"],
+                     "system_instructions": v["share"]["gen_ai.system_instructions"],
+                     "calls_p10": v["chat_calls"]["p10"], "calls_p50": v["chat_calls"]["p50"], "calls_p90": v["chat_calls"]["p90"],
+                     "tokens_p10": round(v["raw_mb"]["p10"] * 1e6 / bpt), "tokens_p50": round(v["raw_mb"]["p50"] * 1e6 / bpt),
+                     "tokens_p90": round(v["raw_mb"]["p90"] * 1e6 / bpt),
+                     "growth_exponent_p50": an["growth"]["by_benchmark"].get(b, {}).get("exponent_p50")})  # fmt: skip
+    ds["resent"] = rows
+    ds["token_cdf"] = an["context"]["raw_quantiles"]
+    ex = an.get("example")
+    if ex:
+        ds["example_run"] = [{**st, "benchmark": BENCH_NAMES.get(ex["benchmark"], ex["benchmark"]), "harness": ex["harness"],
+                              "success": ex["success"], "raw_tokens": ex["raw_tokens"], "gold_tokens": ex["gold_tokens"]}
+                             for st in ex["steps"]]  # fmt: skip
+    return ds
+
+
 def datasets(
     scs: dict[str, dict[str, Any]], an: dict[str, Any], sens: dict[str, Any] | None
 ) -> dict[str, list[dict[str, Any]]]:
@@ -323,7 +358,17 @@ HEADLINE = {  # page field -> numbers.json key (one row, for figures quoted in s
     "ingest_peak_rss_mb": "b1.ingest.peak_rss_mb", "duckdb": "b1.manifest.engine.duckdb", "commit": "b1.manifest.git.commit",
     "cpu": "b1.manifest.hardware.cpu", "cpus": "b1.manifest.hardware.cpus", "revision": "corpus.source.revision",
     "full_runs": "full.corpus.overall.runs", "full_rows_exact": "fullcorpus.source_fidelity.rows_exact",
-    "full_raw_mb_max": "full.corpus.overall.raw_mb_per_run.max", "raw_mb_p50": "an.corpus.overall.raw_mb_per_run.p50",
+    "full_raw_mb_max": "full.corpus.overall.raw_mb_per_run.max",
+    "resent_share": "an.composition.all.resent_share", "metadata_share": "an.composition.all.share.metadata",
+    "tool_def_share": "an.composition.all.share.gen_ai.tool.definitions",
+    "input_msg_share": "an.composition.all.share.gen_ai.input.messages",
+    "tool_result_share": "an.composition.all.share.gen_ai.tool.call.result",
+    "output_share": "an.composition.all.share.gen_ai.output.messages",
+    "input_repeat_share": "an.growth.repeated_input_share_bytes", "growth_exp": "an.growth.exponent.p50",
+    "growth_runs": "an.growth.runs", "calls_p50": "an.shape.chat_calls_per_trace.p50",
+    "calls_p90": "an.shape.chat_calls_per_trace.p90", "raw_tokens_p90": "an.context.tokens.raw.p90",
+    "fork_share": "an.shape.traces_with_fork", "mutation_runs_share": "an.shape.traces_with_mutation",
+    "example_candidates": "an.example.candidates", "raw_mb_p50": "an.corpus.overall.raw_mb_per_run.p50",
 }  # fmt: skip
 _HEADLINE_MB = {"store_mb", "canonical_mb", "b0_mb", "payload_mb", "q1_mb", "q2_mb", "q2_prefetch_mb"}
 
@@ -491,6 +536,7 @@ def build(run_dirs: list[str], *, tier: str, sensitivity_dir: str | None = None,
         {"label": "Tier", "value": tier},
     ]
     tables = datasets(scs, an, sens)
+    tables.update(data_views(an))
     tables["headline"] = [headline(numbers)]
     tables["key_results"] = key_results(numbers)
     if "full.corpus.overall.runs" in numbers:

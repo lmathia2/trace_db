@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -33,7 +34,7 @@ from trace_db.bench import corpus, paths
 from trace_db.bench.semconv import PAYLOAD_KEYS, promoted_value, score_outcome
 from trace_db.otlp import attrs_index, from_any, iter_spans, unix_nano_to_day
 
-SCHEMA = "trace-bench/analysis/v3"
+SCHEMA = "trace-bench/analysis/v4"
 ZSTD_LEVEL = 3
 BYTES_PER_TOKEN = 4  # naive estimate, reported for comparison; budgets use the calibrated value
 TOKENIZER = "utf8_bytes/4 estimate"
@@ -86,6 +87,13 @@ def _shape_and_dedup(spans: list[dict[str, Any]], aidx: list[dict[str, Any]]) ->
     children: dict[int, set[str]] = defaultdict(set)
     lcp_bytes = 0
     input_bytes = 0
+    calls: list[tuple[int, int, str]] = []
+    by_key: dict[str, int] = defaultdict(int)  # payload bytes per attribute
+    seen_static: dict[str, set[str]] = defaultdict(set)  # tool definitions / system instructions already sent in run
+    resent_static: dict[str, int] = defaultdict(int)
+    seq: list[
+        dict[str, Any]
+    ] = []  # per span, sizes and status only (no content), for the example run  # per model call in time order: (input bytes, bytes already sent, class)
     n_chat = n_tool = n_err = n_unclassified = 0
     err_types: dict[str, int] = defaultdict(int)
     tool_err_types: dict[str, int] = defaultdict(int)
@@ -95,15 +103,27 @@ def _shape_and_dedup(spans: list[dict[str, Any]], aidx: list[dict[str, Any]]) ->
         n_chat += op == "chat"
         n_tool += op == "execute_tool"
         n_err += op == "chat" and failed
+        et = None
         if failed:
             et = promoted_value(a, "error.type") or "(none)"
             (err_types if op == "chat" else tool_err_types)[str(et)] += 1
+        item: dict[str, Any] = {"op": op or "other", "name": promoted_value(a, "gen_ai.tool.name") if op == "execute_tool"
+                                else promoted_value(a, "gen_ai.request.model") if op == "chat" else s.get("name"),
+                                "failed": failed, "error_type": et, "bytes": {}}  # fmt: skip
+        seq.append(item)
         for key in PAYLOAD_KEYS:
             v = promoted_value(a, key)
             if not isinstance(v, str) or not v:
                 continue
             b = len(v.encode())
             raw_payload += b
+            by_key[key] += b
+            item["bytes"][key] = b
+            if key in ("gen_ai.tool.definitions", "gen_ai.system_instructions"):
+                hv = _h(v)
+                if hv in seen_static[key]:
+                    resent_static[key] += b
+                seen_static[key].add(hv)
             exact.setdefault(_h(v), b)
             msgs = _messages(v) if key in ("gen_ai.input.messages", "gen_ai.output.messages") else None
             for m in msgs if msgs is not None else [v]:
@@ -127,14 +147,18 @@ def _shape_and_dedup(spans: list[dict[str, Any]], aidx: list[dict[str, Any]]) ->
         lcp_bytes += lcp
         idx = len(full_inputs)
         if prefixes and prefixes[-1] in full_inputs:
-            classes["identical"] += 1
+            cls = "identical"
         elif best_parent is not None:
-            classes["extends"] += 1
+            cls = "extends"
             children[best_parent].add(prefixes[-1])
         elif prefixes and prefixes[0] in all_prefixes:
-            classes["mutated"] += 1
+            cls = "mutated"
         else:
-            classes["new"] += 1
+            cls = "new"
+        classes[cls] += 1
+        calls.append((sum(sizes), lcp, cls))  # message bytes, same measure as lcp, so identical => lcp == total
+        item["input_message_bytes"] = sum(sizes)
+        item["repeated_bytes"], item["class"] = lcp, cls
         if prefixes:
             full_inputs.setdefault(prefixes[-1], idx)
             all_prefixes.update(prefixes)
@@ -152,6 +176,10 @@ def _shape_and_dedup(spans: list[dict[str, Any]], aidx: list[dict[str, Any]]) ->
         "unit_bytes": units,
         "input_bytes": input_bytes,
         "lcp_bytes": lcp_bytes,
+        "calls": calls,
+        "payload_by_key": dict(by_key),
+        "resent_static": dict(resent_static),
+        "seq": seq,
     }
 
 
@@ -390,7 +418,7 @@ def _pct(xs: list[float], p: float) -> float:
 def _dist(xs: list[float]) -> dict[str, float]:
     if not xs:
         return {"n": 0}
-    return {"n": len(xs), "mean": round(sum(xs) / len(xs), 2), "p50": _pct(xs, 0.5), "p90": _pct(xs, 0.9),
+    return {"n": len(xs), "mean": round(sum(xs) / len(xs), 2), "p10": _pct(xs, 0.1), "p50": _pct(xs, 0.5), "p90": _pct(xs, 0.9),
             "p99": _pct(xs, 0.99), "max": max(xs)}  # fmt: skip
 
 
@@ -534,6 +562,131 @@ def _dedup_scaling(traces: list[dict[str, Any]], units: dict[str, bytes]) -> lis
     return rows
 
 
+def _slope(xs: list[float], ys: list[float]) -> float:
+    mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+    den = sum((x - mx) ** 2 for x in xs)
+    return sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True)) / den if den else float("nan")
+
+
+def _growth(traces: list[dict[str, Any]], min_calls: int = 5) -> dict[str, Any]:
+    """How recorded model-input bytes grow with the number of model calls in a run.
+
+    Per run with >= min_calls classified calls: the exponent b in cumulative_input_bytes(k) ~ k^b, fitted by least
+    squares on log-log over k = 1..n (b = 1 linear, b = 2 quadratic). Also the share of input bytes that repeat a
+    prefix already sent earlier in the run, and one example run (median call count, then median input size,
+    ties broken by trace id) with its per-call series for illustration."""
+    exps, rep = [], []
+    by: dict[str, dict[str, Any]] = defaultdict(lambda: {"runs": 0, "input_bytes": 0, "repeated_bytes": 0, "exps": []})
+    for t in traces:
+        b = by[t["meta"]["benchmark"]]
+        b["runs"] += 1
+        b["input_bytes"] += sum(x for x, _, _ in t["calls"])
+        b["repeated_bytes"] += sum(lcp for _, lcp, _ in t["calls"])
+        c = t["calls"]
+        if len(c) < min_calls:
+            continue
+        cum, acc = [], 0
+        for b, _, _ in c:
+            acc += b
+            cum.append(acc)
+        if cum[0] <= 0:
+            continue
+        exps.append(_slope([math.log(k) for k in range(1, len(c) + 1)], [math.log(v) for v in cum]))
+        by[t["meta"]["benchmark"]]["exps"].append(exps[-1])
+        rep.append(sum(lcp for _, lcp, _ in c) / max(1, acc))
+    eligible = [t for t in traces if len(t["calls"]) >= min_calls]
+    n_med = _pct([len(t["calls"]) for t in eligible], 0.5)
+    at_med = sorted(
+        (t for t in eligible if len(t["calls"]) == n_med),
+        key=lambda t: (sum(b for b, _, _ in t["calls"]), t["trace_id"]),
+    )
+    ex = at_med[len(at_med) // 2] if at_med else None
+    example = None
+    if ex is not None:
+        example = {
+            "trace_id": ex["trace_id"],
+            "benchmark": ex["meta"].get("benchmark"),
+            "calls": [
+                {"call": i + 1, "input_bytes": b, "repeated_bytes": lcp, "new_bytes": b - lcp, "class": cls}
+                for i, (b, lcp, cls) in enumerate(ex["calls"])
+            ],
+        }
+    by_benchmark = {
+        k: {
+            "runs": v["runs"],
+            "input_bytes": v["input_bytes"],
+            "repeated_bytes": v["repeated_bytes"],
+            "repeated_share": round(v["repeated_bytes"] / max(1, v["input_bytes"]), 4),
+            "exponent_p50": round(_pct(v["exps"], 0.5), 3) if v["exps"] else None,
+        }
+        for k, v in sorted(by.items())
+    }
+    tot_in = sum(v["input_bytes"] for v in by.values())
+    return {"runs": len(exps), "min_calls": min_calls, "exponent": _dist(exps),
+            "repeated_input_share_bytes": round(sum(v["repeated_bytes"] for v in by.values()) / max(1, tot_in), 4),
+            "input_bytes_total": tot_in, "by_benchmark": by_benchmark,
+            "repeated_input_share_per_run": _dist(rep), "example": example}  # fmt: skip
+
+
+def _composition(traces: list[dict[str, Any]]) -> dict[str, Any]:
+    """Where a run's bytes go, per benchmark: each payload attribute, the model-input bytes that repeat earlier
+    input in the run, and everything else (span structure and metadata = canonical bytes - payload)."""
+    out: dict[str, Any] = {}
+    by: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for t in traces:
+        by[t["meta"]["benchmark"]].append(t)
+    for b, ts in [*sorted(by.items()), ("all", traces)]:
+        tot = sum(t["raw_bytes"] for t in ts)
+        keys = {k: sum(t["payload_by_key"].get(k, 0) for t in ts) for k in PAYLOAD_KEYS}
+        rep = sum(lcp for t in ts for _, lcp, _ in t["calls"])
+        static = {
+            k: sum(t["resent_static"].get(k, 0) for t in ts)
+            for k in ("gen_ai.tool.definitions", "gen_ai.system_instructions")
+        }
+        out[b] = {"runs": len(ts), "bytes": tot, "metadata_bytes": tot - sum(keys.values()), "payload_bytes": keys,
+                  "input_repeated_bytes": rep, "resent_static_bytes": static,
+                  "resent_share": round((rep + sum(static.values())) / tot, 4),
+                  "share": {**{k: round(v / tot, 4) for k, v in keys.items()},
+                            "metadata": round((tot - sum(keys.values())) / tot, 4)},
+                  "chat_calls": _dist([t["n_chat"] for t in ts]), "tool_calls": _dist([t["n_tool"] for t in ts]),
+                  "raw_mb": _dist([t["raw_bytes"] / 1e6 for t in ts])}  # fmt: skip
+    return out
+
+
+def _example(traces: list[dict[str, Any]], bpt: float) -> dict[str, Any] | None:
+    """One small, typical run to illustrate the data: 6-12 model calls, at least one tool call, a failed model call
+    retried with an identical input, and no rewritten history. Among those, the median by raw size (ties by trace id).
+    Sizes and statuses only; no message content."""
+
+    def ok(t: dict[str, Any]) -> bool:
+        cls = [c for _, _, c in t["calls"]]
+        return (
+            6 <= len(cls) <= 12
+            and t["n_tool"] >= 1
+            and "mutated" not in cls
+            and "identical" in cls
+            and t["n_chat_err"] >= 1
+        )
+
+    pool = sorted((t for t in traces if ok(t)), key=lambda t: (t["raw_bytes"], t["trace_id"]))
+    if not pool:
+        return None
+    t = pool[len(pool) // 2]
+    steps = []
+    for i, it in enumerate(it for it in t["seq"] if it["op"] in ("chat", "execute_tool")):
+        bb = it["bytes"]
+        inp = it.get("input_message_bytes", 0)
+        steps.append({"step": i + 1, "kind": "model call" if it["op"] == "chat" else "tool call", "name": it["name"],
+                      "failed": it["failed"], "error_type": it["error_type"], "class": it.get("class"),
+                      "input_tokens": round(inp / bpt), "repeated_tokens": round(it.get("repeated_bytes", 0) / bpt),
+                      "new_tokens": round((inp - it.get("repeated_bytes", 0)) / bpt),
+                      "output_tokens": round((bb.get("gen_ai.output.messages", 0) + bb.get("gen_ai.tool.call.result", 0)) / bpt),
+                      "args_tokens": round(bb.get("gen_ai.tool.call.arguments", 0) / bpt)})  # fmt: skip
+    return {"trace_id": t["trace_id"], "benchmark": t["meta"]["benchmark"], "candidates": len(pool),
+            "success": t["meta"].get("success"), "harness": t["meta"]["harness"], "models": t["meta"]["models"], "raw_tokens": round(t["raw_bytes"] / bpt),
+            "gold_tokens": round(t["gold_minimal_bytes"] / bpt), "steps": steps}  # fmt: skip
+
+
 def analyze(tier: str, workers: int | None = None) -> dict[str, Any]:
     files = sorted(str(p) for p in (paths.corpus_dir(tier) / "otlp").glob("*.jsonl.zst"))
     traces: list[dict[str, Any]] = []
@@ -600,10 +753,13 @@ def analyze(tier: str, workers: int | None = None) -> dict[str, Any]:
             for rep in ("raw", "skinny", "final")
         },
         "coverage": _coverage(traces, bpt),
+        "raw_quantiles": [{"q": q / 100, "tokens": round(_pct([t["raw_bytes"] / bpt for t in traces], q / 100))}
+                          for q in range(2, 101, 2)],
         "note": "gold evidence is the full item (uncapped); skinny covers an item only if the whole item is in "
                 "its line, so skinny coverage is an upper bound for structure-only views, not a model result",
     }  # fmt: skip
     canonical = sum(t["raw_bytes"] for t in traces)
+    out_example = _example(traces, bpt)
     out = {
         "schema": SCHEMA,
         "tier": tier,
@@ -611,8 +767,11 @@ def analyze(tier: str, workers: int | None = None) -> dict[str, Any]:
         "token_calibration": calib,
         "b0_floor": {"variants": B0_VARIANTS, "bytes": dict(b0), "canonical_bytes_approx": canonical},
         "shape": shape,
+        "growth": _growth(traces),
+        "composition": _composition(traces),
         "dedup": dedup,
         "context": context,
+        "example": out_example,
     }
     wdir = paths.workload_dir(tier)
     wdir.mkdir(parents=True, exist_ok=True)
