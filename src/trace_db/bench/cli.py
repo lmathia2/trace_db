@@ -75,6 +75,7 @@ def main(argv: list[str] | None = None) -> None:
     po = sub.add_parser("pool", help="convert every downloaded source into the v3 pool (resumable)")
     po.add_argument("--workers", type=int, default=12)
     po.add_argument("--only", help="substring of repo names to restrict to")
+    po.add_argument("--exclude", help="substring of repo names to leave out")
     dd = sub.add_parser("dedup", help="label cross-repo duplicate runs in the v3 pool (resumable)")
     dd.add_argument("--workers", type=int, default=12)
     c3 = sub.add_parser("corpus-v3", help="sample a v3 tier from the deduplicated pool (v3-dev|v3-s10k|v3-s100k)")
@@ -145,7 +146,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "pool":
         from trace_db.bench.pool import build as build_pool
 
-        print(build_pool(workers=args.workers, only=args.only))
+        print(build_pool(workers=args.workers, only=args.only, exclude=args.exclude))
     elif args.cmd == "dedup":
         import json as _json
 

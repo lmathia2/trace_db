@@ -255,10 +255,10 @@ def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
     return dict(totals)
 
 
-def build(workers: int = 12, pool: Path = POOL, only: str | None = None) -> dict[str, int]:
+def build(workers: int = 12, pool: Path = POOL, only: str | None = None, exclude: str | None = None) -> dict[str, int]:
     for sub in ("shards", "index", "coverage", "blobs"):
         (pool / sub).mkdir(parents=True, exist_ok=True)
-    tasks = plan(pool, only)
+    tasks = [t for t in plan(pool, only) if not (exclude and exclude in t["repo"])]
     todo = [t for t in tasks if not (pool / "index" / f"{t['id']}.jsonl").exists()]
     (pool / ("plan.json" if not only else f"plan-{_sha(only.encode())[:8]}.json")).write_text(
         json.dumps({"tasks": len(tasks), "todo": len(todo)})
