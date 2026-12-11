@@ -21,10 +21,18 @@ GIT_MIN_SMALL_FILES = 50  # non-LFS files; each costs a resolver request via the
 
 def _git(args: list[str], cwd: Path, token: str | None) -> None:
     env = {**os.environ, "GIT_LFS_SKIP_SMUDGE": "1", "GIT_TERMINAL_PROMPT": "0"}
-    pre = ["git", "-c", "core.longpaths=true"]
-    if token:  # header, never in the URL, so it cannot leak into logs or .git/config
-        pre += ["-c", f"http.extraHeader=Authorization: Bearer {token}"]
-    subprocess.run(pre + args, cwd=cwd, env=env, check=True, stdout=subprocess.DEVNULL)
+    if token:  # via env, never argv or URL: keeps it out of `ps`, logs, errors and .git/config
+        env |= {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "http.extraHeader",
+            "GIT_CONFIG_VALUE_0": f"Authorization: Bearer {token}",
+        }
+    r = subprocess.run(["git", "-c", "core.longpaths=true", *args], cwd=cwd, env=env, capture_output=True, text=True)
+    if r.returncode:
+        err = r.stderr.strip().splitlines()[-3:]
+        if token:
+            err = [line.replace(token, "<token>") for line in err]
+        raise RuntimeError(f"git {' '.join(args[:3])} exited {r.returncode}: {' | '.join(err)}")
 
 
 def tree(repo: str, revision: str) -> dict[str, Any]:
@@ -48,12 +56,15 @@ def fetch_git(repo: str, revision: str, dest: Path, files: dict[str, Any], worke
     _git(["remote", "add", "origin", f"https://huggingface.co/datasets/{repo}"], tmp, None)
     try:
         _git(["fetch", "-q", "--depth", "1", "origin", revision], tmp, token)
-    except subprocess.CalledProcessError:  # server refused a by-sha shallow fetch
+    except RuntimeError:  # server refused a by-sha shallow fetch
         _git(["fetch", "-q", "origin"], tmp, token)
     _git(["checkout", "-q", revision], tmp, token)
     if any(f.lfs is not None for f in files.values()):
         # LFS batch API: one request per batch of objects, outside the per-file resolver quota.
-        _git(["-c", f"lfs.concurrenttransfers={workers}", "lfs", "pull"], tmp, token)
+        try:
+            _git(["-c", f"lfs.concurrenttransfers={workers}", "lfs", "pull"], tmp, token)
+        except RuntimeError as e:  # leftover pointers are refetched one by one in fetch_repo
+            print("warn", repo, str(e)[:300], flush=True)
     shutil.rmtree(tmp / ".git")
     dest.mkdir(parents=True, exist_ok=True)
     for p in sorted(tmp.rglob("*")):
