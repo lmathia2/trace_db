@@ -191,14 +191,12 @@ for a baseline run and a candidate run, each with ≥ 5 (default 10) repetitions
 - The headline is `DIMENSIONS`: per-query metrics are combined by geometric mean within each repetition,
   separately for point lookups (Q1, Q2, Q5, Q7) and search/analytics (Q3, Q4, Q6), plus storage, serving,
   appends and ingest. `--detail` adds the per-query rows (`METRICS`).
-- Each metric is reported as mean ± standard deviation over repetitions (the CLI also keeps the median with a
-  ingest) carry a distribution-free interval for the median: order statistics x(k)..x(n−k+1), with k chosen
-  for ≥ 95% coverage (n = 10 gives x(2)..x(9), 97.9%).
+- Each metric is reported as mean ± sample standard deviation over repetitions (`n` = repeats).
 - Exact metrics (bytes, read calls, files, footprint, fidelity) are deterministic (the determinism gate
   enforces it), so any change of 0.5% or more is real; smaller changes are reported as "same".
-- The candidate ÷ baseline ratio carries a conservative interval [cand.lo / base.hi, cand.hi / base.lo].
-- A measured metric is better or worse only if the candidate's interval lies entirely on one side of the
-  baseline's; otherwise the verdict is "no detectable change".
+- Measured metrics (latency, throughput, engine-default I/O, ingest) are better or worse only when the means
+  differ by more than 2 · sqrt(sd_base²/n_base + sd_cand²/n_cand) (a Welch-style test, about 95%); otherwise
+  the verdict is "no detectable change". The ratio column is cand mean ÷ base mean.
 - A candidate counts as progress when its targeted metrics improve and no other row is worse beyond what the
   experiment declared in advance. `trace-bench report` writes the same table to `scorecard.md` and the
   `scorecard` dataset.
