@@ -135,6 +135,8 @@ def median_ci(xs: list[float], level: float = 0.95) -> dict[str, Any]:
         "min": s[0],
         "max": s[-1],
         "values": [round(v, 6) for v in s],
+        "mean": sum(s) / n,
+        "sd": math.sqrt(sum((v - sum(s) / n) ** 2 for v in s) / (n - 1)) if n > 1 else 0.0,
     }
 
 
@@ -163,10 +165,10 @@ def summarize_dims(run_dir: Path) -> dict[str, dict[str, Any]]:
 
 
 def ratio_ci(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, float] | None:
-    """Candidate ÷ baseline, with a conservative interval from the two medians' intervals."""
-    if not base.get("n") or not cand.get("n") or not base["lo"] or not base["hi"] or not base["median"]:
+    """Candidate mean ÷ baseline mean (the interval fields are kept for the median-based CLI view)."""
+    if not base.get("n") or not cand.get("n") or not base["lo"] or not base["hi"] or not base["mean"]:
         return None
-    return {"ratio": cand["median"] / base["median"], "lo": cand["lo"] / base["hi"], "hi": cand["hi"] / base["lo"]}
+    return {"ratio": cand["mean"] / base["mean"], "lo": cand["lo"] / base["hi"], "hi": cand["hi"] / base["lo"]}
 
 
 def compare_dims(base_dir: Path, cand_dir: Path | None) -> list[dict[str, Any]]:
@@ -193,11 +195,12 @@ def verdict(base: dict[str, Any], cand: dict[str, Any], better: str, kind: str) 
             return "same"
         improved = cand["median"] < base["median"] if lower_is_better else cand["median"] > base["median"]
         return "better" if improved else "worse"
-    if cand["hi"] < base["lo"]:
-        return "better" if lower_is_better else "worse"
-    if cand["lo"] > base["hi"]:
-        return "worse" if lower_is_better else "better"
-    return "no detectable change"
+    # measured: Welch-style test on the means, |difference| > 2 standard errors (about 95%)
+    se = math.sqrt(base["sd"] ** 2 / base["n"] + cand["sd"] ** 2 / cand["n"])
+    diff = cand["mean"] - base["mean"]
+    if abs(diff) <= 2 * se:
+        return "no detectable change"
+    return "better" if (diff < 0) == lower_is_better else "worse"
 
 
 def compare(base_dir: Path, cand_dir: Path) -> list[dict[str, Any]]:
@@ -220,9 +223,9 @@ def _fmt(v: float) -> str:
 def _cell(s: dict[str, Any], kind: str) -> str:
     if not s.get("n"):
         return "–"
-    if kind == "exact" or s["lo"] == s["hi"]:
-        return _fmt(s["median"])
-    return f"{_fmt(s['median'])} [{_fmt(s['lo'])}, {_fmt(s['hi'])}]"
+    if kind == "exact" or s["sd"] == 0:
+        return _fmt(s["mean"])
+    return f"{_fmt(s['mean'])} ± {_fmt(s['sd'])}"
 
 
 def markdown(rows: list[dict[str, Any]], base_name: str, cand_name: str) -> str:
@@ -231,18 +234,12 @@ def markdown(rows: list[dict[str, Any]], base_name: str, cand_name: str) -> str:
         "|---|---|---|---|---:|---:|---:|---|",
     ]
     for r in rows:
-        rc = r.get("ratio_ci")
-        ratio = (
-            "–" if r["ratio"] is None
-            else f"{r['ratio']:.2f}×" if not rc or r["kind"] == "exact" or rc["lo"] == rc["hi"]
-            else f"{rc['ratio']:.2f}× [{rc['lo']:.2f}, {rc['hi']:.2f}]"
-        )  # fmt: skip
+        ratio = "–" if r["ratio"] is None else f"{r['ratio']:.2f}×"
         out.append(f"| {r['group']} | {r['label']} | {r['unit']} | {r['better']} | {_cell(r['base'], r['kind'])} | "
                    f"{_cell(r['cand'], r['kind'])} | {ratio} | {r['verdict']} |")  # fmt: skip
     n = rows[0]["base"].get("n") if rows else 0
-    cov = rows[0]["base"].get("coverage") if rows else None
-    out.append(f"\nMedians over {n} repetitions; brackets give a {cov:.1%} distribution-free interval for the median. "
-               "Exact metrics are deterministic: any change of 0.5% or more counts. Measured metrics count only when the intervals do not overlap.")  # fmt: skip
+    out.append(f"\n{n} repetitions; values are mean ± standard deviation over repetitions. "
+               "Exact metrics are deterministic: any change of 0.5% or more counts. Measured metrics count when the means differ by more than two standard errors.")  # fmt: skip
     return "\n".join(out)
 
 
@@ -255,7 +252,7 @@ def dataset(base_dir: Path, cand_dir: Path | None) -> list[dict[str, Any]]:
         flat.append({"metric": r["metric"], "group": r["group"], "label": r["label"], "unit": r["unit"],
                      "better": r["better"], "kind": r["kind"], "n": b.get("n"), "coverage": b.get("coverage"),
                      "b1": b.get("median"), "b1_lo": b.get("lo"), "b1_hi": b.get("hi"),
-                     "b1t": c.get("median"), "b1t_lo": c.get("lo"), "b1t_hi": c.get("hi"), "b1_values": b.get("values"), "b1t_values": c.get("values"),
+                     "b1t": c.get("median"), "b1t_lo": c.get("lo"), "b1t_hi": c.get("hi"), "b1_mean": b.get("mean"), "b1_sd": b.get("sd"), "b1t_mean": c.get("mean"), "b1t_sd": c.get("sd"),
                      "ratio": round(r["ratio"], 4) if r["ratio"] is not None else None,
             "ratio_lo": round(r["ratio_ci"]["lo"], 4) if r.get("ratio_ci") else None,
             "ratio_hi": round(r["ratio_ci"]["hi"], 4) if r.get("ratio_ci") else None, "verdict": r["verdict"]})  # fmt: skip

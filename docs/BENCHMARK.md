@@ -191,7 +191,7 @@ for a baseline run and a candidate run, each with ≥ 5 (default 10) repetitions
 - The headline is `DIMENSIONS`: per-query metrics are combined by geometric mean within each repetition,
   separately for point lookups (Q1, Q2, Q5, Q7) and search/analytics (Q3, Q4, Q6), plus storage, serving,
   appends and ingest. `--detail` adds the per-query rows (`METRICS`).
-- Each metric is the median over repetitions. Measured metrics (latency, throughput, engine-default I/O,
+- Each metric is reported as mean ± standard deviation over repetitions (the CLI also keeps the median with a
   ingest) carry a distribution-free interval for the median: order statistics x(k)..x(n−k+1), with k chosen
   for ≥ 95% coverage (n = 10 gives x(2)..x(9), 97.9%).
 - Exact metrics (bytes, read calls, files, footprint, fidelity) are deterministic (the determinism gate
