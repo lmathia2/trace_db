@@ -32,6 +32,10 @@ metrics; data review and scale-up plan.
       reads (prefetch off, verified 394/394 instances stable ×3); engine-default prefetch I/O reported
       separately with spread. The gate did its job.
 - [x] A16 s1k ×10 re-run on demand-read accounting: B1 and B1′ valid, determinism pass, full pipeline exit 0.
+- [ ] A18 Append atomicity: B1 publishes a multi-day batch file by file (one os.replace per day), so a reader
+      can see part of a batch; s1k shows negative visible_ms in 2/10 batches. The visibility probe checks only
+      the batch's last trace. Fix: probe every trace in the batch, record first-seen and all-seen times, and count
+      batches observed partially; add a gate/metric `append_atomic` (B1 expected to fail).
 - [ ] A17 Next experiment: sensitivity rule v2 = min demand bytes s.t. read calls ≤ 1.1× B1 and footprint
       ≤ 1.25× (v1 picked a variant with 5.7–7.8× read calls). Not changed now: this report must reproduce
       under the rule it declared.
