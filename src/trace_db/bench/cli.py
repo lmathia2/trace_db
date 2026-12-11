@@ -19,10 +19,62 @@ def _fetch(args: argparse.Namespace) -> None:
         print("ok", f)
 
 
+def _fetch_all(args: argparse.Namespace) -> None:
+    """Download every pinned source in the catalog to data/raw/hf/<owner>__<name>/ (needs network)."""
+    import hashlib
+    import json
+    import urllib.request
+
+    from huggingface_hub import snapshot_download
+
+    from trace_db.bench.sources.catalog import URL_SOURCES, all_sources, local_dir_name
+
+    for u in URL_SOURCES:
+        dest = paths.SHARED / "raw" / "url" / u.name / u.url.rsplit("/", 1)[1]
+        if dest.exists() and hashlib.sha256(dest.read_bytes()).hexdigest() == u.sha256:
+            print("have", u.name)
+            continue
+        if args.only and u.name not in args.only:
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        print("fetch", u.name, flush=True)
+        urllib.request.urlretrieve(u.url, dest)
+        got = hashlib.sha256(dest.read_bytes()).hexdigest()
+        if got != u.sha256:
+            dest.unlink()
+            raise SystemExit(f"checksum mismatch for {u.name}: {got}")
+        print("ok", u.name, flush=True)
+    root = paths.SHARED / "raw" / "hf"
+    from trace_db.bench.sources.catalog import SOURCES, tagged_sources
+
+    pinned = {s.repo for s in SOURCES}
+    chosen = [s for s in tagged_sources() if s.repo not in pinned] if args.tagged_only else list(all_sources())
+    for s in chosen:
+        if args.only and s.repo not in args.only:
+            continue
+        if args.max_gb is not None and s.gb > args.max_gb:
+            print("skip (size)", s.repo, s.gb)
+            continue
+        dest = root / local_dir_name(s.repo)
+        done = dest / ".fetched.json"
+        if done.exists() and json.loads(done.read_text()).get("revision") == s.revision:
+            print("have", s.repo)
+            continue
+        print("fetch", s.repo, s.revision[:7], f"{s.gb} GB", flush=True)
+        snapshot_download(s.repo, repo_type="dataset", revision=s.revision, local_dir=dest, max_workers=args.workers)
+        done.write_text(json.dumps({"repo": s.repo, "revision": s.revision}))
+        print("ok", s.repo, flush=True)
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="trace-bench")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("fetch", help="download the pinned Exgentic traces-v2 shards (needs network)")
+    fa = sub.add_parser("fetch-all", help="download every pinned source in sources/catalog.py (needs network)")
+    fa.add_argument("--only", nargs="*", default=None)
+    fa.add_argument("--max-gb", type=float, default=None)
+    fa.add_argument("--workers", type=int, default=8)
+    fa.add_argument("--tagged-only", action="store_true", help="only the format:agent-traces crawl and URL sources")
     c = sub.add_parser("corpus", help="sample a tier and write canonical OTLP (B0)")
     c.add_argument("--tier", default="dev")
     c.add_argument("--seed", type=int, default=0)
@@ -80,6 +132,8 @@ def main(argv: list[str] | None = None) -> None:
     args = p.parse_args(argv)
     if args.cmd == "fetch":
         _fetch(args)
+    elif args.cmd == "fetch-all":
+        _fetch_all(args)
     elif args.cmd == "corpus":
         from trace_db.bench import corpus
 
