@@ -32,6 +32,7 @@ from trace_db.otlp import attrs_index, canonical_bytes, from_any, iter_spans, un
 
 POOL = paths.SHARED / "corpus" / "v3-pool"
 RAW_HF = paths.SHARED / "raw" / "hf"
+RAW_URL = paths.SHARED / "raw" / "url"
 TASK_BYTES = 256 * 1024 * 1024
 TASK_FILES = 2000
 SPECIAL = {"Exgentic/traces-v2": "exgentic", "agent-evals/hal_traces": "hal"}  # own adapters
@@ -84,7 +85,18 @@ def plan(pool: Path = POOL, only: str | None = None) -> list[dict[str, Any]]:
     for i, t in enumerate(tasks):
         key = _sha(json.dumps([t["repo"], [f[0] for f in t["files"]]]).encode())[:12]
         t["id"] = f"{i:05d}-{key}"
-    return tasks + hal_tasks
+    from trace_db.bench.sources.catalog import URL_SOURCES
+
+    url_tasks = []
+    for u in URL_SOURCES:  # pinned release files; revision = the catalog sha256 (checked at fetch)
+        if u.format != "tracelab" or (only and only not in u.name):
+            continue
+        name = u.url.rsplit("/", 1)[-1]
+        if (RAW_URL / u.name / name).exists():
+            key = _sha(json.dumps([u.name, [name]]).encode())[:12]
+            url_tasks.append({"repo": u.name, "revision": f"sha256:{u.sha256}", "dir": u.name, "root": "url",
+                              "files": [(name, name, u.bytes)], "id": f"url-{key}"})  # fmt: skip
+    return tasks + hal_tasks + url_tasks
 
 
 def _calls(doc: dict[str, Any]) -> tuple[int, int, int, int]:
@@ -133,7 +145,7 @@ def _hal_units(p: Path) -> Any:
 
 
 def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
-    from trace_db.bench.sources import exgentic, hal, sessions
+    from trace_db.bench.sources import exgentic, hal, sessions, tracelab
     from trace_db.bench.sources import trajectories as tj
     from trace_db.bench.sources.units import iter_units
 
@@ -146,8 +158,8 @@ def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
     index, coverage = [], []
     offset = 0
     totals: Counter[str] = Counter()
-    root = RAW_HF / task["dir"]
-    special = SPECIAL.get(task["repo"])
+    root = (RAW_URL if task.get("root") == "url" else RAW_HF) / task["dir"]
+    special = "tracelab" if task.get("root") == "url" else SPECIAL.get(task["repo"])
     with open(shard_tmp, "wb") as out:
         for stored, orig, size in task["files"]:
             cov: Counter[str] = Counter()
@@ -157,13 +169,20 @@ def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
                     units: Any = iter(())
                 elif special == "hal":
                     units = _hal_units(root / stored)
+                elif special == "tracelab":
+                    units = (("tracelab", i, u) for i, u in tracelab.iter_sessions(root / stored))
                 else:
                     units = iter_units(root / stored, name=orig.rsplit("/", 1)[-1])
                 for kind, i, payload in units:
                     cov["units"] += 1
                     src = {"repo": task["repo"], "revision": task["revision"], "path": orig, "unit": str(i)}
                     blobs: dict[str, bytes] = {}
-                    if kind == "hal":
+                    if kind == "tracelab":
+                        doc = tracelab.unit_to_otlp(payload, source=src)
+                        rt_ok = tracelab.otlp_to_unit(doc) == payload
+                        fmt = "tracelab"
+                        digest = _sha("\n".join(x[1] for x in payload["lines"]).encode("utf-8", "surrogateescape"))
+                    elif kind == "hal":
                         unit, nred = payload
                         doc = hal.unit_to_otlp(unit, source=src, redactions=nred)
                         rt_ok = hal.otlp_to_unit(doc) == unit
