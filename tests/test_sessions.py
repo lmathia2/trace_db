@@ -32,7 +32,8 @@ def test_claude_code_round_trip_and_context() -> None:
     sp = _spans(doc)
     line_span = {a["trace_db.line"]: s["spanId"] for s, a in sp if "trace_db.line" in a}
     chats = sorted(
-        (a for _s, a in sp if a.get("gen_ai.operation.name") == "chat"), key=lambda a: a["trace_db.input.manifest"]
+        (a for _s, a in sp if a.get("gen_ai.operation.name") == "chat"),
+        key=lambda a: len(json.loads(a["trace_db.input.manifest"])),
     )
     assert [json.loads(a["trace_db.input.manifest"]) for a in chats] == [
         [line_span[0]],
