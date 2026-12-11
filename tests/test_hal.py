@@ -87,9 +87,10 @@ def test_trace_ids_deterministic() -> None:
 
 
 def test_redact() -> None:
-    raw = b'{"a": "key sk-abcdefghijklmnopqrstuvwx end", "b": "sk-short"}'
+    raw = b'{"a": "key sk-abcdefghijklmnopqrstuvwx end", "b": "sk-short", "c": "task-abcdefghijklmnopqrstuvwx"}'
     out, n = hal.redact(raw)
-    assert n == 1 and b"abcdefghijklmnop" not in out and b"sk-short" in out
+    assert n == 1 and b"key sk-[REDACTED] end" in out and b"sk-short" in out
+    assert b"task-abcdefghijklmnopqrstuvwx" in out  # inside a word: not a key
     json.loads(out)
 
 

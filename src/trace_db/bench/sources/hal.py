@@ -51,8 +51,9 @@ def read_archive(path: Path) -> tuple[str, bytes]:
 
 # --- secrets ---------------------------------------------------------------------------------
 
+# Whole tokens only: a key never continues a word ("task-...", "disk-..." are not keys).
 KEYLIKE = re.compile(
-    rb"(sk-ant-[A-Za-z0-9_\-]{16,}|sk-[A-Za-z0-9_\-]{16,}|AIza[0-9A-Za-z_\-]{30,}|hf_[A-Za-z0-9]{30,})"
+    rb"(?<![A-Za-z0-9_\-])(sk-ant-[A-Za-z0-9_\-]{16,}|sk-[A-Za-z0-9_\-]{16,}|AIza[0-9A-Za-z_\-]{30,}|hf_[A-Za-z0-9]{30,})"
 )
 
 
