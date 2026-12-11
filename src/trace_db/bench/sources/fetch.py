@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import subprocess
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -75,13 +76,50 @@ def fetch_git(repo: str, revision: str, dest: Path, files: dict[str, Any], worke
     shutil.rmtree(tmp)
 
 
-def verify(dest: Path, files: dict[str, Any]) -> list[str]:
+def case_aliases(paths: list[str]) -> dict[str, str]:
+    """Paths that collide on a case- or normalization-insensitive filesystem (macOS APFS).
+
+    The first path of each colliding group (sorted) keeps its name; the others are stored as
+    ``<path>.~case<i>``. The map (original -> stored) is recorded in ``.fetched.json``.
+    """
+    groups: dict[str, list[str]] = {}
+    for p in sorted(paths):
+        groups.setdefault(unicodedata.normalize("NFC", p).casefold(), []).append(p)
+    out: dict[str, str] = {}
+    for g in groups.values():
+        for i, p in enumerate(g[1:], 1):
+            out[p] = f"{p}.~case{i}"
+    return out
+
+
+def colliding(paths: list[str]) -> list[str]:
+    """Every member of every colliding group (the files whose bytes a bulk fetch may have mixed up)."""
+    aliases = case_aliases(paths)
+    keys = {unicodedata.normalize("NFC", p).casefold() for p in aliases}
+    return [p for p in paths if unicodedata.normalize("NFC", p).casefold() in keys]
+
+
+def verify(dest: Path, files: dict[str, Any], aliases: dict[str, str] | None = None) -> list[str]:
+    aliases = aliases or {}
     bad = []
     for path, f in files.items():
-        p = dest / path
+        p = dest / aliases.get(path, path)
         if not p.is_file() or p.stat().st_size != f.size:
             bad.append(path)
     return bad
+
+
+def _fetch_one(repo: str, revision: str, path: str, out: Path) -> None:
+    """Download one file to an exact local path via a private temp dir (no case clashes, no stale cache)."""
+    import tempfile
+
+    from huggingface_hub import hf_hub_download
+
+    with tempfile.TemporaryDirectory(dir=out.parent.parent if out.parent.parent.exists() else None) as td:
+        got = hf_hub_download(repo, path, repo_type="dataset", revision=revision, local_dir=td)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.unlink(missing_ok=True)
+        os.replace(got, out)
 
 
 def fetch_repo(repo: str, revision: str, dest: Path, workers: int) -> str:
@@ -89,25 +127,23 @@ def fetch_repo(repo: str, revision: str, dest: Path, workers: int) -> str:
     from huggingface_hub import snapshot_download
 
     files = tree(repo, revision)
+    aliases = case_aliases(list(files))
     small = sum(f.lfs is None for f in files.values())
     method = "git" if small >= GIT_MIN_SMALL_FILES else "hub"
     if method == "git":
         fetch_git(repo, revision, dest, files, workers)
     else:
         snapshot_download(repo, repo_type="dataset", revision=revision, local_dir=dest, max_workers=workers)
-    bad = verify(dest, files)
-    if bad and method == "git":
-        # LFS objects not covered by .gitattributes stay as pointers after `git lfs pull`:
-        # delete them (so the Hub client cannot "default" to a stale pointer) and fetch each.
-        from huggingface_hub import hf_hub_download
-
-        for path in bad:
-            (dest / path).unlink(missing_ok=True)
-            hf_hub_download(repo, path, repo_type="dataset", revision=revision, local_dir=dest)
-        bad = verify(dest, files)
+    # Case-colliding files overwrote each other: fetch every member to its own stored name.
+    for path in colliding(list(files)):
+        _fetch_one(repo, revision, path, dest / aliases.get(path, path))
+    # Stragglers (e.g. LFS pointers that .gitattributes left unsmudged): refetch one by one.
+    for path in verify(dest, files, aliases):
+        _fetch_one(repo, revision, path, dest / aliases.get(path, path))
+    bad = verify(dest, files, aliases)
     if bad:
         raise RuntimeError(f"{repo}: {len(bad)} files missing or wrong size, e.g. {bad[:3]}")
     (dest / ".fetched.json").write_text(
-        json.dumps({"repo": repo, "revision": revision, "files": len(files), "method": method})
+        json.dumps({"repo": repo, "revision": revision, "files": len(files), "method": method, "case_aliases": aliases})
     )
     return method
