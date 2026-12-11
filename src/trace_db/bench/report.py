@@ -548,7 +548,10 @@ def build(run_dirs: list[str], *, tier: str, sensitivity_dir: str | None = None,
         tables["scorecard"] = scorecard.dataset(dirs["b1"], dirs.get("b1t"))
         if "b1t" in dirs:
             (out / "scorecard.md").write_text(
-                scorecard.markdown(scorecard.compare(dirs["b1"], dirs["b1t"]), "B1", "B1′")
+                "## Dimensions\n\n"
+                + scorecard.markdown(scorecard.compare_dims(dirs["b1"], dirs["b1t"]), "B1", "B1′")
+                + "\n\n## Per-query detail\n\n"
+                + scorecard.markdown(scorecard.compare(dirs["b1"], dirs["b1t"]), "B1", "B1′")
             )
     for name, rows in tables.items():
         (out / "datasets" / f"{name}.json").write_text(json.dumps({"rows": rows, "meta": meta}))

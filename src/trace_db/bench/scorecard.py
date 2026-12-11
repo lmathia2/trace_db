@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +49,54 @@ METRICS: tuple[tuple[str, str, str, str, str, float, str, str], ...] = (
     ("ingest_s", "Ingest", "Bulk ingest time", "s", "ingest.wall_s", 1, "lower", "measured"),
     ("ingest_rss_mb", "Ingest", "Bulk ingest peak memory", "MB", "ingest.peak_rss_mb", 1, "lower", "measured"),
 )  # fmt: skip
+
+
+POINT = ("Q1_trace_open", "Q2_call_input", "Q5_retry_chain", "Q7_reconstruct")
+SCAN = ("Q3_filter", "Q4_text_search", "Q6_cohort")
+
+
+def _geomean_q(sc: dict[str, Any], classes: tuple[str, ...], leaf: str) -> float | None:
+    vals = [_get(sc, f"queries.{c}.{leaf}") for c in classes]
+    good = [v for v in vals if v is not None and v > 0]
+    if len(good) != len(vals):
+        return None
+    return math.exp(sum(math.log(v) for v in good) / len(good))
+
+
+def _ratio(a: float | None, b: float | None) -> float | None:
+    return a / b if a is not None and b else None
+
+
+def _scaled(v: float | None, k: float) -> float | None:
+    return v * k if v is not None else None
+
+
+P, S = "Point lookups (Q1, Q2, Q5, Q7)", "Search and analytics (Q3, Q4, Q6)"
+# Headline dimensions, aggregated over query classes per repetition (geometric mean: scale-free, so no single
+# query dominates), then summarized over repetitions. id, group, label, unit, better, kind, value(rep scorecard)
+DIMENSIONS: tuple[tuple[str, str, str, str, str, str, Callable[[dict[str, Any]], float | None]], ...] = (
+    ("storage", "Storage", "Store size", "MB", "lower", "exact", lambda sc: _scaled(_get(sc, "footprint.store_bytes"), 1e-6)),
+    ("fidelity", "Storage", "Runs rebuilt byte-exact", "%", "higher", "exact", lambda sc: _scaled(_get(sc, "fidelity.store.exact_rate"), 100)),
+    ("point_bytes", P, "Bytes read", "KB", "lower", "exact", lambda sc: _scaled(_geomean_q(sc, POINT, "io.bytes_read.p50"), 1e-3)),
+    ("point_amp", P, "Bytes read ÷ compressed answer", "×", "lower", "exact", lambda sc: _geomean_q(sc, POINT, "read_amplification_vs_zstd.p50")),
+    ("point_calls", P, "Read requests", "calls", "lower", "exact", lambda sc: _geomean_q(sc, POINT, "io.read_calls.p50")),
+    ("point_files", P, "Files opened", "files", "lower", "exact", lambda sc: _geomean_q(sc, POINT, "io.files_opened.p50")),
+    ("point_prefetch", P, "Bytes read, engine default", "KB", "lower", "measured", lambda sc: _scaled(_geomean_q(sc, POINT, "io_engine_default.bytes_read.p50"), 1e-3)),
+    ("point_ms", P, "Latency, median", "ms", "lower", "measured", lambda sc: _geomean_q(sc, POINT, "warm_ms.p50")),
+    ("scan_bytes", S, "Bytes read", "KB", "lower", "exact", lambda sc: _scaled(_geomean_q(sc, SCAN, "io.bytes_read.p50"), 1e-3)),
+    ("scan_calls", S, "Read requests", "calls", "lower", "exact", lambda sc: _geomean_q(sc, SCAN, "io.read_calls.p50")),
+    ("scan_ms", S, "Latency, median", "ms", "lower", "measured", lambda sc: _geomean_q(sc, SCAN, "warm_ms.p50")),
+    ("qps", "Serving", "Throughput within 50 ms p95", "queries/s", "higher", "measured", lambda sc: _get(sc, "mixed.max_qps_at_slo")),
+    ("get_usd", "Serving", "Request cost per 1M mixed queries", "$", "lower", "exact", lambda sc: _get(sc, "cost.get_usd_per_1m_mixed_queries")),
+    ("visible_ms", "Appends", "Visible after commit", "ms", "lower", "measured", lambda sc: _get(sc, "append.visible_after_commit_ms.p50")),
+    ("fragmentation", "Appends", "Q1 files opened after ÷ before appends", "×", "lower", "exact",
+     lambda sc: _ratio(_get(sc, "append.q1_io_after.files_opened"), _get(sc, "append.q1_io_before.files_opened"))),
+    ("ingest_s", "Ingest", "Bulk ingest time", "s", "lower", "measured", lambda sc: _get(sc, "ingest.wall_s")),
+    ("ingest_mb", "Ingest", "Bulk ingest peak memory", "MB", "lower", "measured", lambda sc: _get(sc, "ingest.peak_rss_mb")),
+)  # fmt: skip
+
+
+EXACT_MATERIAL = 0.005  # exact metrics: changes under 0.5% are reported as "same"
 
 
 def _get(d: Any, path: str) -> float | None:
@@ -96,12 +145,42 @@ def summarize(run_dir: Path) -> dict[str, dict[str, Any]]:
     return out
 
 
+def summarize_dims(run_dir: Path) -> dict[str, dict[str, Any]]:
+    scs = rep_scorecards(run_dir)
+    out: dict[str, dict[str, Any]] = {}
+    for did, *_rest, fn in DIMENSIONS:
+        out[did] = median_ci([v for sc in scs if (v := fn(sc)) is not None])
+    return out
+
+
+def ratio_ci(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, float] | None:
+    """Candidate ÷ baseline, with a conservative interval from the two medians' intervals."""
+    if not base.get("n") or not cand.get("n") or not base["lo"] or not base["hi"] or not base["median"]:
+        return None
+    return {"ratio": cand["median"] / base["median"], "lo": cand["lo"] / base["hi"], "hi": cand["hi"] / base["lo"]}
+
+
+def compare_dims(base_dir: Path, cand_dir: Path | None) -> list[dict[str, Any]]:
+    b = summarize_dims(base_dir)
+    c = summarize_dims(cand_dir) if cand_dir else {}
+    rows = []
+    for did, group, label, unit, better, kind, _fn in DIMENSIONS:
+        bb, cc = b[did], c.get(did, {"n": 0})
+        rc = ratio_ci(bb, cc)
+        rows.append({"metric": did, "group": group, "label": label, "unit": unit, "better": better, "kind": kind,
+                     "base": bb, "cand": cc, "ratio": rc["ratio"] if rc else None, "ratio_ci": rc,
+                     "verdict": verdict(bb, cc, better, kind) if cand_dir else ""})  # fmt: skip
+    return rows
+
+
 def verdict(base: dict[str, Any], cand: dict[str, Any], better: str, kind: str) -> str:
     if not base.get("n") or not cand.get("n"):
         return "missing"
     lower_is_better = better == "lower"
     if kind == "exact":
-        if cand["median"] == base["median"]:
+        if cand["median"] == base["median"] or (
+            base["median"] and abs(cand["median"] - base["median"]) / abs(base["median"]) < EXACT_MATERIAL
+        ):
             return "same"
         improved = cand["median"] < base["median"] if lower_is_better else cand["median"] > base["median"]
         return "better" if improved else "worse"
@@ -139,27 +218,28 @@ def _cell(s: dict[str, Any], kind: str) -> str:
 
 def markdown(rows: list[dict[str, Any]], base_name: str, cand_name: str) -> str:
     out = [
-        f"| Metric | Unit | Better | {base_name} | {cand_name} | ratio | verdict |",
-        "|---|---|---|---:|---:|---:|---|",
+        f"| Group | {'Dimension' if rows and 'ratio_ci' in rows[0] else 'Metric'} | Unit | Better | {base_name} | {cand_name} | ratio | verdict |",
+        "|---|---|---|---|---:|---:|---:|---|",
     ]
     for r in rows:
-        ratio = f"{r['ratio']:.2f}×" if r["ratio"] is not None else "–"
-        out.append(f"| {r['label']} | {r['unit']} | {r['better']} | {_cell(r['base'], r['kind'])} | "
+        rc = r.get("ratio_ci")
+        ratio = (
+            "–" if r["ratio"] is None
+            else f"{r['ratio']:.2f}×" if not rc or r["kind"] == "exact" or rc["lo"] == rc["hi"]
+            else f"{rc['ratio']:.2f}× [{rc['lo']:.2f}, {rc['hi']:.2f}]"
+        )  # fmt: skip
+        out.append(f"| {r['group']} | {r['label']} | {r['unit']} | {r['better']} | {_cell(r['base'], r['kind'])} | "
                    f"{_cell(r['cand'], r['kind'])} | {ratio} | {r['verdict']} |")  # fmt: skip
     n = rows[0]["base"].get("n") if rows else 0
     cov = rows[0]["base"].get("coverage") if rows else None
     out.append(f"\nMedians over {n} repetitions; brackets give a {cov:.1%} distribution-free interval for the median. "
-               "Exact metrics are deterministic: any change counts. Measured metrics count only when the intervals do not overlap.")  # fmt: skip
+               "Exact metrics are deterministic: any change of 0.5% or more counts. Measured metrics count only when the intervals do not overlap.")  # fmt: skip
     return "\n".join(out)
 
 
 def dataset(base_dir: Path, cand_dir: Path | None) -> list[dict[str, Any]]:
-    """Flat rows for the report page: one per metric, baseline and candidate with intervals."""
-    rows: list[dict[str, Any]] = compare(base_dir, cand_dir) if cand_dir else [
-        {"metric": m, "group": g, "label": lab, "unit": u, "better": b, "kind": k, "base": s, "cand": {"n": 0},
-         "ratio": None, "verdict": ""}
-        for (m, g, lab, u, _p, _s, b, k), s in zip(METRICS, summarize(base_dir).values(), strict=True)
-    ]  # fmt: skip
+    """Flat rows for the report page: one per headline dimension, baseline and candidate with intervals."""
+    rows = compare_dims(base_dir, cand_dir)
     flat = []
     for r in rows:
         b, c = r["base"], r["cand"]
@@ -167,5 +247,7 @@ def dataset(base_dir: Path, cand_dir: Path | None) -> list[dict[str, Any]]:
                      "better": r["better"], "kind": r["kind"], "n": b.get("n"), "coverage": b.get("coverage"),
                      "b1": b.get("median"), "b1_lo": b.get("lo"), "b1_hi": b.get("hi"),
                      "b1t": c.get("median"), "b1t_lo": c.get("lo"), "b1t_hi": c.get("hi"),
-                     "ratio": round(r["ratio"], 4) if r["ratio"] is not None else None, "verdict": r["verdict"]})  # fmt: skip
+                     "ratio": round(r["ratio"], 4) if r["ratio"] is not None else None,
+            "ratio_lo": round(r["ratio_ci"]["lo"], 4) if r.get("ratio_ci") else None,
+            "ratio_hi": round(r["ratio_ci"]["hi"], 4) if r.get("ratio_ci") else None, "verdict": r["verdict"]})  # fmt: skip
     return flat

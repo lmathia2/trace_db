@@ -188,11 +188,15 @@ and `numbers.json`, produced by `trace-bench reproduce --tier s1k`.
 `trace-bench compare BASE_RUN CAND_RUN` prints the scorecard (`src/trace_db/bench/scorecard.py`, `METRICS`)
 for a baseline run and a candidate run, each with ≥ 5 (default 10) repetitions from fresh ingests.
 
+- The headline is `DIMENSIONS`: per-query metrics are combined by geometric mean within each repetition,
+  separately for point lookups (Q1, Q2, Q5, Q7) and search/analytics (Q3, Q4, Q6), plus storage, serving,
+  appends and ingest. `--detail` adds the per-query rows (`METRICS`).
 - Each metric is the median over repetitions. Measured metrics (latency, throughput, engine-default I/O,
   ingest) carry a distribution-free interval for the median: order statistics x(k)..x(n−k+1), with k chosen
   for ≥ 95% coverage (n = 10 gives x(2)..x(9), 97.9%).
 - Exact metrics (bytes, read calls, files, footprint, fidelity) are deterministic (the determinism gate
-  enforces it), so any change is real.
+  enforces it), so any change of 0.5% or more is real; smaller changes are reported as "same".
+- The candidate ÷ baseline ratio carries a conservative interval [cand.lo / base.hi, cand.hi / base.lo].
 - A measured metric is better or worse only if the candidate's interval lies entirely on one side of the
   baseline's; otherwise the verdict is "no detectable change".
 - A candidate counts as progress when its targeted metrics improve and no other row is worse beyond what the
