@@ -1,8 +1,8 @@
 """Agent session logs (JSONL, one record per line) -> canonical OTLP/JSON trace document.
 
 Covers the Hugging Face ``format:agent-traces`` family and similar dumps: Claude Code
-(``uuid``/``parentUuid`` records) and pi (``id``/``parentId`` records); other JSONL logs are
-kept losslessly as generic records.
+(``uuid``/``parentUuid`` records), pi (``id``/``parentId`` records) and Codex rollouts
+(``{timestamp, type, payload}`` records); other JSONL logs are kept losslessly as generic records.
 
 Mapping (stdlib only):
 - one root span per session file;
@@ -57,7 +57,76 @@ def detect(records: list[dict[str, Any] | None]) -> str:
             return "pi"
         if r.get("type") in ("message", "model_change") and "parentId" in r:
             return "pi"
+        if r.get("type") in ("session_meta", "response_item", "turn_context") and isinstance(r.get("payload"), dict):
+            return "codex"
     return "generic"
+
+
+CODEX_OUT = {"reasoning", "function_call", "custom_tool_call", "local_shell_call", "web_search_call", "agent_message"}
+CODEX_CALL = {"function_call", "custom_tool_call", "local_shell_call"}
+CODEX_RESULT = {"function_call_output", "custom_tool_call_output", "local_shell_call_output"}
+
+
+def _pl(r: dict[str, Any] | None) -> dict[str, Any]:
+    p = (r or {}).get("payload")
+    return p if isinstance(p, dict) else {}
+
+
+def _codex_out(r: dict[str, Any] | None) -> bool:
+    if not r or r.get("type") != "response_item":
+        return False
+    p = _pl(r)
+    return p.get("type") in CODEX_OUT or (p.get("type") == "message" and p.get("role") == "assistant")
+
+
+def _codex_groups(
+    recs: list[dict[str, Any] | None],
+) -> tuple[dict[str, list[int]], dict[str, list[int]], dict[str, dict[str, Any]], dict[str, str]]:
+    """Codex logs are linear: a response is the output items up to the ``token_count`` event the
+    harness writes after each API response (tool outputs can interleave: tools run while the
+    response streams), or up to a new user/developer message. The context of a response is
+    every ``response_item`` before its first output item, since the last ``compacted`` record."""
+    groups: dict[str, list[int]] = {}
+    manifests: dict[str, list[int]] = {}
+    usage: dict[str, dict[str, Any]] = {}
+    models: dict[str, str] = {}
+    ctx: list[int] = []
+    cur: str | None = None
+    model = ""
+    keys = {
+        "input_tokens": "gen_ai.usage.input_tokens",
+        "output_tokens": "gen_ai.usage.output_tokens",
+        "cached_input_tokens": "gen_ai.usage.cache_read_input_tokens",
+        "cache_write_input_tokens": "gen_ai.usage.cache_creation_input_tokens",
+        "reasoning_output_tokens": "gen_ai.usage.reasoning_tokens",
+    }
+    for i, r in enumerate(recs):
+        if not r:
+            continue
+        t, p = r.get("type"), _pl(r)
+        if t == "turn_context" and isinstance(p.get("model"), str):
+            model = p["model"]
+        if t == "compacted":
+            cur, ctx = None, [i]
+            continue
+        if t == "event_msg" and p.get("type") == "token_count":
+            if cur is not None and cur not in usage:
+                last = (p.get("info") or {}).get("last_token_usage") if isinstance(p.get("info"), dict) else None
+                if isinstance(last, dict):
+                    usage[cur] = {a: last[k] for k, a in keys.items() if isinstance(last.get(k), int)}
+            cur = None
+            continue
+        if t != "response_item":
+            continue
+        if _codex_out(r):
+            if cur is None:
+                cur = f"cx:{i}"
+                groups[cur], manifests[cur], models[cur] = [], list(ctx), model
+            groups[cur].append(i)
+        elif p.get("type") == "message" and p.get("role") in ("user", "developer", "system"):
+            cur = None  # a new turn; tool outputs do not end a response (tools run while it streams)
+        ctx.append(i)
+    return groups, manifests, usage, models
 
 
 def _rid(h: str, r: dict[str, Any] | None) -> str | None:
@@ -119,6 +188,8 @@ def _blocks(m: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _is_cut(h: str, r: dict[str, Any]) -> bool:
     """A record that replaces everything before it in the model's context."""
+    if h == "codex":
+        return r.get("type") == "compacted"
     if h == "claude_code":
         return bool(r.get("isCompactSummary")) or (r.get("type") == "system" and r.get("subtype") == "compact_boundary")
     return r.get("type") in ("compaction", "branch_summary")
@@ -128,6 +199,8 @@ def _in_context(h: str, r: dict[str, Any]) -> bool:
     """Records the harness sends to the model (others are UI or bookkeeping)."""
     if h == "claude_code":
         return r.get("type") in ("user", "assistant") or _is_cut(h, r)
+    if h == "codex":
+        return r.get("type") in ("response_item", "compacted")
     if r.get("type") in ("compaction", "branch_summary", "custom_message"):
         return True
     if r.get("type") != "message":
@@ -165,9 +238,11 @@ def session_to_otlp(lines: list[str], *, source: dict[str, str]) -> dict[str, An
 
     spans: list[dict[str, Any]] = []
     for i, (ln, r) in enumerate(zip(lines, recs, strict=True)):
-        m = _msg(r)
+        m = _pl(r) if h == "codex" else _msg(r)
         role = m.get("role")
         rtype = (r or {}).get("type") if r else None
+        if h == "codex" and isinstance(m.get("type"), str):
+            rtype = f"{rtype}.{m['type']}"
         a: dict[str, Any] = {"trace_db.line": i, "trace_db.record": ln}
         if r is None:
             a["trace_db.record.parse_error"] = True
@@ -202,31 +277,41 @@ def session_to_otlp(lines: list[str], *, source: dict[str, str]) -> dict[str, An
 
     # model calls: group response lines, rebuild context from the parent chain
     groups: dict[str, list[int]] = {}
-    for i, r in enumerate(recs):
-        k = _response_key(h, r)
-        if k is not None:
-            groups.setdefault(k, []).append(i)
+    cx_ctx: dict[str, list[int]] = {}
+    cx_usage: dict[str, dict[str, Any]] = {}
+    cx_model: dict[str, str] = {}
+    if h == "codex":
+        groups, cx_ctx, cx_usage, cx_model = _codex_groups(recs)
+    else:
+        for i, r in enumerate(recs):
+            k = _response_key(h, r)
+            if k is not None:
+                groups.setdefault(k, []).append(i)
     tool_calls: dict[str, tuple[int, str]] = {}
     for k, idx in groups.items():
         first = recs[idx[0]] or {}
         m = _msg(first)
-        manifest: list[str] = []
-        cur, seen = _pid(h, first), set()
-        while cur is not None and cur in by_id and cur not in seen:
-            seen.add(cur)
-            j = by_id[cur]
-            rj = recs[j] or {}
-            if _response_key(h, rj) is None or _response_key(h, rj) != k:
-                if _in_context(h, rj):
-                    manifest.append(span_of[j])
-                if _is_cut(h, rj):
-                    break
-            cur = _pid(h, rj)
-        manifest.reverse()
-        prev = [int(by_id.get(_pid(h, first) or "", -1))]
-        start = filled[prev[0]] if prev[0] >= 0 else filled[idx[0]]
+        if h == "codex":
+            manifest = [span_of[j] for j in cx_ctx[k]]
+            prev_i = cx_ctx[k][-1] if cx_ctx[k] else -1
+        else:
+            manifest = []
+            cur, seen = _pid(h, first), set()
+            while cur is not None and cur in by_id and cur not in seen:
+                seen.add(cur)
+                j = by_id[cur]
+                rj = recs[j] or {}
+                if _response_key(h, rj) is None or _response_key(h, rj) != k:
+                    if _in_context(h, rj):
+                        manifest.append(span_of[j])
+                    if _is_cut(h, rj):
+                        break
+                cur = _pid(h, rj)
+            manifest.reverse()
+            prev_i = int(by_id.get(_pid(h, first) or "", -1))
+        start = filled[prev_i] if prev_i >= 0 else filled[idx[0]]
         end = max(filled[j] for j in idx)
-        model = m.get("model") if isinstance(m.get("model"), str) else ""
+        model = cx_model.get(k, "") if h == "codex" else (m.get("model") if isinstance(m.get("model"), str) else "")
         err = (
             first.get("isApiErrorMessage")
             or first.get("error")
@@ -241,7 +326,7 @@ def session_to_otlp(lines: list[str], *, source: dict[str, str]) -> dict[str, An
             "trace_db.output.records": json.dumps([span_of[j] for j in idx]),
             "trace_db.time.start": "inferred",
             "trace_db.harness": h,
-            **_usage(h, m),
+            **(cx_usage.get(k, {}) if h == "codex" else _usage(h, m)),
         }
         if isinstance(m.get("provider"), str):
             a["gen_ai.provider.name"] = m["provider"]
@@ -262,12 +347,18 @@ def session_to_otlp(lines: list[str], *, source: dict[str, str]) -> dict[str, An
             }
         )
         for j in idx:
+            pj = _pl(recs[j])
+            if h == "codex" and pj.get("type") in CODEX_CALL and isinstance(pj.get("call_id"), str):
+                tool_calls[pj["call_id"]] = (j, str(pj.get("name") or pj.get("type")))
             for b in _blocks(_msg(recs[j])):
                 if b.get("type") in ("tool_use", "toolCall") and isinstance(b.get("id"), str):
                     tool_calls[b["id"]] = (j, str(b.get("name") or ""))
 
     results: dict[str, tuple[int, bool]] = {}
     for i, r in enumerate(recs):
+        pr = _pl(r)
+        if h == "codex" and pr.get("type") in CODEX_RESULT and isinstance(pr.get("call_id"), str):
+            results[pr["call_id"]] = (i, False)
         m = _msg(r)
         if m.get("role") == "toolResult" and isinstance(m.get("toolCallId"), str):
             results[m["toolCallId"]] = (i, bool(m.get("isError")))
