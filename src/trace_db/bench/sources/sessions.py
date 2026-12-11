@@ -11,8 +11,9 @@ Mapping (stdlib only):
   token usage) as attributes;
 - one ``chat`` span per model response, grouping the lines of that response. Its input is not
   materialized: the sources keep each message once, so the call's context is recorded as an
-  ordered manifest of record span ids (``trace_db.input.manifest``), rebuilt from the parent
-  chain and cut at compaction, with ``trace_db.input.provenance = "reconstructed"``. Observed
+  ordered manifest of record span ids, rebuilt from the parent chain and cut at compaction,
+  stored as a delta against an earlier call (``trace_db.manifests``; linear size), with
+  ``trace_db.input.provenance = "reconstructed"``. Observed
   token usage (incl. cache reads) is kept so the reconstruction can be checked;
 - one ``execute_tool`` span per tool call, linking the calling and the result record.
 
@@ -26,6 +27,7 @@ import hashlib
 import json
 from typing import Any
 
+from trace_db.manifests import EMPTY, ContextTree, attributes, encode
 from trace_db.otlp import attrs_from_mapping, canonicalize, iso_to_unix_nano
 
 SCOPE = {"name": "trace_db.sessions.import"}
@@ -82,34 +84,36 @@ def _codex_out(r: dict[str, Any] | None) -> bool:
     return p.get("type") in CODEX_OUT or (p.get("type") == "message" and p.get("role") == "assistant")
 
 
-def _pi_event_groups(recs: list[dict[str, Any] | None]) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
+def _pi_event_groups(
+    recs: list[dict[str, Any] | None], tree: ContextTree
+) -> tuple[dict[str, list[int]], dict[str, int]]:
     """pi's event stream (``--mode json``): each assistant ``message_end`` is one model response;
     its context is every earlier ``message_end`` (system, user, assistant, tool results)."""
     groups: dict[str, list[int]] = {}
-    manifests: dict[str, list[int]] = {}
-    ctx: list[int] = []
+    manifests: dict[str, int] = {}
+    ctx = EMPTY
     for i, r in enumerate(recs):
         if not r or r.get("type") != "message_end":
             continue
         if _msg(r).get("role") == "assistant":
             k = f"pe:{i}"
-            groups[k], manifests[k] = [i], list(ctx)
-        ctx.append(i)
+            groups[k], manifests[k] = [i], ctx
+        ctx = tree.push(ctx, i)
     return groups, manifests
 
 
 def _codex_groups(
-    recs: list[dict[str, Any] | None],
-) -> tuple[dict[str, list[int]], dict[str, list[int]], dict[str, dict[str, Any]], dict[str, str]]:
+    recs: list[dict[str, Any] | None], tree: ContextTree
+) -> tuple[dict[str, list[int]], dict[str, int], dict[str, dict[str, Any]], dict[str, str]]:
     """Codex logs are linear: a response is the output items up to the ``token_count`` event the
     harness writes after each API response (tool outputs can interleave: tools run while the
     response streams), or up to a new user/developer message. The context of a response is
     every ``response_item`` before its first output item, since the last ``compacted`` record."""
     groups: dict[str, list[int]] = {}
-    manifests: dict[str, list[int]] = {}
+    manifests: dict[str, int] = {}
     usage: dict[str, dict[str, Any]] = {}
     models: dict[str, str] = {}
-    ctx: list[int] = []
+    ctx = EMPTY
     cur: str | None = None
     model = ""
     keys = {
@@ -126,7 +130,7 @@ def _codex_groups(
         if t == "turn_context" and isinstance(p.get("model"), str):
             model = p["model"]
         if t == "compacted":
-            cur, ctx = None, [i]
+            cur, ctx = None, tree.push(EMPTY, i)
             continue
         if t == "event_msg" and p.get("type") == "token_count":
             if cur is not None and cur not in usage:
@@ -140,11 +144,11 @@ def _codex_groups(
         if _codex_out(r):
             if cur is None:
                 cur = f"cx:{i}"
-                groups[cur], manifests[cur], models[cur] = [], list(ctx), model
+                groups[cur], manifests[cur], models[cur] = [], ctx, model
             groups[cur].append(i)
         elif p.get("type") == "message" and p.get("role") in ("user", "developer", "system"):
             cur = None  # a new turn; tool outputs do not end a response (tools run while it streams)
-        ctx.append(i)
+        ctx = tree.push(ctx, i)
     return groups, manifests, usage, models
 
 
@@ -229,6 +233,52 @@ def _in_context(h: str, r: dict[str, Any]) -> bool:
     return not bool(_msg(r).get("excludeFromContext"))
 
 
+def _is_ancestor(tree: ContextTree, a: int, node: int) -> bool:
+    d = tree.dep(a)
+    while node != EMPTY and tree.dep(node) > d:
+        node = tree.prev[node]
+    return node == a
+
+
+def _chain_contexts(
+    h: str, recs: list[dict[str, Any] | None], by_id: dict[str, int], tree: ContextTree
+) -> dict[int, int]:
+    """Context node per record for parent-linked logs (Claude Code, pi): the in-context records
+    on its parent chain from the last cut (inclusive) down to itself. Linear: each record's node
+    extends its parent's (a cut starts empty; a cycle is cut where it closes)."""
+    memo: dict[int, int] = {}
+    for j0 in range(len(recs)):
+        if j0 in memo:
+            continue
+        path: list[int] = []
+        on_path: set[int] = set()
+        start, cur = EMPTY, j0
+        while True:
+            if cur in memo:
+                start = memo[cur]
+                break
+            if cur in on_path:
+                break
+            on_path.add(cur)
+            path.append(cur)
+            r = recs[cur] or {}
+            if _is_cut(h, r):
+                break
+            p = by_id.get(_pid(h, r) or "")
+            if p is None:
+                break
+            cur = p
+        node = start
+        for x in reversed(path):
+            r = recs[x] or {}
+            if _is_cut(h, r):
+                node = EMPTY
+            if _in_context(h, r):
+                node = tree.push(node, x)
+            memo[x] = node
+    return memo
+
+
 def session_to_otlp(lines: list[str], *, source: dict[str, str]) -> dict[str, Any]:
     """``lines``: the file's lines without trailing newlines. ``source``: repo, revision, path."""
     recs: list[dict[str, Any] | None] = []
@@ -298,40 +348,41 @@ def session_to_otlp(lines: list[str], *, source: dict[str, str]) -> dict[str, An
 
     # model calls: group response lines, rebuild context from the parent chain
     groups: dict[str, list[int]] = {}
-    cx_ctx: dict[str, list[int]] = {}
+    tree = ContextTree()
+    ctx_of: dict[str, int] = {}
     cx_usage: dict[str, dict[str, Any]] = {}
     cx_model: dict[str, str] = {}
     if h == "codex":
-        groups, cx_ctx, cx_usage, cx_model = _codex_groups(recs)
+        groups, ctx_of, cx_usage, cx_model = _codex_groups(recs, tree)
     elif h == "pi_events":
-        groups, cx_ctx = _pi_event_groups(recs)
+        groups, ctx_of = _pi_event_groups(recs, tree)
     else:
         for i, r in enumerate(recs):
             k = _response_key(h, r)
             if k is not None:
                 groups.setdefault(k, []).append(i)
+        chain = _chain_contexts(h, recs, by_id, tree)
+        for k, idx in groups.items():
+            p = by_id.get(_pid(h, recs[idx[0]] or {}) or "")
+            node = chain[p] if p is not None else EMPTY
+            own = [chain[j] for j in idx if j in chain and chain[j] != EMPTY and tree.rec[chain[j]] == j]
+            if any(_is_ancestor(tree, a, node) for a in own):  # file order != chain order: drop the
+                kept = [j for j in tree.path(node) if _response_key(h, recs[j] or {}) != k]  # response's own
+                node = EMPTY
+                for j in kept:
+                    node = tree.push(node, j)
+            ctx_of[k] = node
+    keys = list(groups)
+    deltas = encode(tree, [ctx_of[k] for k in keys])
+    call_span = {k: _hex(trace_id, "chat", k, n=16) for k in keys}
     tool_calls: dict[str, tuple[int, str]] = {}
-    for k, idx in groups.items():
+    for n_call, (k, idx) in enumerate(groups.items()):
         first = recs[idx[0]] or {}
         m = _msg(first)
-        if h in ("codex", "pi_events"):
-            manifest = [span_of[j] for j in cx_ctx[k]]
-            prev_i = cx_ctx[k][-1] if cx_ctx[k] else -1
-        else:
-            manifest = []
-            cur, seen = _pid(h, first), set()
-            while cur is not None and cur in by_id and cur not in seen:
-                seen.add(cur)
-                j = by_id[cur]
-                rj = recs[j] or {}
-                if _response_key(h, rj) is None or _response_key(h, rj) != k:
-                    if _in_context(h, rj):
-                        manifest.append(span_of[j])
-                    if _is_cut(h, rj):
-                        break
-                cur = _pid(h, rj)
-            manifest.reverse()
-            prev_i = int(by_id.get(_pid(h, first) or "", -1))
+        node = ctx_of[k]
+        prev_i = tree.rec[node] if node != EMPTY else -1
+        base, keep, added = deltas[n_call]
+        manifest_attrs = attributes(call_span[keys[base]] if base >= 0 else "", keep, [span_of[j] for j in added])
         start = filled[prev_i] if prev_i >= 0 else filled[idx[0]]
         end = max(filled[j] for j in idx)
         model = cx_model.get(k, "") if h == "codex" else (m.get("model") if isinstance(m.get("model"), str) else "")
@@ -344,7 +395,7 @@ def session_to_otlp(lines: list[str], *, source: dict[str, str]) -> dict[str, An
         a = {
             "gen_ai.operation.name": "chat",
             "gen_ai.request.model": model,
-            "trace_db.input.manifest": json.dumps(manifest),
+            **manifest_attrs,
             "trace_db.input.provenance": "reconstructed",
             "trace_db.output.records": json.dumps([span_of[j] for j in idx]),
             "trace_db.time.start": "inferred",
@@ -355,7 +406,7 @@ def session_to_otlp(lines: list[str], *, source: dict[str, str]) -> dict[str, An
             a["gen_ai.provider.name"] = m["provider"]
         if err:
             a["error.type"] = str(first.get("error") or m.get("errorMessage") or "api_error")[:200]
-        cid = _hex(trace_id, "chat", k, n=16)
+        cid = call_span[k]
         spans.append(
             {
                 "traceId": trace_id,

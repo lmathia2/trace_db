@@ -3,6 +3,7 @@
 import json
 
 from trace_db.bench.sources.sessions import detect, otlp_to_lines, session_to_otlp
+from trace_db.manifests import expand_manifests
 from trace_db.otlp import attrs_index, from_any, iter_spans
 
 SRC = {"repo": "fixture/sessions", "revision": "0" * 40, "path": "s.jsonl"}
@@ -15,7 +16,15 @@ def _cc(uuid: str, parent: str | None, typ: str, content: object, **kw: object) 
 
 
 def _spans(doc: dict) -> list[tuple[dict, dict]]:
-    return [(s, {k: from_any(v) for k, v in attrs_index(s.get("attributes")).items()}) for _r, _c, s in iter_spans(doc)]
+    """(span, attributes); chat spans also get their expanded full manifest (test-only key)."""
+    full = expand_manifests(doc)
+    out = []
+    for _r, _c, s in iter_spans(doc):
+        a = {k: from_any(v) for k, v in attrs_index(s.get("attributes")).items()}
+        if s["spanId"] in full:
+            a["trace_db.input.manifest"] = json.dumps(full[s["spanId"]])
+        out.append((s, a))
+    return out
 
 
 def test_claude_code_round_trip_and_context() -> None:

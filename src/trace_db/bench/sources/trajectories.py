@@ -14,7 +14,8 @@ Mapping (stdlib only):
 - one span per step carries the step verbatim (``trace_db.record``);
 - one ``chat`` span per model call (an assistant/agent step, or in role-less step lists each
   step with a thought, tool calls or usage). Its input is the ordered manifest of the step
-  spans before it (``trace_db.input.provenance = "reconstructed"``); per-step token usage,
+  spans before it, stored as a delta on the previous call (``trace_db.manifests``;
+  ``trace_db.input.provenance = "reconstructed"``); per-step token usage,
   when the source has it, is kept as observed ``gen_ai.usage.*``.
 - bytes values (e.g. screenshots in Parquet) become ``{"$blob": sha256, "len": n}`` and are
   returned separately, content-addressed.
@@ -26,6 +27,7 @@ import hashlib
 import json
 from typing import Any
 
+from trace_db.manifests import attributes
 from trace_db.otlp import attrs_from_mapping, canonicalize, iso_to_unix_nano
 
 SCOPE = {"name": "trace_db.trajectories.import"}
@@ -320,15 +322,19 @@ def unit_to_otlp(unit: Any, *, source: dict[str, str], fmt: str) -> dict[str, An
         )
     model = _model(unit)
     calls = call_groups(steps)
+    prev_span, prev_i = "", 0
     for g in calls:
         i, j = g[0], g[-1]
+        chat_span = _hex(trace_id, "chat", str(i), n=16)
+        manifest = attributes(prev_span, prev_i, sid[prev_i:i]) if i >= prev_i else attributes("", 0, sid[:i])
+        prev_span, prev_i = chat_span, i
         usage: dict[str, int] = {}
         for k in g:
             usage = usage or _usage(steps[k])
         a = {
             "gen_ai.operation.name": "chat",
             "gen_ai.request.model": model,
-            "trace_db.input.manifest": json.dumps(sid[:i]),
+            **manifest,
             "trace_db.input.provenance": "reconstructed",
             "trace_db.output.records": json.dumps([sid[k] for k in g]),
             "trace_db.time.start": "inferred" if known else "unknown",
@@ -338,7 +344,7 @@ def unit_to_otlp(unit: Any, *, source: dict[str, str], fmt: str) -> dict[str, An
         spans.append(
             {
                 "traceId": trace_id,
-                "spanId": _hex(trace_id, "chat", str(i), n=16),
+                "spanId": chat_span,
                 "parentSpanId": root_id,
                 "name": f"chat {model}".strip(),
                 "kind": CLIENT,

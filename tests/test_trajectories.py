@@ -6,16 +6,19 @@ from typing import Any
 import pytest
 
 from trace_db.bench.sources.trajectories import externalize_bytes, otlp_to_unit, unit_to_otlp
+from trace_db.manifests import expand_manifests
 from trace_db.otlp import attrs_index, from_any, iter_spans
 
 SRC = {"repo": "fixture/traj", "revision": "0" * 40, "path": "t.parquet", "unit": "0"}
 
 
 def _chats(doc: dict[str, Any]) -> list[dict[str, Any]]:
+    full = expand_manifests(doc)  # chat spans get their expanded full manifest (test-only key)
     out = []
     for _r, _c, s in iter_spans(doc):
         a = {k: from_any(v) for k, v in attrs_index(s.get("attributes")).items()}
         if a.get("gen_ai.operation.name") == "chat":
+            a["trace_db.input.manifest"] = json.dumps(full[s["spanId"]])
             out.append(a)
     return sorted(out, key=lambda a: len(json.loads(a["trace_db.input.manifest"])))
 
