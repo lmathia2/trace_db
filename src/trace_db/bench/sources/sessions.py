@@ -48,6 +48,8 @@ def _ns(ts: Any) -> int | None:
 
 
 def detect(records: list[dict[str, Any] | None]) -> str:
+    if any(r and r.get("type") in PI_EVENTS for r in records[:50]):
+        return "pi_events"
     for r in records[:50]:
         if not r:
             continue
@@ -62,6 +64,7 @@ def detect(records: list[dict[str, Any] | None]) -> str:
     return "generic"
 
 
+PI_EVENTS = {"agent_start", "turn_start", "message_start", "message_update", "message_end"}
 CODEX_OUT = {"reasoning", "function_call", "custom_tool_call", "local_shell_call", "web_search_call", "agent_message"}
 CODEX_CALL = {"function_call", "custom_tool_call", "local_shell_call"}
 CODEX_RESULT = {"function_call_output", "custom_tool_call_output", "local_shell_call_output"}
@@ -77,6 +80,22 @@ def _codex_out(r: dict[str, Any] | None) -> bool:
         return False
     p = _pl(r)
     return p.get("type") in CODEX_OUT or (p.get("type") == "message" and p.get("role") == "assistant")
+
+
+def _pi_event_groups(recs: list[dict[str, Any] | None]) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
+    """pi's event stream (``--mode json``): each assistant ``message_end`` is one model response;
+    its context is every earlier ``message_end`` (system, user, assistant, tool results)."""
+    groups: dict[str, list[int]] = {}
+    manifests: dict[str, list[int]] = {}
+    ctx: list[int] = []
+    for i, r in enumerate(recs):
+        if not r or r.get("type") != "message_end":
+            continue
+        if _msg(r).get("role") == "assistant":
+            k = f"pe:{i}"
+            groups[k], manifests[k] = [i], list(ctx)
+        ctx.append(i)
+    return groups, manifests
 
 
 def _codex_groups(
@@ -201,6 +220,8 @@ def _in_context(h: str, r: dict[str, Any]) -> bool:
         return r.get("type") in ("user", "assistant") or _is_cut(h, r)
     if h == "codex":
         return r.get("type") in ("response_item", "compacted")
+    if h == "pi_events":
+        return r.get("type") == "message_end"
     if r.get("type") in ("compaction", "branch_summary", "custom_message"):
         return True
     if r.get("type") != "message":
@@ -282,6 +303,8 @@ def session_to_otlp(lines: list[str], *, source: dict[str, str]) -> dict[str, An
     cx_model: dict[str, str] = {}
     if h == "codex":
         groups, cx_ctx, cx_usage, cx_model = _codex_groups(recs)
+    elif h == "pi_events":
+        groups, cx_ctx = _pi_event_groups(recs)
     else:
         for i, r in enumerate(recs):
             k = _response_key(h, r)
@@ -291,7 +314,7 @@ def session_to_otlp(lines: list[str], *, source: dict[str, str]) -> dict[str, An
     for k, idx in groups.items():
         first = recs[idx[0]] or {}
         m = _msg(first)
-        if h == "codex":
+        if h in ("codex", "pi_events"):
             manifest = [span_of[j] for j in cx_ctx[k]]
             prev_i = cx_ctx[k][-1] if cx_ctx[k] else -1
         else:

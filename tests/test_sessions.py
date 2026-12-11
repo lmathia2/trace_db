@@ -124,3 +124,29 @@ def test_codex_tool_output_inside_a_response() -> None:
     assert [json.loads(a["trace_db.output.records"]) for a in chats] == [[ls[1], ls[3]], [ls[6]]]
     assert json.loads(chats[1]["trace_db.input.manifest"]) == [ls[0], ls[1], ls[2], ls[3], ls[5]]
     assert all(a["gen_ai.usage.input_tokens"] == 7 for a in chats)
+
+
+def test_pi_event_stream() -> None:
+    def me(i: int, role: str, **kw: object) -> str:
+        return json.dumps(
+            {"type": "message_end", "message": {"role": role, "content": [], "timestamp": 1767225600000 + i, **kw}}
+        )
+
+    lines = [
+        json.dumps({"type": "session", "version": 3, "id": "s", "timestamp": "2026-01-01T00:00:00Z", "cwd": "/"}),
+        json.dumps({"type": "agent_start"}),
+        me(1, "user"),
+        json.dumps({"type": "message_start", "message": {"role": "assistant"}}),
+        me(2, "assistant", model="m", usage={"input": 50, "output": 4, "cacheRead": 40, "cacheWrite": 0}),
+        me(3, "toolResult", toolCallId="t1"),
+        me(4, "assistant", model="m"),
+    ]
+    doc = session_to_otlp(lines, source=SRC)
+    assert detect([json.loads(x) for x in lines]) == "pi_events"
+    assert otlp_to_lines(doc) == lines
+    sp = _spans(doc)
+    ls = {a["trace_db.line"]: s["spanId"] for s, a in sp if "trace_db.line" in a}
+    chats = sorted((a for _s, a in sp if a.get("gen_ai.operation.name") == "chat"),
+                   key=lambda a: len(json.loads(a["trace_db.input.manifest"])))  # fmt: skip
+    assert [json.loads(a["trace_db.input.manifest"]) for a in chats] == [[ls[2]], [ls[2], ls[4], ls[5]]]
+    assert chats[0]["gen_ai.usage.cache_read_input_tokens"] == 40 and chats[0]["gen_ai.request.model"] == "m"
