@@ -85,6 +85,15 @@ def fetch_repo(repo: str, revision: str, dest: Path, workers: int) -> str:
     else:
         snapshot_download(repo, repo_type="dataset", revision=revision, local_dir=dest, max_workers=workers)
     bad = verify(dest, files)
+    if bad and method == "git":
+        # LFS objects not covered by .gitattributes stay as pointers after `git lfs pull`:
+        # delete them (so the Hub client cannot "default" to a stale pointer) and fetch each.
+        from huggingface_hub import hf_hub_download
+
+        for path in bad:
+            (dest / path).unlink(missing_ok=True)
+            hf_hub_download(repo, path, repo_type="dataset", revision=revision, local_dir=dest)
+        bad = verify(dest, files)
     if bad:
         raise RuntimeError(f"{repo}: {len(bad)} files missing or wrong size, e.g. {bad[:3]}")
     (dest / ".fetched.json").write_text(
