@@ -126,7 +126,16 @@ def median_ci(xs: list[float], level: float = 0.95) -> dict[str, Any]:
         k += 1
     lo, hi = (s[k - 1], s[n - k]) if k else (s[0], s[-1])
     cov = 1 - 2 * _binom_cdf(k - 1, n) if k else 1.0
-    return {"n": n, "median": med, "lo": lo, "hi": hi, "coverage": round(cov, 4), "min": s[0], "max": s[-1]}
+    return {
+        "n": n,
+        "median": med,
+        "lo": lo,
+        "hi": hi,
+        "coverage": round(cov, 4),
+        "min": s[0],
+        "max": s[-1],
+        "values": [round(v, 6) for v in s],
+    }
 
 
 def rep_scorecards(run_dir: Path) -> list[dict[str, Any]]:
@@ -246,7 +255,7 @@ def dataset(base_dir: Path, cand_dir: Path | None) -> list[dict[str, Any]]:
         flat.append({"metric": r["metric"], "group": r["group"], "label": r["label"], "unit": r["unit"],
                      "better": r["better"], "kind": r["kind"], "n": b.get("n"), "coverage": b.get("coverage"),
                      "b1": b.get("median"), "b1_lo": b.get("lo"), "b1_hi": b.get("hi"),
-                     "b1t": c.get("median"), "b1t_lo": c.get("lo"), "b1t_hi": c.get("hi"),
+                     "b1t": c.get("median"), "b1t_lo": c.get("lo"), "b1t_hi": c.get("hi"), "b1_values": b.get("values"), "b1t_values": c.get("values"),
                      "ratio": round(r["ratio"], 4) if r["ratio"] is not None else None,
             "ratio_lo": round(r["ratio_ci"]["lo"], 4) if r.get("ratio_ci") else None,
             "ratio_hi": round(r["ratio_ci"]["hi"], 4) if r.get("ratio_ci") else None, "verdict": r["verdict"]})  # fmt: skip
