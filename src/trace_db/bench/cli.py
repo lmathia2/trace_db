@@ -65,6 +65,9 @@ def main(argv: list[str] | None = None) -> None:
     rpt.add_argument("--tier", default="dev")
     rpt.add_argument("--sensitivity", default=None, help="sensitivity run dir (default: latest for this experiment)")
     rpt.add_argument("--template", default=None)
+    cmp_ = sub.add_parser("compare", help="hill-climbing verdict: candidate run vs baseline run, with intervals")
+    cmp_.add_argument("base", help="baseline run directory (with rep-NN/scorecard.json)")
+    cmp_.add_argument("cand", nargs="?", default=None, help="candidate run directory (omit to show the baseline only)")
     lk = sub.add_parser("lock", help="record the tier's input digests (shards, corpus, workload) in bench.lock.json")
     lk.add_argument("--tier", default="dev")
     vf = sub.add_parser("verify", help="check the tier's inputs against bench.lock.json")
@@ -120,6 +123,22 @@ def main(argv: list[str] | None = None) -> None:
 
         report.build(args.runs, tier=args.tier, sensitivity_dir=args.sensitivity,
                      template=Path(args.template) if args.template else None)  # fmt: skip
+    elif args.cmd == "compare":
+        from pathlib import Path
+
+        from trace_db.bench import scorecard
+
+        base = Path(args.base)
+        if args.cand:
+            print(
+                scorecard.markdown(
+                    scorecard.compare(base, Path(args.cand)), base.parent.name, Path(args.cand).parent.name
+                )
+            )
+        else:
+            base_rows = scorecard.dataset(base, None)
+            for row in base_rows:
+                print(f"{row['label']:<48} {row['b1']!s:>14}  [{row['b1_lo']}, {row['b1_hi']}] {row['unit']}")
     elif args.cmd in ("lock", "verify"):
         import json
 

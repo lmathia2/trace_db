@@ -497,10 +497,11 @@ def representativeness(n: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def build(run_dirs: list[str], *, tier: str, sensitivity_dir: str | None = None, template: Path | None = None) -> Path:
-    scs = {}
+    scs, dirs = {}, {}
     for rd in run_dirs:
         sc = json.loads((Path(rd) / "scorecard.json").read_text())
         scs[_alias(sc["adapter"])] = sc
+        dirs[_alias(sc["adapter"])] = Path(rd)
     an = analysis.load(tier)
     if an is None:
         raise SystemExit(f"no analysis for {tier}; run `trace-bench analyze --tier {tier}`")
@@ -541,6 +542,14 @@ def build(run_dirs: list[str], *, tier: str, sensitivity_dir: str | None = None,
     tables["key_results"] = key_results(numbers)
     if "full.corpus.overall.runs" in numbers:
         tables["representativeness"] = representativeness(numbers)
+    if "b1" in dirs:
+        from trace_db.bench import scorecard
+
+        tables["scorecard"] = scorecard.dataset(dirs["b1"], dirs.get("b1t"))
+        if "b1t" in dirs:
+            (out / "scorecard.md").write_text(
+                scorecard.markdown(scorecard.compare(dirs["b1"], dirs["b1t"]), "B1", "B1′")
+            )
     for name, rows in tables.items():
         (out / "datasets" / f"{name}.json").write_text(json.dumps({"rows": rows, "meta": meta}))
     (out / "numbers.json").write_text(json.dumps(numbers, indent=1, sort_keys=True, default=str))

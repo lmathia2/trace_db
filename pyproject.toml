@@ -46,6 +46,7 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 "src/trace_db/bench/loadtest.py" = ["E501"]
 "src/trace_db/bench/sensitivity.py" = ["E501"]
 "src/trace_db/bench/report.py" = ["E501"]
+"src/trace_db/bench/scorecard.py" = ["E501"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
