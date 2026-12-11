@@ -1,0 +1,235 @@
+"""Corpus v3 pool: every downloaded source converted once to canonical OTLP, with an index.
+
+Layout under ``data/corpus/v3-pool/``::
+
+    shards/<task>.jsonl.zst     one zstd frame per trace (offset/length random access)
+    index/<task>.jsonl          one entry per converted trace (source, format, sizes, digests)
+    coverage/<task>.jsonl       one entry per source file (units found, converted, skipped, why)
+    blobs/<sha[:2]>/<sha>       binary payloads referenced as {"$blob": sha256}
+    manifest.json               source pins and totals (written by ``finalize``)
+
+A task is a batch of files from one repo; a task is done when its index file exists, so an
+interrupted build resumes. Every document is checked to rebuild its source unit exactly
+(``rt_ok``); only traces with at least one model call are written (others are counted in
+coverage). Benchmark tiers are sampled from the pool into the standard corpus layout.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any
+
+import zstandard
+
+from trace_db.bench import paths
+from trace_db.otlp import attrs_index, canonical_bytes, from_any, iter_spans, unix_nano_to_day
+
+POOL = paths.SHARED / "corpus" / "v3-pool"
+RAW_HF = paths.SHARED / "raw" / "hf"
+TASK_BYTES = 256 * 1024 * 1024
+TASK_FILES = 2000
+SPECIAL = {"Exgentic/traces-v2": "exgentic", "agent-evals/hal_traces": "hal"}  # own adapters
+
+
+def _sha(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def plan(pool: Path = POOL, only: str | None = None) -> list[dict[str, Any]]:
+    """Deterministic task list over all fetched repos (files sorted; batched per repo)."""
+    from trace_db.bench.sources.units import is_data
+
+    tasks: list[dict[str, Any]] = []
+    for d in sorted(RAW_HF.iterdir()):
+        meta_p = d / ".fetched.json"
+        if not d.is_dir() or not meta_p.exists():
+            continue
+        meta = json.loads(meta_p.read_text())
+        repo, rev = meta["repo"], meta["revision"]
+        if only and only not in repo:
+            continue
+        if SPECIAL.get(repo) == "hal":
+            continue  # encrypted archives: separate adapter
+        original = {v: k for k, v in (meta.get("case_aliases") or {}).items()}
+        files = []
+        for p in sorted(d.rglob("*")):
+            rel = p.relative_to(d).as_posix()
+            if rel.startswith(".cache/") or p.name.startswith(".") or not p.is_file():
+                continue
+            if not is_data(p.name.removesuffix("".join(s for s in p.suffixes if s.startswith(".~case")))):
+                continue
+            files.append((rel, original.get(rel, rel), p.stat().st_size))
+        batch: list[tuple[str, str, int]] = []
+        size = 0
+        for f in files:
+            batch.append(f)
+            size += f[2]
+            if size >= TASK_BYTES or len(batch) >= TASK_FILES:
+                tasks.append({"repo": repo, "revision": rev, "dir": d.name, "files": batch})
+                batch, size = [], 0
+        if batch:
+            tasks.append({"repo": repo, "revision": rev, "dir": d.name, "files": batch})
+    for i, t in enumerate(tasks):
+        key = _sha(json.dumps([t["repo"], [f[0] for f in t["files"]]]).encode())[:12]
+        t["id"] = f"{i:05d}-{key}"
+    return tasks
+
+
+def _calls(doc: dict[str, Any]) -> tuple[int, int, int, int]:
+    """(spans, chat calls, calls with observed input tokens, first start ns)."""
+    n = calls = usage = 0
+    start = None
+    for _r, _c, s in iter_spans(doc):
+        n += 1
+        st = int(s["startTimeUnixNano"])
+        if st and (start is None or st < start):
+            start = st
+        a = attrs_index(s.get("attributes"))
+        if "gen_ai.operation.name" in a and from_any(a["gen_ai.operation.name"]) == "chat":
+            calls += 1
+            usage += "gen_ai.usage.input_tokens" in a
+    return n, calls, usage, start or 0
+
+
+def _harness(doc: dict[str, Any]) -> str:
+    for _r, _c, s in iter_spans(doc):
+        if s["name"] in ("session", "trajectory"):
+            h = attrs_index(s.get("attributes")).get("trace_db.harness")
+            return str(from_any(h)) if h else "?"
+    return "exgentic"
+
+
+def _write_blobs(pool: Path, blobs: dict[str, bytes]) -> None:
+    for h, b in blobs.items():
+        p = pool / "blobs" / h[:2] / h
+        if p.exists():
+            continue
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(f".tmp{os.getpid()}")
+        tmp.write_bytes(b)
+        os.replace(tmp, p)
+
+
+def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
+    from trace_db.bench.sources import exgentic, sessions
+    from trace_db.bench.sources import trajectories as tj
+    from trace_db.bench.sources.units import iter_units
+
+    idx_p = pool / "index" / f"{task['id']}.jsonl"
+    if idx_p.exists():
+        return {"skipped_done": 1}
+    cctx = zstandard.ZstdCompressor(level=3)
+    shard_rel = f"shards/{task['id']}.jsonl.zst"
+    shard_tmp = pool / (shard_rel + ".tmp")
+    index, coverage = [], []
+    offset = 0
+    totals: Counter[str] = Counter()
+    root = RAW_HF / task["dir"]
+    special = SPECIAL.get(task["repo"])
+    with open(shard_tmp, "wb") as out:
+        for stored, orig, size in task["files"]:
+            cov: Counter[str] = Counter()
+            try:
+                for kind, i, payload in iter_units(root / stored, name=orig.rsplit("/", 1)[-1]):
+                    cov["units"] += 1
+                    src = {"repo": task["repo"], "revision": task["revision"], "path": orig, "unit": str(i)}
+                    blobs: dict[str, bytes] = {}
+                    if special == "exgentic" and kind == "trajectory":
+                        doc = exgentic.row_to_otlp(payload)
+                        rt_ok = not exgentic.source_diff(payload, doc)
+                        fmt, digest = "exgentic", _sha(str(payload.get("session_id")).encode())
+                    elif kind == "session":
+                        doc = sessions.session_to_otlp(payload, source=src)
+                        rt_ok = sessions.otlp_to_lines(doc) == payload
+                        fmt = "session"
+                        digest = _sha("\n".join(payload).encode("utf-8", "surrogateescape"))
+                    else:
+                        unit = tj.externalize_bytes(payload, blobs)
+                        maybe = tj.unit_to_otlp(unit, source=src, fmt="trajectory")
+                        if maybe is None:
+                            cov["no_steps"] += 1
+                            continue
+                        doc = maybe
+                        rt_ok = tj.otlp_to_unit(doc) == unit
+                        fmt = "trajectory"
+                        digest = _sha(tj._dumps(unit).encode("utf-8", "surrogateescape"))
+                    n_spans, calls, usage, start = _calls(doc)
+                    if calls == 0:
+                        cov["no_calls"] += 1
+                        continue
+                    data = canonical_bytes(doc, already_canonical=True)
+                    frame = cctx.compress(data + b"\n")
+                    out.write(frame)
+                    _write_blobs(pool, blobs)
+                    trace_id = next(s["traceId"] for _r, _c, s in iter_spans(doc))
+                    index.append(
+                        {
+                            "trace_id": trace_id,
+                            "repo": task["repo"],
+                            "path": orig,
+                            "unit": i,
+                            "format": fmt,
+                            "harness": _harness(doc),
+                            "n_spans": n_spans,
+                            "calls": calls,
+                            "calls_usage": usage,
+                            "start_ns": start,
+                            "day": unix_nano_to_day(start),
+                            "canonical_bytes": len(data),
+                            "sha256": _sha(data),
+                            "source_digest": digest,
+                            "blobs": sorted(blobs),
+                            "rt_ok": rt_ok,
+                            "file": shard_rel,
+                            "offset": offset,
+                            "length": len(frame),
+                        }
+                    )
+                    offset += len(frame)
+                    cov["converted"] += 1
+                    cov["rt_fail"] += not rt_ok
+            except Exception as e:  # noqa: BLE001 - a bad file must not stop the build; recorded
+                cov["error"] += 1
+                cov[f"error:{type(e).__name__}"] += 1
+            coverage.append({"repo": task["repo"], "path": orig, "bytes": size, **cov})
+            totals.update(cov)
+    os.replace(shard_tmp, pool / shard_rel)
+    (pool / "coverage" / f"{task['id']}.jsonl").write_text("".join(json.dumps(c) + "\n" for c in coverage))
+    idx_tmp = idx_p.with_suffix(".tmp")
+    idx_tmp.write_text("".join(json.dumps(x) + "\n" for x in index))
+    os.replace(idx_tmp, idx_p)  # the done marker
+    return dict(totals)
+
+
+def build(workers: int = 12, pool: Path = POOL, only: str | None = None) -> dict[str, int]:
+    for sub in ("shards", "index", "coverage", "blobs"):
+        (pool / sub).mkdir(parents=True, exist_ok=True)
+    tasks = plan(pool, only)
+    todo = [t for t in tasks if not (pool / "index" / f"{t['id']}.jsonl").exists()]
+    (pool / "plan.json").write_text(json.dumps({"tasks": len(tasks), "todo": len(todo)}))
+    print(f"pool: {len(tasks)} tasks, {len(todo)} to do", flush=True)
+    totals: Counter[str] = Counter()
+    t0 = time.time()
+    done = 0
+    # biggest first so the long tasks do not straggle at the end
+    todo.sort(key=lambda t: -sum(f[2] for f in t["files"]))
+    with ProcessPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(run_task, t, pool): t for t in todo}
+        for f in as_completed(futs):
+            done += 1
+            try:
+                totals.update(f.result())
+            except Exception as e:  # noqa: BLE001
+                totals["task_crash"] += 1
+                print("task crash", futs[f]["id"], type(e).__name__, str(e)[:200], flush=True)
+            if done % 25 == 0 or done == len(todo):
+                el = time.time() - t0
+                print(f"[{done}/{len(todo)}] {el / 60:.1f} min; converted {totals['converted']} "
+                      f"rt_fail {totals['rt_fail']} errors {totals['error']}", flush=True)  # fmt: skip
+    return dict(totals)

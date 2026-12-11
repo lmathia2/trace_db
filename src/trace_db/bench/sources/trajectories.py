@@ -35,6 +35,7 @@ ASSISTANT = {"assistant", "gpt", "model", "agent", "ai", "bot", "chatbot", "llm"
 STEP_HINTS = {
     "role", "from", "source", "content", "value", "message", "thought", "action", "observation",
     "calls", "tool_calls", "command", "reasoning", "response", "state", "text", "parts",
+    "tool", "tool_name", "tool_call_id", "input", "output", "delta",
 }  # fmt: skip
 CALL_HINTS = {"thought", "calls", "tool_calls", "action", "command", "reasoning", "response", "usage", "metrics"}
 MODEL_KEYS = ("model", "model_name", "model_id", "canonical_model", "agent_model", "llm_model")
@@ -209,15 +210,42 @@ def _model(unit: Any) -> str:
     return ""
 
 
-def call_indices(steps: list[Any]) -> list[int]:
+OUT_TYPE_WORDS = ("assistant", "tool_call", "function_call", "reasoning", "final_message", "llm", "model_response")
+
+
+def _out_type(step: Any) -> bool:
+    t = step.get("type") if isinstance(step, dict) else None
+    return isinstance(t, str) and any(w in t.lower() for w in OUT_TYPE_WORDS)
+
+
+def call_groups(steps: list[Any]) -> list[list[int]]:
+    """Model calls as lists of step indices (the steps that are that call's output).
+
+    - role lists (chat messages, ATIF, OpenHands): each assistant/agent step is one call;
+    - typed event lists without roles: a maximal run of assistant-type events (message,
+      tool calls, reasoning) is one call, closed by any other event (a tool result, a prompt);
+    - other role-less step lists: each step with a thought, tool calls or usage is one call.
+    """
     roles = [_role(s) for s in steps]
     if any(r is not None for r in roles):
-        out = []
-        for i, (s, r) in enumerate(zip(steps, roles, strict=True)):
-            if r in ASSISTANT and not (isinstance(s, dict) and "observation" in s and "action" not in s):
-                out.append(i)
-        return out
-    return [i for i, s in enumerate(steps) if isinstance(s, dict) and CALL_HINTS & set(s)]
+        return [
+            [i]
+            for i, (s, r) in enumerate(zip(steps, roles, strict=True))
+            if r in ASSISTANT and not (isinstance(s, dict) and "observation" in s and "action" not in s)
+        ]
+    if any(_out_type(s) for s in steps):
+        groups: list[list[int]] = []
+        run: list[int] = []
+        for i, s in enumerate(steps):
+            if _out_type(s):
+                run.append(i)
+            elif run:
+                groups.append(run)
+                run = []
+        if run:
+            groups.append(run)
+        return groups
+    return [[i] for i, s in enumerate(steps) if isinstance(s, dict) and CALL_HINTS & set(s)]
 
 
 def _ns(step: Any) -> int | None:
@@ -291,17 +319,21 @@ def unit_to_otlp(unit: Any, *, source: dict[str, str], fmt: str) -> dict[str, An
             }
         )
     model = _model(unit)
-    calls = call_indices(steps)
-    for i in calls:
+    calls = call_groups(steps)
+    for g in calls:
+        i, j = g[0], g[-1]
+        usage: dict[str, int] = {}
+        for k in g:
+            usage = usage or _usage(steps[k])
         a = {
             "gen_ai.operation.name": "chat",
             "gen_ai.request.model": model,
             "trace_db.input.manifest": json.dumps(sid[:i]),
             "trace_db.input.provenance": "reconstructed",
-            "trace_db.output.records": json.dumps([sid[i]]),
+            "trace_db.output.records": json.dumps([sid[k] for k in g]),
             "trace_db.time.start": "inferred" if known else "unknown",
             "trace_db.harness": fmt,
-            **_usage(steps[i]),
+            **usage,
         }
         spans.append(
             {
@@ -311,7 +343,7 @@ def unit_to_otlp(unit: Any, *, source: dict[str, str], fmt: str) -> dict[str, An
                 "name": f"chat {model}".strip(),
                 "kind": CLIENT,
                 "startTimeUnixNano": str(filled[i - 1] if i else filled[i]),
-                "endTimeUnixNano": str(filled[i]),
+                "endTimeUnixNano": str(filled[j]),
                 "attributes": attrs_from_mapping(a),
                 "status": {"code": 0, "message": ""},
             }

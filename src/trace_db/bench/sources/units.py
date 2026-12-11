@@ -28,8 +28,8 @@ def is_data(name: str) -> bool:
     return name.lower().endswith(DATA_SUFFIXES)
 
 
-def _open_text(p: Path) -> Any:
-    if p.name.lower().endswith(".gz"):
+def _open_text(p: Path, name: str) -> Any:
+    if name.endswith(".gz"):
         return gzip.open(p, "rt", encoding="utf-8", errors="surrogateescape", newline="")
     return open(p, encoding="utf-8", errors="surrogateescape", newline="")
 
@@ -47,9 +47,11 @@ def _is_whole_traj(v: Any) -> bool:
     return f is not None and bool(f[0]) and len(f[1]) >= 2
 
 
-def iter_units(p: Path) -> Iterator[tuple[str, int, Any]]:
-    """Yield (kind, unit_index, payload): kind 'session' -> list[str] lines; 'trajectory' -> JSON value."""
-    name = p.name.lower()
+def iter_units(p: Path, name: str | None = None) -> Iterator[tuple[str, int, Any]]:
+    """Yield (kind, unit_index, payload): kind 'session' -> list[str] lines; 'trajectory' -> JSON value.
+
+    ``name``: the file's name in the source repo when stored under another name (case aliases)."""
+    name = (name or p.name).lower()
     if name.endswith(".parquet"):
         import pyarrow.parquet as pq
 
@@ -61,7 +63,7 @@ def iter_units(p: Path) -> Iterator[tuple[str, int, Any]]:
                 i += 1
         return
     if name.endswith((".jsonl", ".jsonl.gz")):
-        with _open_text(p) as fh:
+        with _open_text(p, name) as fh:
             text = fh.read()
         lines = text.split("\n")
         if lines and lines[-1] == "":
@@ -89,7 +91,7 @@ def iter_units(p: Path) -> Iterator[tuple[str, int, Any]]:
     if name.endswith((".json", ".json.gz")):
         if p.stat().st_size > MAX_JSON_BYTES:
             return
-        with _open_text(p) as fh:
+        with _open_text(p, name) as fh:
             try:
                 doc = json.load(fh)
             except ValueError:

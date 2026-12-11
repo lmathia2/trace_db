@@ -83,3 +83,20 @@ def test_steps_inside_json_encoded_dict() -> None:
         doc = unit_to_otlp(unit, source=SRC, fmt="t")
         assert doc is not None and otlp_to_unit(doc) == unit
         assert len(_chats(doc)) == 2
+
+
+def test_typed_event_runs_are_one_call() -> None:
+    """nebius SWE-rebench events: assistant message + tool calls until the tool results = one call."""
+    ev = [{"type": "prompt", "content": "p", "seq": 0},
+          {"type": "assistant_message", "content": "a", "seq": 1},
+          {"type": "tool_call", "tool": "bash", "input": {}, "tool_call_id": "1", "seq": 2},
+          {"type": "tool_call", "tool": "bash", "input": {}, "tool_call_id": "2", "seq": 3},
+          {"type": "tool_result", "content": "r", "tool_call_id": "1", "seq": 4},
+          {"type": "tool_result", "content": "r", "tool_call_id": "2", "seq": 5},
+          {"type": "final_message", "content": "done", "seq": 6}]  # fmt: skip
+    unit = {"model": "m", "trajectory": json.dumps({"prompts": [{"role": "system", "content": "s"}], "events": ev})}
+    doc = unit_to_otlp(unit, source=SRC, fmt="t")
+    assert doc is not None and otlp_to_unit(doc) == unit
+    chats = _chats(doc)
+    assert [len(json.loads(c["trace_db.output.records"])) for c in chats] == [3, 1]
+    assert [len(json.loads(c["trace_db.input.manifest"])) for c in chats] == [1, 6]

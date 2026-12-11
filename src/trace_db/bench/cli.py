@@ -72,6 +72,9 @@ def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="trace-bench")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("fetch", help="download the pinned Exgentic traces-v2 shards (needs network)")
+    po = sub.add_parser("pool", help="convert every downloaded source into the v3 pool (resumable)")
+    po.add_argument("--workers", type=int, default=12)
+    po.add_argument("--only", help="substring of repo names to restrict to")
     fa = sub.add_parser("fetch-all", help="download every pinned source in sources/catalog.py (needs network)")
     fa.add_argument("--only", nargs="*", default=None)
     fa.add_argument("--max-gb", type=float, default=None)
@@ -134,6 +137,10 @@ def main(argv: list[str] | None = None) -> None:
     args = p.parse_args(argv)
     if args.cmd == "fetch":
         _fetch(args)
+    elif args.cmd == "pool":
+        from trace_db.bench.pool import build as build_pool
+
+        print(build_pool(workers=args.workers, only=args.only))
     elif args.cmd == "fetch-all":
         _fetch_all(args)
     elif args.cmd == "corpus":
