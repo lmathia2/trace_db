@@ -24,7 +24,7 @@ def _git(args: list[str], cwd: Path, token: str | None) -> None:
     if token:  # via env, never argv or URL: keeps it out of `ps`, logs, errors and .git/config
         env |= {
             "GIT_CONFIG_COUNT": "1",
-            "GIT_CONFIG_KEY_0": "http.extraHeader",
+            "GIT_CONFIG_KEY_0": "http.https://huggingface.co/.extraHeader",  # not the LFS CDN
             "GIT_CONFIG_VALUE_0": f"Authorization: Bearer {token}",
         }
     r = subprocess.run(["git", "-c", "core.longpaths=true", *args], cwd=cwd, env=env, capture_output=True, text=True)
