@@ -35,6 +35,7 @@ RAW_HF = paths.SHARED / "raw" / "hf"
 TASK_BYTES = 256 * 1024 * 1024
 TASK_FILES = 2000
 SPECIAL = {"Exgentic/traces-v2": "exgentic", "agent-evals/hal_traces": "hal"}  # own adapters
+HAL_MAX_ZIP = 2 * 1024**3  # a Fernet token decrypts whole in memory; larger runs are skipped (coverage)
 
 
 def _sha(b: bytes) -> str:
@@ -46,6 +47,7 @@ def plan(pool: Path = POOL, only: str | None = None) -> list[dict[str, Any]]:
     from trace_db.bench.sources.units import is_data
 
     tasks: list[dict[str, Any]] = []
+    hal_tasks: list[dict[str, Any]] = []
     for d in sorted(RAW_HF.iterdir()):
         meta_p = d / ".fetched.json"
         if not d.is_dir() or not meta_p.exists():
@@ -54,8 +56,12 @@ def plan(pool: Path = POOL, only: str | None = None) -> list[dict[str, Any]]:
         repo, rev = meta["repo"], meta["revision"]
         if only and only not in repo:
             continue
-        if SPECIAL.get(repo) == "hal":
-            continue  # encrypted archives: separate adapter
+        if SPECIAL.get(repo) == "hal":  # one task per encrypted run archive; ids outside the numbering
+            for p in sorted(d.glob("*.zip")):
+                f = (p.name, p.name, p.stat().st_size)
+                key = _sha(json.dumps([repo, [p.name]]).encode())[:12]
+                hal_tasks.append({"repo": repo, "revision": rev, "dir": d.name, "files": [f], "id": f"hal-{key}"})
+            continue
         original = {v: k for k, v in (meta.get("case_aliases") or {}).items()}
         files = []
         for p in sorted(d.rglob("*")):
@@ -78,7 +84,7 @@ def plan(pool: Path = POOL, only: str | None = None) -> list[dict[str, Any]]:
     for i, t in enumerate(tasks):
         key = _sha(json.dumps([t["repo"], [f[0] for f in t["files"]]]).encode())[:12]
         t["id"] = f"{i:05d}-{key}"
-    return tasks
+    return tasks + hal_tasks
 
 
 def _calls(doc: dict[str, Any]) -> tuple[int, int, int, int]:
@@ -116,8 +122,18 @@ def _write_blobs(pool: Path, blobs: dict[str, bytes]) -> None:
         os.replace(tmp, p)
 
 
+def _hal_units(p: Path) -> Any:
+    from trace_db.bench.sources import hal
+
+    raw, nred = hal.redact(hal.read_archive(p)[1])
+    doc = json.loads(raw)
+    del raw
+    for i, u in enumerate(hal.run_units(doc)):
+        yield "hal", i, (u, nred)
+
+
 def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
-    from trace_db.bench.sources import exgentic, sessions
+    from trace_db.bench.sources import exgentic, hal, sessions
     from trace_db.bench.sources import trajectories as tj
     from trace_db.bench.sources.units import iter_units
 
@@ -136,11 +152,24 @@ def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
         for stored, orig, size in task["files"]:
             cov: Counter[str] = Counter()
             try:
-                for kind, i, payload in iter_units(root / stored, name=orig.rsplit("/", 1)[-1]):
+                if special == "hal" and size > HAL_MAX_ZIP:
+                    cov["skipped_too_large"] += 1
+                    units: Any = iter(())
+                elif special == "hal":
+                    units = _hal_units(root / stored)
+                else:
+                    units = iter_units(root / stored, name=orig.rsplit("/", 1)[-1])
+                for kind, i, payload in units:
                     cov["units"] += 1
                     src = {"repo": task["repo"], "revision": task["revision"], "path": orig, "unit": str(i)}
                     blobs: dict[str, bytes] = {}
-                    if special == "exgentic" and kind == "trajectory":
+                    if kind == "hal":
+                        unit, nred = payload
+                        doc = hal.unit_to_otlp(unit, source=src, redactions=nred)
+                        rt_ok = hal.otlp_to_unit(doc) == unit
+                        fmt, digest = "hal", _sha(tj._dumps(unit).encode("utf-8", "surrogateescape"))
+                        cov["redacted_secrets"] += nred if i == 0 else 0
+                    elif special == "exgentic" and kind == "trajectory":
                         doc = exgentic.row_to_otlp(payload)
                         rt_ok = not exgentic.source_diff(payload, doc)
                         fmt, digest = "exgentic", _sha(str(payload.get("session_id")).encode())
@@ -212,7 +241,9 @@ def build(workers: int = 12, pool: Path = POOL, only: str | None = None) -> dict
         (pool / sub).mkdir(parents=True, exist_ok=True)
     tasks = plan(pool, only)
     todo = [t for t in tasks if not (pool / "index" / f"{t['id']}.jsonl").exists()]
-    (pool / "plan.json").write_text(json.dumps({"tasks": len(tasks), "todo": len(todo)}))
+    (pool / ("plan.json" if not only else f"plan-{_sha(only.encode())[:8]}.json")).write_text(
+        json.dumps({"tasks": len(tasks), "todo": len(todo)})
+    )
     print(f"pool: {len(tasks)} tasks, {len(todo)} to do", flush=True)
     totals: Counter[str] = Counter()
     t0 = time.time()
