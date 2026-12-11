@@ -17,7 +17,8 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-LFS_TRANSFERS = 32  # each LFS object is its own CDN GET; repos can hold 100k+ small objects
+# each LFS object is its own CDN GET; repos can hold 100k+ small objects
+LFS_TRANSFERS = int(os.environ.get("TRACE_DB_LFS_TRANSFERS", "32"))
 GIT_MIN_SMALL_FILES = 50  # non-LFS files; each costs a resolver request via the Hub client
 
 
