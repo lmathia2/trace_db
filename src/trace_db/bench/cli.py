@@ -77,6 +77,9 @@ def main(argv: list[str] | None = None) -> None:
     po.add_argument("--only", help="substring of repo names to restrict to")
     dd = sub.add_parser("dedup", help="label cross-repo duplicate runs in the v3 pool (resumable)")
     dd.add_argument("--workers", type=int, default=12)
+    c3 = sub.add_parser("corpus-v3", help="sample a v3 tier from the deduplicated pool (v3-dev|v3-s10k|v3-s100k)")
+    c3.add_argument("--tier", default="v3-dev")
+    c3.add_argument("--seed", type=int, default=0)
     fa = sub.add_parser("fetch-all", help="download every pinned source in sources/catalog.py (needs network)")
     fa.add_argument("--only", nargs="*", default=None)
     fa.add_argument("--max-gb", type=float, default=None)
@@ -149,6 +152,10 @@ def main(argv: list[str] | None = None) -> None:
         from trace_db.bench import dedup
 
         print(_json.dumps(dedup.run(workers=args.workers), indent=1)[:4000])
+    elif args.cmd == "corpus-v3":
+        from trace_db.bench import corpus_v3
+
+        print(corpus_v3.build(args.tier, seed=args.seed))
     elif args.cmd == "fetch-all":
         _fetch_all(args)
     elif args.cmd == "corpus":
