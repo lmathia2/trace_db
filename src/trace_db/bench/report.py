@@ -319,7 +319,11 @@ HEADLINE = {  # page field -> numbers.json key (one row, for figures quoted in s
     "mutated_share": "an.shape.call_input_class_share.mutated", "chat_error_rate": "an.shape.chat_error_rate",
     "zero_duration_share": "an.corpus.overall.quality.spans_zero_duration_share",
     "usd_month_per_1m": "b1.cost.storage_usd_month_per_1m_traces", "usd_per_1m_mixed": "b1.cost.get_usd_per_1m_mixed_queries",
-    "days": "an.corpus.days.distinct",
+    "days": "an.corpus.days.distinct", "b1t_q5_bytes_x": "b1t.d.vs_b1.Q5_retry_chain.bytes_x",
+    "ingest_peak_rss_mb": "b1.ingest.peak_rss_mb", "duckdb": "b1.manifest.engine.duckdb", "commit": "b1.manifest.git.commit",
+    "cpu": "b1.manifest.hardware.cpu", "cpus": "b1.manifest.hardware.cpus", "revision": "corpus.source.revision",
+    "full_runs": "full.corpus.overall.runs", "full_rows_exact": "fullcorpus.source_fidelity.rows_exact",
+    "full_raw_mb_max": "full.corpus.overall.raw_mb_per_run.max", "raw_mb_p50": "an.corpus.overall.raw_mb_per_run.p50",
 }  # fmt: skip
 _HEADLINE_MB = {"store_mb", "canonical_mb", "b0_mb", "payload_mb", "q1_mb", "q2_mb", "q2_prefetch_mb"}
 
@@ -328,12 +332,123 @@ def headline(numbers: dict[str, Any]) -> dict[str, Any]:
     row: dict[str, Any] = {}
     for f, k in HEADLINE.items():
         v = numbers.get(k)
+        if v is None and f.startswith("full_"):
+            continue  # full-corpus figures exist only once `analyze --tier s10k` has run
         if v is None:
             raise SystemExit(f"headline field {f}: {k} not in numbers.json")
         row[f] = round(v / MB, 3) if f in _HEADLINE_MB else v
     row["q2_result_kb"] = round(row["q2_result_kb"] / 1e3, 1)
     row["slo_p95_ms"] = 50
     return row
+
+
+def key_results(n: dict[str, Any]) -> list[dict[str, Any]]:
+    """The short paper's results table: B1, the reference it is compared with, and the gap."""
+    store, best = n["b1.footprint.store_bytes"] / MB, n["an.d.b0.per_file_zstd9_long_mb"]
+    raw, gold = n["an.context.tokens.raw.p50"], n["an.context.tokens.gold_minimal.p50"]
+    rows = [
+        ("storage", "Store size, MB", store, best, "best generic compression (built)", store / best),
+        (
+            "storage",
+            "Traces reconstructed byte-exact, %",
+            n["b1.fidelity.store.exact_rate"] * 100,
+            100,
+            "lossless",
+            1.0,
+        ),
+        (
+            "reads",
+            "Q1 open a trace: files opened",
+            n["b1.queries.Q1_trace_open.io.files_opened.p50"],
+            1,
+            "one file (a locator)",
+            n["b1.queries.Q1_trace_open.io.files_opened.p50"],
+        ),
+        (
+            "reads",
+            "Q2 fetch one model input: bytes read ÷ compressed answer",
+            n["b1.queries.Q2_call_input.read_amplification_vs_zstd.p50"],
+            1,
+            "read only the answer (bound)",
+            n["b1.queries.Q2_call_input.read_amplification_vs_zstd.p50"],
+        ),
+        (
+            "reads",
+            "Q2 with DuckDB's default prefetching",
+            n["b1.queries.Q2_call_input.read_amplification_vs_zstd_engine_default.p50"],
+            1,
+            "read only the answer (bound)",
+            n["b1.queries.Q2_call_input.read_amplification_vs_zstd_engine_default.p50"],
+        ),
+        (
+            "serving",
+            "Q1 files opened after 10 append batches, × bulk",
+            n["b1.d.q1_files_after_append_x"],
+            1,
+            "no fragmentation",
+            n["b1.d.q1_files_after_append_x"],
+        ),
+        ("context", "Tokens per run, median", raw, gold, "gold evidence only (constructed)", raw / gold),
+    ]
+    return [
+        {
+            "area": a,
+            "result": r,
+            "b1": round(v, 3),
+            "reference": round(ref, 3),
+            "reference_is": what,
+            "gap_x": round(g, 2),
+        }
+        for a, r, v, ref, what, g in rows
+    ]
+
+
+def representativeness(n: dict[str, Any]) -> list[dict[str, Any]]:
+    """Sample tier vs the whole corpus on the statistics that drive storage, reads and context."""
+    rows = [
+        ("Runs", "an.corpus.overall.runs", "full.corpus.overall.runs", 1),
+        (
+            "Model calls per run, median",
+            "an.corpus.overall.chat_calls_per_run.p50",
+            "full.corpus.overall.chat_calls_per_run.p50",
+            1,
+        ),
+        (
+            "Canonical MB per run, median",
+            "an.corpus.overall.raw_mb_per_run.p50",
+            "full.corpus.overall.raw_mb_per_run.p50",
+            1,
+        ),
+        (
+            "Inputs extending an earlier input, %",
+            "an.shape.call_input_class_share.extends",
+            "full.shape.call_input_class_share.extends",
+            100,
+        ),
+        (
+            "Inputs repeating one exactly (retries), %",
+            "an.shape.call_input_class_share.identical",
+            "full.shape.call_input_class_share.identical",
+            100,
+        ),
+        (
+            "Inputs rewriting history, %",
+            "an.shape.call_input_class_share.mutated",
+            "full.shape.call_input_class_share.mutated",
+            100,
+        ),
+        ("Model calls that fail, %", "an.shape.chat_error_rate", "full.shape.chat_error_rate", 100),
+        ("Raw tokens per run, median", "an.context.tokens.raw.p50", "full.context.tokens.raw.p50", 1),
+        (
+            "Unique payload per run after global dedup, KB",
+            "an.dedup.global_scaling[3].unique_zstd_bytes_per_trace",
+            "full.dedup.global_scaling[3].unique_zstd_bytes_per_trace",
+            1e-3,
+        ),
+    ]
+    return [
+        {"statistic": lbl, "sample": round(n[a] * k, 2), "full_corpus": round(n[b] * k, 2)} for lbl, a, b, k in rows
+    ]
 
 
 def build(run_dirs: list[str], *, tier: str, sensitivity_dir: str | None = None, template: Path | None = None) -> Path:
@@ -377,6 +492,9 @@ def build(run_dirs: list[str], *, tier: str, sensitivity_dir: str | None = None,
     ]
     tables = datasets(scs, an, sens)
     tables["headline"] = [headline(numbers)]
+    tables["key_results"] = key_results(numbers)
+    if "full.corpus.overall.runs" in numbers:
+        tables["representativeness"] = representativeness(numbers)
     for name, rows in tables.items():
         (out / "datasets" / f"{name}.json").write_text(json.dumps({"rows": rows, "meta": meta}))
     (out / "numbers.json").write_text(json.dumps(numbers, indent=1, sort_keys=True, default=str))

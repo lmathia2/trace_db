@@ -613,7 +613,7 @@ refuses to run with uncommitted changes under `src/`.
 | item | value |
 |---|---|
 | run commit | `e608cab88ad16f0efceb8c0d8702eb818fafef37` (B1′: `e608cab88ad16f0efceb8c0d8702eb818fafef37`) |
-| report commit | `937075c54b9c162ff70f9c7332969cbcce0d14a7` (renders this text; numbers come only from the runs) |
+| report commit | `7b39e371a26b5e6eb2c7962e1ff5e13615ff2669` (renders this text; numbers come only from the runs) |
 | command | `trace-bench reproduce --tier s1k --repeats 10` |
 | Python / DuckDB / pyarrow | 3.12.10 / 2.0.1 / 26.0.1 |
 | uv.lock sha256 | `666ed90b7637f754d6c464e13e581161924964a8877b396a9559b5e1269c6861` |
