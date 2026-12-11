@@ -1,0 +1,93 @@
+"""Download a pinned Hugging Face dataset repo with as few HTTP requests as possible.
+
+Repos with many small files trip the Hub's per-request rate limit when fetched file by file
+(``snapshot_download``). For those we ``git fetch`` the pinned commit in one packfile with
+large-file smudging off, then ``git lfs pull`` the large files through the LFS batch API.
+Every path is verified against the pinned commit's tree (path and size) before the source
+is marked fetched. Needs network; used only at bundle-build time.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+GIT_MIN_SMALL_FILES = 50  # non-LFS files; each costs a resolver request via the Hub client
+
+
+def _git(args: list[str], cwd: Path, token: str | None) -> None:
+    env = {**os.environ, "GIT_LFS_SKIP_SMUDGE": "1", "GIT_TERMINAL_PROMPT": "0"}
+    pre = ["git", "-c", "core.longpaths=true"]
+    if token:  # header, never in the URL, so it cannot leak into logs or .git/config
+        pre += ["-c", f"http.extraHeader=Authorization: Bearer {token}"]
+    subprocess.run(pre + args, cwd=cwd, env=env, check=True, stdout=subprocess.DEVNULL)
+
+
+def tree(repo: str, revision: str) -> dict[str, Any]:
+    """path -> RepoFile for the pinned commit (one paginated API listing)."""
+    from huggingface_hub import HfApi
+    from huggingface_hub.hf_api import RepoFile
+
+    items = HfApi().list_repo_tree(repo, repo_type="dataset", revision=revision, recursive=True)
+    return {f.path: f for f in items if isinstance(f, RepoFile)}
+
+
+def fetch_git(repo: str, revision: str, dest: Path, files: dict[str, Any], workers: int) -> None:
+    from huggingface_hub import get_token
+
+    token = get_token()
+    tmp = dest.parent / (dest.name + ".gitclone")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True)
+    _git(["init", "-q"], tmp, None)
+    _git(["remote", "add", "origin", f"https://huggingface.co/datasets/{repo}"], tmp, None)
+    try:
+        _git(["fetch", "-q", "--depth", "1", "origin", revision], tmp, token)
+    except subprocess.CalledProcessError:  # server refused a by-sha shallow fetch
+        _git(["fetch", "-q", "origin"], tmp, token)
+    _git(["checkout", "-q", revision], tmp, token)
+    if any(f.lfs is not None for f in files.values()):
+        # LFS batch API: one request per batch of objects, outside the per-file resolver quota.
+        _git(["-c", f"lfs.concurrenttransfers={workers}", "lfs", "pull"], tmp, token)
+    shutil.rmtree(tmp / ".git")
+    dest.mkdir(parents=True, exist_ok=True)
+    for p in sorted(tmp.rglob("*")):
+        if p.is_file():
+            out = dest / p.relative_to(tmp)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(p, out)
+    shutil.rmtree(tmp)
+
+
+def verify(dest: Path, files: dict[str, Any]) -> list[str]:
+    bad = []
+    for path, f in files.items():
+        p = dest / path
+        if not p.is_file() or p.stat().st_size != f.size:
+            bad.append(path)
+    return bad
+
+
+def fetch_repo(repo: str, revision: str, dest: Path, workers: int) -> str:
+    """Fetch one pinned repo into ``dest``; returns the method used. Raises on verification failure."""
+    from huggingface_hub import snapshot_download
+
+    files = tree(repo, revision)
+    small = sum(f.lfs is None for f in files.values())
+    method = "git" if small >= GIT_MIN_SMALL_FILES else "hub"
+    if method == "git":
+        fetch_git(repo, revision, dest, files, workers)
+    else:
+        snapshot_download(repo, repo_type="dataset", revision=revision, local_dir=dest, max_workers=workers)
+    bad = verify(dest, files)
+    if bad:
+        raise RuntimeError(f"{repo}: {len(bad)} files missing or wrong size, e.g. {bad[:3]}")
+    (dest / ".fetched.json").write_text(
+        json.dumps({"repo": repo, "revision": revision, "files": len(files), "method": method})
+    )
+    return method

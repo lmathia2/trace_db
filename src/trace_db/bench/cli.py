@@ -25,8 +25,6 @@ def _fetch_all(args: argparse.Namespace) -> None:
     import json
     import urllib.request
 
-    from huggingface_hub import snapshot_download
-
     from trace_db.bench.sources.catalog import URL_SOURCES, all_sources, local_dir_name
 
     for u in URL_SOURCES:
@@ -46,6 +44,7 @@ def _fetch_all(args: argparse.Namespace) -> None:
         print("ok", u.name, flush=True)
     root = paths.SHARED / "raw" / "hf"
     from trace_db.bench.sources.catalog import SOURCES, tagged_sources
+    from trace_db.bench.sources.fetch import fetch_repo
 
     pinned = {s.repo for s in SOURCES}
     chosen = [s for s in tagged_sources() if s.repo not in pinned] if args.tagged_only else list(all_sources())
@@ -61,9 +60,12 @@ def _fetch_all(args: argparse.Namespace) -> None:
             print("have", s.repo)
             continue
         print("fetch", s.repo, s.revision[:7], f"{s.gb} GB", flush=True)
-        snapshot_download(s.repo, repo_type="dataset", revision=s.revision, local_dir=dest, max_workers=args.workers)
-        done.write_text(json.dumps({"repo": s.repo, "revision": s.revision}))
-        print("ok", s.repo, flush=True)
+        try:
+            method = fetch_repo(s.repo, s.revision, dest, args.workers)
+        except Exception as e:  # keep going; a rerun retries only what is not marked fetched
+            print("FAIL", s.repo, type(e).__name__, str(e)[:200], flush=True)
+            continue
+        print("ok", s.repo, method, flush=True)
 
 
 def main(argv: list[str] | None = None) -> None:
