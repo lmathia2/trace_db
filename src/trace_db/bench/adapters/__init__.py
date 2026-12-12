@@ -10,6 +10,10 @@ def get_adapter(name: str, root: Any = None) -> Any:
         from trace_db.bench.adapters.parquet_spans import ParquetSpans
 
         return ParquetSpans(root)
+    if name == "parquet_pool":
+        from trace_db.bench.adapters.parquet_pool import ParquetPool
+
+        return ParquetPool(root)
     if name.startswith("parquet_spans@"):
         from trace_db.bench.adapters.parquet_spans import layout_variant
 
@@ -17,4 +21,4 @@ def get_adapter(name: str, root: Any = None) -> Any:
     raise SystemExit(f"unknown adapter {name!r}; known: {', '.join(ADAPTERS)}")
 
 
-ADAPTERS = ["parquet_spans", "parquet_spans@<rg=MiB,pi=0|1,bloom=ndv>"]
+ADAPTERS = ["parquet_spans", "parquet_pool", "parquet_spans@<rg=MiB,pi=0|1,bloom=ndv>"]

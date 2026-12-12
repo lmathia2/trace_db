@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections import defaultdict
 from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor
@@ -39,54 +40,61 @@ ZSTD_LEVEL = 3
 RES_PROMOTED = {"service.name": "service_name"}
 
 _STR_MAP = pa.map_(pa.string(), pa.string())
-SCHEMA = pa.schema(
-    [
-        ("trace_id", pa.string()),
-        ("span_id", pa.string()),
-        ("parent_span_id", pa.string()),
-        ("trace_state", pa.string()),
-        ("flags", pa.int64()),
-        ("name", pa.string()),
-        ("kind", pa.int8()),
-        ("start_time", pa.timestamp("ns")),
-        ("end_time", pa.timestamp("ns")),
-        ("status_code", pa.int8()),
-        ("status_message", pa.string()),
-        ("service_name", pa.string()),
-        ("resource_attributes", _STR_MAP),
-        ("resource_attributes_typed", _STR_MAP),
-        ("scope_name", pa.string()),
-        ("scope_version", pa.string()),
-        *[(col, pa.int64() if kind == "intValue" else pa.string()) for col, kind in PROMOTED.values()],
-        ("attributes", _STR_MAP),
-        ("attributes_typed", _STR_MAP),
-        (
-            "events",
-            pa.list_(
-                pa.struct(
-                    [
-                        ("time_unix_nano", pa.int64()),
-                        ("name", pa.string()),
-                        ("attributes_json", pa.string()),
-                    ]
-                )
+Promoted = dict[str, tuple[str, str]]  # attribute key -> (column, AnyValue kind)
+
+
+def make_schema(promoted: Promoted) -> pa.Schema:
+    return pa.schema(
+        [
+            ("trace_id", pa.string()),
+            ("span_id", pa.string()),
+            ("parent_span_id", pa.string()),
+            ("trace_state", pa.string()),
+            ("flags", pa.int64()),
+            ("name", pa.string()),
+            ("kind", pa.int8()),
+            ("start_time", pa.timestamp("ns")),
+            ("end_time", pa.timestamp("ns")),
+            ("status_code", pa.int8()),
+            ("status_message", pa.string()),
+            ("service_name", pa.string()),
+            ("resource_attributes", _STR_MAP),
+            ("resource_attributes_typed", _STR_MAP),
+            ("scope_name", pa.string()),
+            ("scope_version", pa.string()),
+            *[(col, pa.int64() if kind == "intValue" else pa.string()) for col, kind in promoted.values()],
+            ("attributes", _STR_MAP),
+            ("attributes_typed", _STR_MAP),
+            (
+                "events",
+                pa.list_(
+                    pa.struct(
+                        [
+                            ("time_unix_nano", pa.int64()),
+                            ("name", pa.string()),
+                            ("attributes_json", pa.string()),
+                        ]
+                    )
+                ),
             ),
-        ),
-        (
-            "links",
-            pa.list_(
-                pa.struct(
-                    [
-                        ("trace_id", pa.string()),
-                        ("span_id", pa.string()),
-                        ("trace_state", pa.string()),
-                        ("attributes_json", pa.string()),
-                    ]
-                )
-            ),  # fmt: skip
-        ),
-    ]
-)
+            (
+                "links",
+                pa.list_(
+                    pa.struct(
+                        [
+                            ("trace_id", pa.string()),
+                            ("span_id", pa.string()),
+                            ("trace_state", pa.string()),
+                            ("attributes_json", pa.string()),
+                        ]
+                    )
+                ),  # fmt: skip
+            ),
+        ]
+    )
+
+
+SCHEMA = make_schema(PROMOTED)
 _PROMOTED_COLS = {col: (key, kind) for key, (col, kind) in PROMOTED.items()}
 _CATEGORY = {
     **{PROMOTED[k][0]: "payload" for k in PAYLOAD_KEYS},
@@ -121,11 +129,11 @@ def _split_attrs(
 _RES_PROMOTED = {k: (col, "stringValue") for k, col in RES_PROMOTED.items()}
 
 
-def span_rows(doc: dict[str, Any]) -> list[dict[str, Any]]:
+def span_rows(doc: dict[str, Any], promoted: Promoted = PROMOTED) -> list[dict[str, Any]]:
     rows = []
     for rattrs, scope, s in iter_spans(doc):
         rcols, rplain, rtyped = _split_attrs(rattrs, _RES_PROMOTED)
-        cols, plain, typed = _split_attrs(s.get("attributes") or [], PROMOTED)
+        cols, plain, typed = _split_attrs(s.get("attributes") or [], promoted)
         status = s.get("status") or {}
         rows.append(
             {
@@ -179,13 +187,64 @@ def _row_weight(r: dict[str, Any]) -> int:
     return 512 + sum(len(r[PROMOTED[k][0]] or "") for k in PAYLOAD_KEYS if PROMOTED[k][0] in r)
 
 
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _replaced(s: str) -> str:
+    return _SURROGATE.sub("\ufffd", s)
+
+
+def _has_exact(typed: list[tuple[str, str]], key: str, shown: str) -> bool:
+    """Is ``shown`` the readable copy of a value that ``escape_rows`` kept exactly in the typed map?"""
+    return any(k == key and _SURROGATE.search(x := json.loads(v).get("stringValue", "")) and _replaced(x) == shown
+               for k, v in typed)  # fmt: skip
+
+
+def escape_rows(rows: list[dict[str, Any]], promoted: Promoted = PROMOTED) -> None:
+    """Make rows with unpaired surrogates storable, in place and without loss.
+
+    Such text (cut inside a character) has no UTF-8 form, so Parquet cannot hold it as a string.
+    The exact value goes to the typed map as JSON, where it is an escape (``\\ud835``); a
+    promoted column also keeps a readable copy with U+FFFD, so queries still see the text.
+    """
+
+    def js(s: str) -> str:
+        return s.encode("utf-8", "backslashreplace").decode()
+
+    def exact(v: str) -> str:
+        return js(dumps_any({"stringValue": v}))
+
+    for r in rows:
+        for plain, typed, cols in (("attributes", "attributes_typed", promoted),
+                                   ("resource_attributes", "resource_attributes_typed", _RES_PROMOTED)):  # fmt: skip
+            t = [(k, js(v)) for k, v in r[typed]]
+            t += [(k, exact(v)) for k, v in r[plain] if _SURROGATE.search(v)]
+            r[plain] = [(k, v) for k, v in r[plain] if not _SURROGATE.search(v)]
+            for key, (col, _kind) in cols.items():
+                v = r.get(col)
+                if isinstance(v, str) and _SURROGATE.search(v):
+                    t.append((key, exact(v)))
+                    r[col] = _replaced(v)
+            r[typed] = t
+        for x in (*r["events"], *r["links"]):
+            x["attributes_json"] = js(x["attributes_json"])
+
+
+def to_table(rows: list[dict[str, Any]], schema: pa.Schema = SCHEMA, promoted: Promoted = PROMOTED) -> pa.Table:
+    try:
+        return pa.Table.from_pylist(rows, schema)
+    except UnicodeEncodeError:
+        escape_rows(rows, promoted)
+        return pa.Table.from_pylist(rows, schema)
+
+
 def _merge_attrs(plain: list[tuple[str, str]], typed: list[tuple[str, str]], cols: dict[str, Any],
                  promoted: dict[str, tuple[str, str]]) -> list[dict[str, Any]]:  # fmt: skip
     out = [{"key": k, "value": {"stringValue": v}} for k, v in plain]
     out += [{"key": k, "value": json.loads(v)} for k, v in typed]
     for col, (key, kind) in promoted.items():
         v = cols.get(col)
-        if v is not None:
+        if v is not None and not (isinstance(v, str) and "\ufffd" in v and _has_exact(typed, key, v)):
             out.append({"key": key, "value": {kind: str(v) if kind == "intValue" else v}})
     return out
 
@@ -193,7 +252,9 @@ def _merge_attrs(plain: list[tuple[str, str]], typed: list[tuple[str, str]], col
 _RES_PROMOTED_COLS = {col: (k, "stringValue") for k, col in RES_PROMOTED.items()}
 
 
-def row_to_span(r: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+def row_to_span(
+    r: dict[str, Any], promoted: dict[str, tuple[str, str]] = _PROMOTED_COLS
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Inverse of ``span_rows`` for one row: (resource, scope, span)."""
     resource = {"attributes": _merge_attrs(r["resource_attributes"], r["resource_attributes_typed"], r,
                                            _RES_PROMOTED_COLS)}  # fmt: skip
@@ -208,7 +269,7 @@ def row_to_span(r: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict
         "kind": r["kind"],
         "startTimeUnixNano": str(r["start_time"]),
         "endTimeUnixNano": str(r["end_time"]),
-        "attributes": _merge_attrs(r["attributes"], r["attributes_typed"], r, _PROMOTED_COLS),
+        "attributes": _merge_attrs(r["attributes"], r["attributes_typed"], r, promoted),
         "events": [
             {
                 "timeUnixNano": str(e["time_unix_nano"]),
@@ -231,10 +292,10 @@ def row_to_span(r: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict
     return resource, scope, span
 
 
-def rows_to_doc(rows: list[dict[str, Any]]) -> dict[str, Any]:
+def rows_to_doc(rows: list[dict[str, Any]], promoted: dict[str, tuple[str, str]] = _PROMOTED_COLS) -> dict[str, Any]:
     groups: dict[str, dict[str, Any]] = {}
     for r in rows:
-        resource, scope, span = row_to_span(r)
+        resource, scope, span = row_to_span(r, promoted)
         key = json.dumps([resource, scope], sort_keys=True)
         g = groups.setdefault(key, {"resource": resource, "scopeSpans": [{"scope": scope, "spans": []}]})
         g["scopeSpans"][0]["spans"].append(span)
@@ -316,11 +377,11 @@ class ParquetSpans:
                 n_traces += 1
                 n_spans += len(rows)
                 if weight >= self.row_group_target_bytes:
-                    writer.write_table(pa.Table.from_pylist(buf, SCHEMA), row_group_size=len(buf))
+                    writer.write_table(to_table(buf), row_group_size=len(buf))
                     n_groups += 1
                     buf, weight = [], 0
             if buf:
-                writer.write_table(pa.Table.from_pylist(buf, SCHEMA), row_group_size=len(buf))
+                writer.write_table(to_table(buf), row_group_size=len(buf))
                 n_groups += 1
             writer.close()
         return {
@@ -348,7 +409,7 @@ class ParquetSpans:
             ddir.mkdir(parents=True, exist_ok=True)
             final = ddir / f"part-append-{batch:05d}.parquet"
             tmp = final.with_suffix(".parquet.tmp")
-            pq.write_table(pa.Table.from_pylist(rows, SCHEMA), tmp, **self._writer_opts(len(rows)))
+            pq.write_table(to_table(rows), tmp, **self._writer_opts(len(rows)))
             with open(tmp, "rb") as fh:
                 os.fsync(fh.fileno())
             os.replace(tmp, final)

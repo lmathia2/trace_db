@@ -79,6 +79,11 @@ def main(argv: list[str] | None = None) -> None:
     po.add_argument("--limit", type=int, help="convert only the first N remaining tasks")
     po.add_argument("--only", help="substring of repo names to restrict to")
     po.add_argument("--exclude", help="substring of repo names to leave out")
+    lp = sub.add_parser("load-pool", help="load the whole v3 pool into Parquet (checked, resumable)")
+    lp.add_argument("--workers", type=int, default=8, help="most processes at once; memory may allow fewer")
+    lp.add_argument("--max-gb", type=float, default=16.0, help="hard memory limit for the whole load")
+    lp.add_argument("--min-free-gb", type=float, default=8.0, help="stop if the system has less free memory")
+    lp.add_argument("--limit", type=int, help="run only the first N remaining jobs")
     dd = sub.add_parser("dedup", help="label cross-repo duplicate runs in the v3 pool (resumable)")
     dd.add_argument("--workers", type=int, default=8)
     dd.add_argument("--max-gb", type=float, default=16.0, help="hard memory limit for the signature step")
@@ -160,6 +165,14 @@ def main(argv: list[str] | None = None) -> None:
                 limit=args.limit,
             )
         )
+    elif args.cmd == "load-pool":
+        from trace_db.bench.adapters import parquet_pool
+
+        res = parquet_pool.load(workers=args.workers, max_gb=args.max_gb, min_free_gb=args.min_free_gb,
+                                limit=args.limit)  # fmt: skip
+        print(res)
+        if res["failed"]:
+            raise SystemExit(1)
     elif args.cmd == "dedup":
         import json as _json
 
