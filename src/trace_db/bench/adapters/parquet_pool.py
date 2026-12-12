@@ -156,9 +156,14 @@ def write_file(pool: Path, metas: list[dict[str, Any]], path: Path, *, schema: p
     return n_groups
 
 
-def check_file(path: Path, metas: list[dict[str, Any]], cols: dict[str, tuple[str, str]] = COLS_POOL) -> list[str]:
-    """Rebuild every trace from the file; return the ids that differ from the pool's digest."""
+def check_file(
+    path: Path, metas: list[dict[str, Any]], cols: dict[str, tuple[str, str]] = COLS_POOL
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Rebuild every trace from the file. Returns the ids that differ from the pool's digest, and
+    the documents that hold spans of further trace ids (8 Exgentic runs recorded two): their rows
+    stay together in the file, each with its own trace_id."""
     bad: list[str] = []
+    mixed: dict[str, list[str]] = {}
     pf = pq.ParquetFile(path)
     todo = iter(metas)
     for rg in range(pf.num_row_groups):
@@ -180,10 +185,11 @@ def check_file(path: Path, metas: list[dict[str, Any]], cols: dict[str, tuple[st
             for m in chunk:
                 mine = rows[at : at + m["n_spans"]]
                 at += m["n_spans"]
-                same = len(mine) == m["n_spans"] and {r["trace_id"] for r in mine} == {m["trace_id"]}
-                if not same or trace_digest(b1.rows_to_doc(mine, cols)) != m["sha256"]:
+                if others := {r["trace_id"] for r in mine} - {m["trace_id"]}:
+                    mixed[m["trace_id"]] = sorted(others)
+                if trace_digest(b1.rows_to_doc(mine, cols)) != m["sha256"]:  # covers ids and span count
                     bad.append(m["trace_id"])
-    return bad + [m["trace_id"] for m in todo]
+    return bad + [m["trace_id"] for m in todo], mixed
 
 
 _META = ["trace_id", "canonical_bytes", "n_spans", "sha256", "file", "offset", "length"]
@@ -204,15 +210,17 @@ def _load(a: tuple[str, str, list[tuple[str, int]]]) -> list[dict[str, Any]]:
         tmp = out.with_suffix(".parquet.tmp")
         groups = write_file(pool, metas, tmp)
         t1 = time.time()
-        if bad := check_file(tmp, metas):
-            bad_p = out.with_suffix(".bad.json")
+        bad, mixed = check_file(tmp, metas)
+        bad_p = out.with_suffix(".bad.json")
+        if bad:
             bad_p.write_text(json.dumps(bad))
             raise RuntimeError(f"{_name(day, part)}: {len(bad)} of {len(metas)} traces differ, see {bad_p.name}")
         os.replace(tmp, out)
+        bad_p.unlink(missing_ok=True)
         done.append({"file": _name(day, part), "traces": len(metas), "spans": sum(m["n_spans"] for m in metas),
                      "canonical_bytes": sum(m["canonical_bytes"] for m in metas),
                      "pool_bytes": sum(m["length"] for m in metas), "bytes": out.stat().st_size,
-                     "row_groups": groups, "write_s": round(t1 - t0, 2),
+                     "row_groups": groups, "mixed_ids": mixed, "write_s": round(t1 - t0, 2),
                      "check_s": round(time.time() - t1, 2)})  # fmt: skip
     return done
 

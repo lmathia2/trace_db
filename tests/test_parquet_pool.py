@@ -13,12 +13,13 @@ pytest.importorskip("zstandard")
 
 import duckdb
 import pyarrow.parquet as pq
+import zstandard
 
 from trace_db.bench import pool
 from trace_db.bench.adapters import parquet_pool as pp
 from trace_db.bench.adapters import parquet_spans as b1
 from trace_db.bench.synthetic import make_corpus
-from trace_db.otlp import canonicalize, trace_digest
+from trace_db.otlp import canonical_bytes, canonicalize, iter_spans, trace_digest
 
 CUT = "cut \ud835"
 
@@ -88,6 +89,20 @@ def test_a_wrong_trace_is_not_published(tmp_path: Path, monkeypatch: pytest.Monk
     res = _load(src, store)
     assert res["failed"] == 1
     assert json.loads(next(store.glob("date=*/*.bad.json")).read_text()) == [rows[0]["trace_id"]]
+
+
+def test_a_run_recorded_under_two_trace_ids_is_kept_whole(tmp_path: Path) -> None:
+    doc = canonicalize(make_corpus(1)[0])
+    spans = doc["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    main = spans[0]["traceId"]
+    spans[-1]["traceId"] = "f" * 32
+    data = canonical_bytes(doc)
+    (tmp_path / "f").write_bytes(zstandard.compress(data))
+    n = sum(1 for _ in iter_spans(doc))
+    meta = {"trace_id": main, "canonical_bytes": len(data), "n_spans": n, "sha256": trace_digest(doc),
+            "file": "f", "offset": 0, "length": (tmp_path / "f").stat().st_size}  # fmt: skip
+    pp.write_file(tmp_path, [meta], tmp_path / "o.parquet")
+    assert pp.check_file(tmp_path / "o.parquet", [meta]) == ([], {main: ["f" * 32]})
 
 
 def test_another_pool_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
