@@ -196,6 +196,30 @@ Estimates (peak / uncompressed bytes of the largest file or row group) come from
 runs on a Mac16,9 (M4 Max, 64 GB): text 3-14x (one session 29x), Parquet 4-7x, HAL archives
 2-5x, TraceLab 2x.
 
+### The full pool in Parquet (`trace-bench load-pool`)
+
+The baseline on all pooled traces (`adapters/parquet_pool.py`, store `data/stores/v3-full/parquet_pool`).
+It holds what the pool holds; inputs reconstructed by manifests are not expanded.
+
+- The index is sorted by (day, trace_id) and cut into files of about 1 GB canonical JSON. Each file is an
+  independent job that reads its traces by offset, so there is no shuffle. Same limits as the pool build.
+- A file is renamed into place only if every trace rebuilds its canonical digest. A rerun loads what is missing.
+- `trace_db.record`, `trace_db.message.role` and `trace_db.step` are columns (`record`, `message_role`, `step`),
+  and rows within a trace follow the step. Without timestamps the B1 order is random. On two 1 GB slices of
+  undated traces this is 4.6% smaller than the B1 schema and order (columns alone 2.1%, order alone 2.6%).
+- Unpaired surrogates (42 traces) are kept exactly in `attributes_typed`; the column shows U+FFFD.
+- Eight Exgentic runs were recorded under two trace ids. Their rows stay in one file, each with its own id;
+  `mixed_ids` in `files.jsonl` lists them.
+- `traces.parquet` has one row per trace with its source. `training_rows` marks files of more than 50 traces in
+  the two aisa-group repos: fine-tuning and evaluation rows, not agent runs. Nothing is left out of the store.
+
+Load of 2026-12-11 (Mac16,9, M4 Max, 64 GB; pyarrow 26.0.1; commits 9ed2687 and c31d251): 16,641,283 traces,
+770,323,149 spans, 1,722 files, 176.3 GB against 223.7 GB of OTLP+zstd frames (0.79x). 86 minutes, peak 12.13 GB
+for all processes, no swap. `record` is 154 GB of it.
+
+The Q1-Q7 workload does not cover this store yet: Q2 and Q4 read `gen_ai.*` payload fields, which most sources
+do not fill, and the oracle keeps all span facts in memory.
+
 ## Reference results
 
 Reference numbers are not kept in this file, because hand-copied numbers drift (they did). The
