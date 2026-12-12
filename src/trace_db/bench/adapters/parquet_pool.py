@@ -33,12 +33,14 @@ import zstandard
 
 from trace_db.bench import guarded, paths
 from trace_db.bench.adapters import parquet_spans as b1
+from trace_db.bench.adapters import pool_search
 from trace_db.bench.adapters.base import Mode
 from trace_db.bench.iocount import PROTOCOL
 from trace_db.bench.memory import GB
 from trace_db.bench.pool import POOL
 from trace_db.bench.semconv import PROMOTED, score_outcome
 from trace_db.bench.workload_pool import input_digest
+from trace_db.bench.workload_search import SEARCH_CLASSES
 from trace_db.manifests import expand_call, input_ids
 from trace_db.otlp import canonical_bytes, trace_digest
 
@@ -408,6 +410,10 @@ class PoolConn(b1.DuckConn):
         ).fetchall()
         return rows
 
+    def calls(self, p: dict[str, Any]) -> list[tuple[Any, ...]]:
+        """Model calls of a trace: span, parent, start, status, manifest base/keep/add, provenance."""
+        return self._sql("Q2_calls", p)
+
     def _input(self, p: dict[str, Any]) -> Any:
         calls = {r[0]: r for r in self._sql("Q2_calls", p)}
         c = calls.get(p["span_id"])
@@ -443,6 +449,8 @@ class PoolConn(b1.DuckConn):
 
     def run(self, q: dict[str, Any]) -> Any:
         c, p = q["class"], q["params"]
+        if c in SEARCH_CLASSES:
+            return pool_search.run(self, q)
         if c == "Q2_call_input":
             return self._input(p)
         if c == "Q5_retry_chain":

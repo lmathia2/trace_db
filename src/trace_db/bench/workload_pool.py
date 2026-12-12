@@ -47,6 +47,16 @@ STRATA = ("exgentic", "hal", "session", "tracelab", "swe_zero", "training_rows",
 PHRASES = ("Segmentation fault", "Traceback (most recent call last)", "Permission denied", "RateLimitError",
            "xyzzy-no-such-phrase")  # fmt: skip
 Q6_VARIANTS = ("by_source", "by_source_model", "by_tool", "by_outcome")
+UNORDERED = (
+    "Q8_exact",
+    "Q9_range",
+    "Q10_sequence",
+    "Q12_structure",
+    "Q13_conjunction",
+    "Q15_compare",
+    "Q16_pattern",
+    "Q17_trend",
+)  # search classes (workload_search) whose answer is a set
 SCANS = ("Q3_filter", "Q4_text_search", "Q6_cohort")  # classes that are not single-trace lookups
 Q3_MAX_ROWS = 200_000  # a filter returning more than this is an export, not a query
 Q5_MAX_INPUT_REFS = 20_000_000  # the oracle expands every input list of a Q5 trace
@@ -71,7 +81,7 @@ def input_digest(parts: Iterable[str]) -> dict[str, Any]:
 def normalize(qclass: str, result: Any) -> Any:
     if qclass == "Q5_retry_chain" and result:
         return {**result, "groups": sorted(result["groups"], key=lambda g: g["spans"])}
-    if qclass in SCANS:
+    if qclass in SCANS or qclass in UNORDERED:
         return sorted(([*r] for r in result), key=lambda r: [(v is not None, v) for v in r])
     return result
 
@@ -497,7 +507,7 @@ def workload_dir() -> Path:
     return paths.SHARED / "workload" / TIER
 
 
-def build(pool: Path = POOL, wdir: Path | None = None, seed: int = 0, n: int = 15, workers: int = 8,
+def build(pool: Path = POOL, wdir: Path | None = None, seed: int = 0, n: int = 15, n_search: int = 4, workers: int = 8,
           max_gb: float = 16.0, min_free_gb: float = 8.0) -> Path:  # fmt: skip
     """Write ``queries.json`` (instances with expected digests). Resumable."""
     from trace_db.bench.adapters.parquet_pool import _pool_id
@@ -506,7 +516,7 @@ def build(pool: Path = POOL, wdir: Path | None = None, seed: int = 0, n: int = 1
     wdir.mkdir(parents=True, exist_ok=True)
     limits = guarded.Limits(budget=int(max_gb * GB), min_free=int(min_free_gb * GB), workers=workers)
     with guarded.exclusive(wdir / ".lock"):
-        ident = {"pool": _pool_id(pool), "phrases": list(PHRASES), "schema": "trace-bench/pool-queries/v1"}
+        ident = {"pool": _pool_id(pool), "phrases": list(PHRASES), "schema": "trace-bench/pool-parts/v1"}
         ident_p = wdir / "parts.json"
         if ident_p.exists() and json.loads(ident_p.read_text()) != ident:
             raise SystemExit(f"{wdir} was built from another pool or phrase list; move it away first")
@@ -520,13 +530,18 @@ def build(pool: Path = POOL, wdir: Path | None = None, seed: int = 0, n: int = 1
                 raise RuntimeError(f"{r.id} {r.status}: {r.value}")
             print(f"{r.id}: {len(r.value)} queries, peak {r.peak / GB:.1f} GB", flush=True)
             queries += r.value
+        from trace_db.bench import workload_search
+
         queries.sort(key=lambda q: (q["class"], STRATA.index(q["stratum"]) if q["stratum"] else -1))
+        queries += workload_search.build(pool, wdir, seed, limits, n_search)
         count: Counter[str] = Counter()
         for q in queries:
             c = q["class"].split("_")[0]
             q["qid"] = f"{c}-{count[c]:03d}"
             count[c] += 1
         tmp = wdir / "queries.json.tmp"
-        tmp.write_text(json.dumps({**ident, "seed": seed, "n_per_stratum": n, "queries": queries}, indent=1))
+        tmp.write_text(
+            json.dumps({**ident, "seed": seed, "n_per_stratum": n, "n_search": n_search, "queries": queries}, indent=1)
+        )
         os.replace(tmp, wdir / "queries.json")
     return wdir

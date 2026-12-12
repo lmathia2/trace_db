@@ -72,7 +72,7 @@ def built(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, 
 def test_store_matches_the_oracle_on_every_class(built: tuple[Path, Path, Path]) -> None:
     _src, store, wdir = built
     qs = json.loads((wdir / "queries.json").read_text())["queries"]
-    assert {q["class"][:2] for q in qs} == {"Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7"}
+    assert {q["class"].split("_")[0] for q in qs} >= {f"Q{i}" for i in range(1, 8)}
     by = {q["params"].get("phrase") or q["params"].get("variant"): q["expected"]["size"] for q in qs}
     assert by["Permission denied"] == 2 and by["xyzzy-no-such-phrase"] == 0 and by["by_source"] == 2
     assert any(q["class"] == "Q5_retry_chain" and q["expected"]["size"] for q in qs)  # the retry is found

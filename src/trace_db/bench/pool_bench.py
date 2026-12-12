@@ -26,14 +26,25 @@ from typing import Any
 from trace_db.bench import guarded, paths, runner, workload_pool
 from trace_db.bench.memory import GB
 from trace_db.bench.workload import digest
+from trace_db.bench.workload_search import SEARCH_CLASSES
 
 SCHEMA = "trace-bench/pool-scorecard/v1"
-HEAVY = ("Q4_text_search", "Q6_cohort")
+HEAVY = ("Q4_text_search", "Q6_cohort")  # and any query marked ``heavy`` (it reads all text)
+# One trace, known in advance: single-threaded accounting, exactly repeatable.
+POINT = ("Q1_trace_open", "Q2_call_input", "Q5_retry_chain", "Q7_reconstruct", "Q11_window", "Q14_chain")
 SCAN_TRIALS = 2
 
 
 def _label(q: dict[str, Any]) -> str:
-    return str(q["stratum"] or q["params"].get("phrase") or q["params"].get("variant") or "all")
+    """Row of the report: the search variant, else the stratum, phrase or aggregate."""
+    p = q["params"]
+    if q["class"] in SEARCH_CLASSES:
+        return str(p["variant"])
+    return str(q["stratum"] or p.get("phrase") or p.get("variant") or "all")
+
+
+def _heavy(q: dict[str, Any]) -> bool:
+    return q["class"] in HEAVY or bool(q.get("heavy"))
 
 
 def _rep(a: dict[str, Any]) -> dict[str, Any]:
@@ -55,22 +66,22 @@ def _rep(a: dict[str, Any]) -> dict[str, Any]:
 
     if a["accounting"]:
         for q in queries:
-            n = threads if q["class"] in workload_pool.SCANS else 1
+            n = 1 if q["class"] in POINT else threads
             conn = adapter.connect(a["tier"], "accounting", n, mem)
             check(q, conn.run(q), "accounting")
             samples.append({"qid": q["qid"], "mode": "accounting", **(conn.io() or {})})
             conn.close()
     conn = adapter.connect(a["tier"], "warm", threads, mem)
-    light = [q for q in queries if q["class"] not in HEAVY]
+    light = [q for q in queries if not _heavy(q)]
     for q in light:
         check(q, conn.run(q), "warm")
     plan = [(t, q) for t in range(a["trials"]) for q in light]
-    plan += [(t, q) for t in range(SCAN_TRIALS) for q in queries if q["class"] in HEAVY]
+    plan += [(t, q) for t in range(SCAN_TRIALS) for q in queries if _heavy(q)]
     for t, q in plan:
         t0 = time.perf_counter()
         raw = conn.run(q)
         samples.append({"qid": q["qid"], "mode": "warm", "trial": t, "ms": (time.perf_counter() - t0) * 1e3})
-        if q["class"] in HEAVY:
+        if _heavy(q):
             check(q, raw, "warm")
     conn.close()
     for q in light:
@@ -118,8 +129,8 @@ def summarize(queries: list[dict[str, Any]], reps: list[dict[str, Any]]) -> tupl
                 if xs:
                     per_rep.append(runner._median(xs))
             if per_rep:
-                every = [runner._median([x for i in range(len(reps)) for x in ms.get((q["qid"], mode, i), [])])
-                         for q in qs]  # fmt: skip
+                times = ([x for i in range(len(reps)) for x in ms.get((q["qid"], mode, i), [])] for q in qs)
+                every = [runner._median(xs) for xs in times if xs]
                 out[f"{mode}_ms"] = {**runner._dist(every, 1), "rep_min": round(min(per_rep), 1),
                                      "rep_max": round(max(per_rep), 1)}  # fmt: skip
         first = [io[q["qid"]][0] for q in qs if io.get(q["qid"])]
@@ -134,7 +145,7 @@ def summarize(queries: list[dict[str, Any]], reps: list[dict[str, Any]]) -> tupl
     for q in queries:
         groups[q["class"]][_label(q)].append(q)
     report = {c: {"all": stats([q for qs in g.values() for q in qs]), "by": {k: stats(qs) for k, qs in g.items()}}
-              for c, g in sorted(groups.items())}  # fmt: skip
+              for c, g in sorted(groups.items(), key=lambda x: int(x[0][1:].split("_")[0]))}  # fmt: skip
     return report, sorted(k for k, v in io.items() if any(x != v[0] for x in v))
 
 
@@ -172,7 +183,7 @@ def run(adapter: str = "parquet_pool", store: Path | None = None, queries: Path 
     report, varying = summarize(qs["queries"], reps)
     fp = ad.footprint(tier)
     bad = [b for r in reps for b in r["bad"]]
-    points = [q for q in qs["queries"] if q["class"] not in workload_pool.SCANS]
+    points = [q for q in qs["queries"] if q["class"] in POINT]
     varying_points = sorted({q["qid"] for q in points} & set(varying))
     sc = {
         "schema": SCHEMA,

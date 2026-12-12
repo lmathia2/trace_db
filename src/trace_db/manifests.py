@@ -155,3 +155,21 @@ def input_ids(deltas: dict[str, Delta]) -> dict[str, int]:
                 node = nxt
             out[c] = node
     return out
+
+
+def calls_containing(deltas: dict[str, Delta], ref: str) -> set[str]:
+    """Calls whose full input list contains ``ref`` (linear in the deltas; nothing is expanded)."""
+    first: dict[str, int | None] = {}  # position of ref's first occurrence in the call's list
+    for start in deltas:
+        chain = []
+        c = start
+        while c and c not in first:
+            chain.append(c)
+            c = deltas[c][0]
+        for c in reversed(chain):
+            base, keep, add = deltas[c]
+            at = first[base] if base else None
+            if at is None or at >= keep:
+                at = keep + add.index(ref) if ref in add else None
+            first[c] = at
+    return {c for c, at in first.items() if at is not None}
