@@ -1,4 +1,4 @@
-import importlib
+import subprocess
 import sys
 
 import pytest
@@ -11,13 +11,13 @@ def test_version() -> None:
 
 
 def test_core_has_no_engine_imports() -> None:
-    """Importing the core must not pull in engine dependencies."""
-    for mod in ("lance", "lancedb", "duckdb", "pyarrow"):
-        sys.modules.pop(mod, None)
-    importlib.reload(trace_db)
-    importlib.import_module("trace_db.otlp")
-    for mod in ("lance", "lancedb", "duckdb", "pyarrow"):
-        assert mod not in sys.modules, f"core import pulled in {mod}"
+    """Importing the core must not pull in engine dependencies (checked in a fresh interpreter)."""
+    code = (
+        "import sys, trace_db, trace_db.otlp, trace_db.manifests\n"
+        "print([m for m in ('lance', 'lancedb', 'duckdb', 'pyarrow') if m in sys.modules])"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
+    assert out.strip() == "[]"
 
 
 @pytest.mark.engines
