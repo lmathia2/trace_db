@@ -12,7 +12,7 @@ import pytest
 pytest.importorskip("duckdb")
 pytest.importorskip("zstandard")
 
-from trace_db.bench import pool
+from trace_db.bench import pool, pool_bench
 from trace_db.bench import workload_pool as wp
 from trace_db.bench.adapters import parquet_pool as pp
 from trace_db.bench.workload import digest
@@ -81,6 +81,25 @@ def test_store_matches_the_oracle_on_every_class(built: tuple[Path, Path, Path])
         bad = [q for q in qs if digest(wp.normalize(q["class"], conn.run(q))) != q["expected"]["digest"]]
         conn.close()
         assert not bad, bad[:3]
+
+
+def test_benchmark_run_reports_wrong_answers(built: tuple[Path, Path, Path], tmp_path: Path) -> None:
+    _src, store, wdir = built
+
+    def bench(name: str) -> dict[str, Any]:
+        out = pool_bench.run(store=store, queries=wdir / "queries.json", out_root=tmp_path / name, repeats=2,
+                             trials=1, min_free_gb=0, threads=2, memory_gb=1.0)  # fmt: skip
+        sc: dict[str, Any] = json.loads((out / "scorecard.json").read_text())
+        return sc
+
+    sc = bench("good")
+    assert sc["valid"] and sc["gates"]["io_determinism"]["status"] == "pass"
+    assert sc["queries"]["Q1_trace_open"]["by"]["session"]["bytes_read"]["p50"] > 0
+    d = json.loads((wdir / "queries.json").read_text())
+    d["queries"][0]["expected"]["digest"] = "0" * 64
+    (wdir / "queries.json").write_text(json.dumps(d))
+    sc = bench("bad")
+    assert not sc["valid"] and sc["gates"]["parity"]["wrong"] == 2 * 3  # every mode of both repetitions
 
 
 def test_build_resumes_and_is_deterministic(built: tuple[Path, Path, Path]) -> None:

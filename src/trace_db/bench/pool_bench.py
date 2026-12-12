@@ -1,0 +1,244 @@
+"""Benchmark of a store that holds the whole v3 pool (``trace-bench run-pool``).
+
+Unlike ``runner.run`` the store is loaded once, not rebuilt for every repetition (a load takes 1.5
+hours), and the append and concurrency experiments are not run; the scorecard says so. Each
+repetition is a fresh process under the memory limit that checks every answer against the oracle:
+
+  accounting   a new connection per query, engine caches and prefetching off: bytes read, read
+               calls, files opened. One thread for point queries; scans use all threads.
+  warm         one connection: one unmeasured pass, then ``trials`` timed ones. Text search and
+               cohorts read tens of GB, so they get ``SCAN_TRIALS`` timed runs and no extra pass.
+  fresh        a new connection per query; the OS page cache is not dropped, so this is not cold.
+
+Point queries are reported per stratum: one source is 74% of the pool.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from collections import defaultdict
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from trace_db.bench import guarded, paths, runner, workload_pool
+from trace_db.bench.memory import GB
+from trace_db.bench.workload import digest
+
+SCHEMA = "trace-bench/pool-scorecard/v1"
+HEAVY = ("Q4_text_search", "Q6_cohort")
+SCAN_TRIALS = 2
+
+
+def _label(q: dict[str, Any]) -> str:
+    return str(q["stratum"] or q["params"].get("phrase") or q["params"].get("variant") or "all")
+
+
+def _rep(a: dict[str, Any]) -> dict[str, Any]:
+    """One repetition; returns the raw samples and the mismatches."""
+    from trace_db.bench.adapters import get_adapter
+
+    adapter = get_adapter(a["adapter"], Path(a["store"]))
+    queries = json.loads(Path(a["queries"]).read_text())["queries"]
+    threads, mem = a["threads"], a["memory_gb"]
+    samples: list[dict[str, Any]] = []
+    bad: list[dict[str, Any]] = []
+    checked = 0
+
+    def check(q: dict[str, Any], raw: Any, mode: str) -> None:
+        nonlocal checked
+        checked += 1
+        if digest(workload_pool.normalize(q["class"], raw)) != q["expected"]["digest"]:
+            bad.append({"qid": q["qid"], "mode": mode})
+
+    if a["accounting"]:
+        for q in queries:
+            n = threads if q["class"] in workload_pool.SCANS else 1
+            conn = adapter.connect(a["tier"], "accounting", n, mem)
+            check(q, conn.run(q), "accounting")
+            samples.append({"qid": q["qid"], "mode": "accounting", **(conn.io() or {})})
+            conn.close()
+    conn = adapter.connect(a["tier"], "warm", threads, mem)
+    light = [q for q in queries if q["class"] not in HEAVY]
+    for q in light:
+        check(q, conn.run(q), "warm")
+    plan = [(t, q) for t in range(a["trials"]) for q in light]
+    plan += [(t, q) for t in range(SCAN_TRIALS) for q in queries if q["class"] in HEAVY]
+    for t, q in plan:
+        t0 = time.perf_counter()
+        raw = conn.run(q)
+        samples.append({"qid": q["qid"], "mode": "warm", "trial": t, "ms": (time.perf_counter() - t0) * 1e3})
+        if q["class"] in HEAVY:
+            check(q, raw, "warm")
+    conn.close()
+    for q in light:
+        t0 = time.perf_counter()
+        conn = adapter.connect(a["tier"], "cold", threads, mem)
+        raw = conn.run(q)
+        samples.append({"qid": q["qid"], "mode": "fresh", "ms": (time.perf_counter() - t0) * 1e3})
+        conn.close()
+        check(q, raw, "fresh")
+    return {"samples": samples, "bad": bad, "checked": checked}
+
+
+def _fidelity(store: Path) -> dict[str, Any]:
+    """Every file was rebuilt and compared when it was loaded; check that those files are still there."""
+    logged = {}
+    for line in (store / "files.jsonl").read_text().splitlines():
+        f = json.loads(line)
+        logged[f["file"]] = f
+    on_disk = {p.relative_to(store).as_posix(): p.stat().st_size for p in store.glob("date=*/*.parquet")}
+    changed = sorted(k for k in logged.keys() | on_disk if on_disk.get(k) != logged.get(k, {}).get("bytes"))
+    return {"status": "fail" if changed else "pass", "files": len(on_disk), "changed_since_load": changed[:10],
+            **{k: sum(f[k] for f in logged.values()) for k in ("traces", "spans", "canonical_bytes", "pool_bytes")},
+            "note": "each file was published only after every trace in it rebuilt its canonical digest"}  # fmt: skip
+
+
+def summarize(queries: list[dict[str, Any]], reps: list[dict[str, Any]]) -> tuple[dict[str, Any], list[str]]:
+    """Per class and label: medians over instances of each instance's median, and I/O.
+
+    Also returns the queries whose I/O counts differ between repetitions."""
+    ms: dict[tuple[str, str, int], list[float]] = defaultdict(list)
+    io: dict[str, list[dict[str, int]]] = defaultdict(list)
+    for i, r in enumerate(reps):
+        for s in r["samples"]:
+            if s["mode"] == "accounting":
+                io[s["qid"]].append({k: s[k] for k in ("bytes_read", "read_calls", "files_opened")})
+            else:
+                ms[(s["qid"], s["mode"], i)].append(s["ms"])
+
+    def stats(qs: list[dict[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {"instances": len(qs)}
+        for mode in ("warm", "fresh"):
+            per_rep = []
+            for i in range(len(reps)):
+                xs = [runner._median(v) for q in qs if (v := ms.get((q["qid"], mode, i)))]
+                if xs:
+                    per_rep.append(runner._median(xs))
+            if per_rep:
+                every = [runner._median([x for i in range(len(reps)) for x in ms.get((q["qid"], mode, i), [])])
+                         for q in qs]  # fmt: skip
+                out[f"{mode}_ms"] = {**runner._dist(every, 1), "rep_min": round(min(per_rep), 1),
+                                     "rep_max": round(max(per_rep), 1)}  # fmt: skip
+        first = [io[q["qid"]][0] for q in qs if io.get(q["qid"])]
+        for k in ("bytes_read", "read_calls", "files_opened"):
+            if first:
+                out[k] = runner._dist([float(x[k]) for x in first], 0)
+        out["result_bytes"] = runner._dist([float(q["expected"]["result_bytes"]) for q in qs], 0)
+        out["result_rows"] = runner._dist([float(q["expected"]["size"]) for q in qs], 0)
+        return out
+
+    groups: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+    for q in queries:
+        groups[q["class"]][_label(q)].append(q)
+    report = {c: {"all": stats([q for qs in g.values() for q in qs]), "by": {k: stats(qs) for k, qs in g.items()}}
+              for c, g in sorted(groups.items())}  # fmt: skip
+    return report, sorted(k for k, v in io.items() if any(x != v[0] for x in v))
+
+
+def run(adapter: str = "parquet_pool", store: Path | None = None, queries: Path | None = None,
+        out_root: Path | None = None, repeats: int = 3, trials: int = 5, max_gb: float = 16.0,
+        min_free_gb: float = 8.0, threads: int | None = None, memory_gb: float | None = None) -> Path:  # fmt: skip
+    from trace_db.bench.adapters import get_adapter, parquet_pool
+
+    tier = workload_pool.TIER
+    ad = get_adapter(adapter, store)
+    store = ad.store(tier)
+    qfile = queries or workload_pool.workload_dir() / "queries.json"
+    threads, memory_gb = threads or parquet_pool.THREADS, memory_gb or parquet_pool.MEMORY_GB
+    fidelity = _fidelity(store)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    out = (out_root or paths.RUNS / tier / adapter) / f"{stamp}_{paths.EXPERIMENT}"
+    out.mkdir(parents=True)
+    git = runner._git()
+    limits = guarded.Limits(budget=int(max_gb * GB), min_free=int(min_free_gb * GB), workers=1)
+    reps: list[dict[str, Any]] = []
+    peaks = []
+    for i in range(repeats):
+        payload = {"adapter": adapter, "store": str(store), "tier": tier, "queries": str(qfile), "threads": threads,
+                   "memory_gb": memory_gb, "trials": trials, "accounting": i < 2}  # fmt: skip
+        job = guarded.Job(f"rep-{i + 1:02d}", payload, int(min(memory_gb + 1.5, max_gb * 0.8) * GB))
+        (r,) = guarded.run(_rep, [job], limits)
+        if r.status != "ok":
+            raise RuntimeError(f"{r.id} {r.status} after {r.seconds:.0f} s, peak {r.peak / GB:.1f} GB: {r.value}")
+        (out / f"{r.id}.json").write_text(json.dumps(r.value))
+        reps.append(r.value)
+        peaks.append(r.peak)
+        print(f"{r.id}: {r.seconds / 60:.1f} min, peak {r.peak / GB:.1f} GB, {r.value['checked']} answers checked, "
+              f"{len(r.value['bad'])} wrong", flush=True)  # fmt: skip
+    qs = json.loads(Path(qfile).read_text())
+    report, varying = summarize(qs["queries"], reps)
+    fp = ad.footprint(tier)
+    bad = [b for r in reps for b in r["bad"]]
+    points = [q for q in qs["queries"] if q["class"] not in workload_pool.SCANS]
+    varying_points = sorted({q["qid"] for q in points} & set(varying))
+    sc = {
+        "schema": SCHEMA,
+        "adapter": adapter,
+        "description": ad.description,
+        "tier": tier,
+        "run_id": out.name,
+        "gates": {
+            "fidelity": fidelity,
+            "parity": {"status": "fail" if bad else "pass", "answers_checked": sum(r["checked"] for r in reps),
+                       "instances": len(qs["queries"]), "wrong": len(bad), "examples": bad[:10]},
+            "io_determinism": {"status": "fail" if varying_points else "pass" if repeats > 1 else "not_tested",
+                               "varying_point_queries": varying_points[:10],
+                               "varying_scans": [k for k in varying if k not in varying_points],
+                               "note": "only point queries must repeat exactly; scans read with several threads"},
+            "append": {"status": "not_tested"},
+            "concurrency": {"status": "not_tested"},
+        },
+        "footprint": {"store_bytes": fp["total_bytes"], "otlp_zstd_bytes": fidelity["pool_bytes"],
+                      "ratio_vs_otlp_zstd": round(fp["total_bytes"] / fidelity["pool_bytes"], 4),
+                      "by_column": fp.get("by_column")},
+        "queries": report,
+        "manifest": {"queries_sha256": hashlib.sha256(Path(qfile).read_bytes()).hexdigest(),
+                     "pool": qs["pool"], "seed": qs["seed"], "repeats": repeats, "trials": trials,
+                     "scan_trials": SCAN_TRIALS, "threads": threads, "engine_memory_gb": memory_gb,
+                     "max_gb": max_gb, "peak_bytes": peaks, "engine": ad.settings(), "git": git,
+                     "hardware": runner._hardware(), "environment": runner._env_lock()},
+    }  # fmt: skip
+    sc["valid"] = all(sc["gates"][g]["status"] == "pass" for g in ("fidelity", "parity"))
+    (out / "scorecard.json").write_text(json.dumps(sc, indent=1))
+    (out / "summary.md").write_text(render(sc))
+    print(render(sc))
+    return out
+
+
+def _size(b: float) -> str:
+    return f"{b / 1e9:,.1f} GB" if b >= 1e9 else f"{b / 1e6:,.1f} MB" if b >= 1e6 else f"{b / 1e3:,.1f} kB"
+
+
+def render(sc: dict[str, Any]) -> str:
+    f, g, m = sc["footprint"], sc["gates"], sc["manifest"]
+    lines = [
+        f"# {sc['adapter']} on the full v3 pool · {sc['run_id']}",
+        "",
+        f"valid: **{sc['valid']}** · " + " · ".join(f"{k} {v['status']}" for k, v in g.items()),
+        f"- {g['fidelity']['traces']:,} traces, {g['fidelity']['spans']:,} spans, {g['fidelity']['files']:,} files",
+        f"- store {_size(f['store_bytes'])}, OTLP+zstd {_size(f['otlp_zstd_bytes'])}, "
+        f"ratio **{f['ratio_vs_otlp_zstd']}**",
+        f"- {g['parity']['instances']} queries, {g['parity']['answers_checked']} answers checked, "
+        f"{g['parity']['wrong']} wrong; {m['repeats']} repetitions, {m['threads']} threads, "
+        f"engine memory {m['engine_memory_gb']:g} GB",
+        "",
+        "Times are ms: median over instances of each instance's median; range = that median per repetition.",
+        "",
+        "| query | group | n | warm p50 (range) | warm max | fresh p50 | bytes read p50 | read calls p50 "
+        "| files p50 | result p50 |",
+        "|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for c, r in sc["queries"].items():
+        for k, s in ([("**all**", r["all"])] if len(r["by"]) > 1 and c not in HEAVY else []) + list(r["by"].items()):
+            w, fr = s.get("warm_ms", {}), s.get("fresh_ms", {})
+            span = f"{w.get('rep_min', '–')}–{w.get('rep_max', '–')}"
+            lines.append(
+                f"| {c} | {k} | {s['instances']} | {w.get('p50', '–')} ({span})"
+                f" | {w.get('max', '–')} | {fr.get('p50', '–')} | {_size(s.get('bytes_read', {}).get('p50', 0))}"
+                f" | {s.get('read_calls', {}).get('p50', '–')} | {s.get('files_opened', {}).get('p50', '–')}"
+                f" | {_size(s['result_bytes']['p50'])} |"
+            )
+    return "\n".join(lines) + "\n"

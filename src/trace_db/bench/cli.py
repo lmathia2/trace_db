@@ -84,6 +84,16 @@ def main(argv: list[str] | None = None) -> None:
     lp.add_argument("--max-gb", type=float, default=16.0, help="hard memory limit for the whole load")
     lp.add_argument("--min-free-gb", type=float, default=8.0, help="stop if the system has less free memory")
     lp.add_argument("--limit", type=int, help="run only the first N remaining jobs")
+    wp = sub.add_parser("workload-pool", help="queries + answers for the whole v3 pool, by streaming (resumable)")
+    wp.add_argument("--seed", type=int, default=0)
+    wp.add_argument("--n", type=int, default=15, help="instances per point-query class and stratum")
+    wp.add_argument("--workers", type=int, default=8)
+    wp.add_argument("--max-gb", type=float, default=16.0, help="hard memory limit for all processes")
+    rb = sub.add_parser("run-pool", help="benchmark the loaded full-pool store -> runs/v3-full/<adapter>/<stamp>/")
+    rb.add_argument("--adapter", default="parquet_pool")
+    rb.add_argument("--repeats", type=int, default=3)
+    rb.add_argument("--trials", type=int, default=5)
+    rb.add_argument("--max-gb", type=float, default=16.0, help="hard memory limit for all processes")
     dd = sub.add_parser("dedup", help="label cross-repo duplicate runs in the v3 pool (resumable)")
     dd.add_argument("--workers", type=int, default=8)
     dd.add_argument("--max-gb", type=float, default=16.0, help="hard memory limit for the signature step")
@@ -173,6 +183,14 @@ def main(argv: list[str] | None = None) -> None:
         print(res)
         if res["failed"]:
             raise SystemExit(1)
+    elif args.cmd == "workload-pool":
+        from trace_db.bench import workload_pool
+
+        print(workload_pool.build(seed=args.seed, n=args.n, workers=args.workers, max_gb=args.max_gb))
+    elif args.cmd == "run-pool":
+        from trace_db.bench import pool_bench
+
+        print(pool_bench.run(args.adapter, repeats=args.repeats, trials=args.trials, max_gb=args.max_gb))
     elif args.cmd == "dedup":
         import json as _json
 

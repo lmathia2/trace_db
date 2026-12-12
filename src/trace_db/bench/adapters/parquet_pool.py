@@ -392,6 +392,7 @@ class PoolConn(b1.DuckConn):
     def __init__(self, files: list[str], traces: str, mode: Mode, threads: int, memory_gb: float = MEMORY_GB):
         super().__init__(files, mode, threads)
         self.con.execute(f"SET memory_limit = '{memory_gb}GB'")
+        self.con.execute(f"SET threads = {threads}")  # the caller chooses, also for accounting
         self.con.execute("SET preserve_insertion_order = false")
         self.con.execute("SET enable_progress_bar = false")
         self.con.execute(f"SET temp_directory = '{Path(traces).parent / '.duckdb.tmp'}'")
@@ -491,3 +492,9 @@ class ParquetPool(b1.ParquetSpans):
                     col = g.column(c)
                     size[col.path_in_schema.split(".", 1)[0]] += col.total_compressed_size
         return dict(sorted(size.items(), key=lambda kv: -kv[1]))
+
+    def settings(self) -> dict[str, Any]:
+        out = super().settings()
+        out["parquet"] |= {"sort": "trace_id, start_time, step, span_id", "file_canonical_bytes": PART_BYTES,
+                           "extra_columns": sorted(set(COLS_POOL) - set(b1._PROMOTED_COLS))}  # fmt: skip
+        return out
