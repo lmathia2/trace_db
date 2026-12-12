@@ -33,8 +33,8 @@ from typing import Any
 from trace_db.bench import paths
 from trace_db.bench.pool import POOL
 
-STRATUM = {"hal": "observed", "exgentic": "observed", "session": "session", "trajectory": "trajectory",
-           "tracelab": "sizes_only"}  # fmt: skip
+STRATUM = {"hal": "observed", "exgentic": "observed", "openinference": "observed", "session": "session",
+           "trajectory": "trajectory", "tracelab": "sizes_only"}  # fmt: skip
 TIERS_V3: dict[str, int] = {"v3-dev": 200, "v3-s10k": 10_000, "v3-s100k": 100_000}
 FIELDS = ("trace_id", "repo", "path", "unit", "format", "harness", "n_spans", "calls", "calls_usage", "start_ns",
           "day", "canonical_bytes", "sha256", "file", "offset", "length")  # fmt: skip

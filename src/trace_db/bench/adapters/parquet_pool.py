@@ -66,18 +66,29 @@ def store_dir() -> Path:
     return paths.SHARED / "stores" / TIER / "parquet_pool"
 
 
-def _pool_id(pool: Path) -> str:
+def _pool_files(pool: Path) -> dict[str, int]:
+    return {p.name: p.stat().st_size for p in sorted((pool / "index").glob("*.jsonl"))}
+
+
+def _files_id(files: dict[str, int]) -> str:
     h = hashlib.sha256()
-    for p in sorted((pool / "index").glob("*.jsonl")):
-        h.update(f"{p.name} {p.stat().st_size}\n".encode())
+    for name in sorted(files):
+        h.update(f"{name} {files[name]}\n".encode())
     return h.hexdigest()
 
 
-def _plan(a: tuple[str, str, int, float]) -> None:
-    """Sort the pool index by (day, trace_id) and assign every trace to an output file."""
+def _pool_id(pool: Path) -> str:
+    return _files_id(_pool_files(pool))
+
+
+def _plan(a: tuple[str, str, int, float, list[str] | None]) -> None:
+    """Sort the pool index by (day, trace_id) and assign every trace to an output file.
+
+    With ``new`` (index files added to the pool since the store was planned) the existing files
+    keep their traces and the new traces go to further files of their days."""
     import duckdb
 
-    pool, store, part_bytes, mem_gb = a
+    pool, store, part_bytes, mem_gb, new = a
     scratch = Path(store) / ".plan.tmp"
     con = duckdb.connect(
         config={"memory_limit": f"{mem_gb}GB", "threads": 4, "temp_directory": str(scratch)}
@@ -88,20 +99,30 @@ def _plan(a: tuple[str, str, int, float]) -> None:
             "length": "BIGINT", "rt_ok": "BOOLEAN"}  # fmt: skip
     spec = ", ".join(f"'{k}': '{v}'" for k, v in cols.items())
     repos = ", ".join(f"'{r}'" for r in TRAINING_REPOS)
-    tmp = Path(store) / "traces.parquet.tmp"
+    cur, tmp = Path(store) / "traces.parquet", Path(store) / "traces.parquet.tmp"
+    files = f"'{pool}/index/*.jsonl'" if new is None else str([f"{pool}/index/{n}" for n in new])
+    old = "" if new is None else f"UNION ALL SELECT * FROM read_parquet('{cur}')"
+    # a rerun after a crash between the two renames must not add the same traces twice
+    fresh = "" if new is None else f"WHERE file NOT IN (SELECT DISTINCT file FROM read_parquet('{cur}'))"
+    con.execute("CREATE TEMP TABLE parts (day VARCHAR, first INTEGER)")
+    if new is not None:
+        con.execute(f"INSERT INTO parts SELECT day, max(part) + 1 FROM read_parquet('{cur}') GROUP BY 1")
     con.execute(f"""
         COPY (
-          WITH i AS (SELECT * FROM read_json('{pool}/index/*.jsonl', format='newline_delimited', columns={{{spec}}},
-                                             maximum_object_size=67108864)),
+          WITH i AS (SELECT * FROM read_json({files}, format='newline_delimited', columns={{{spec}}},
+                                             maximum_object_size=67108864) {fresh}),
           f AS (SELECT repo, path, count(*) > {TRAINING_MIN_ROWS} AS big FROM i WHERE repo IN ({repos}) GROUP BY ALL)
+          SELECT * FROM (
           SELECT i.trace_id, i.day,
-                 ((sum(canonical_bytes) OVER (PARTITION BY day ORDER BY trace_id ROWS UNBOUNDED PRECEDING)
+                 (coalesce(parts.first, 0) +
+                  (sum(canonical_bytes) OVER (PARTITION BY i.day ORDER BY trace_id ROWS UNBOUNDED PRECEDING)
                    - canonical_bytes) // {part_bytes})::INTEGER AS part,
                  i.* EXCLUDE (trace_id, day), coalesce(f.big, false) AS training_rows
-          FROM i LEFT JOIN f USING (repo, path) ORDER BY i.day, i.trace_id
+          FROM i LEFT JOIN f USING (repo, path) LEFT JOIN parts ON parts.day = i.day
+          {old}) ORDER BY day, trace_id
         ) TO '{tmp}' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 50000)""")
     con.close()
-    os.replace(tmp, Path(store) / "traces.parquet")
+    os.replace(tmp, cur)
 
 
 def _name(day: str, part: int) -> str:
@@ -273,6 +294,21 @@ def _jobs(pool: Path, store: Path) -> tuple[list[guarded.Job], dict[str, int]]:
     return jobs, totals
 
 
+def _added(pool: Path, ident_p: Path, ident: dict[str, Any], files: dict[str, int]) -> list[str]:
+    """Index files the pool gained since the store was planned. Any other change is refused."""
+    was = json.loads(ident_p.read_text())
+    before = was.pop("index", None)
+    if was == ident:
+        return []
+    if before is None:  # plans written before the file list was kept: the files older than the plan
+        at = ident_p.stat().st_mtime
+        before = {n: s for n, s in files.items() if (pool / "index" / n).stat().st_mtime <= at}
+    same = all(files.get(n) == s for n, s in before.items()) and _files_id(before) == was["pool"]
+    if not same or any(was[k] != ident[k] for k in ("part_bytes", "schema")):
+        raise SystemExit(f"{ident_p.parent} was loaded from another pool or schema; move it away first")
+    return sorted(set(files) - set(before))
+
+
 def load(pool: Path = POOL, store: Path | None = None, workers: int = 8, max_gb: float = 16.0,
          min_free_gb: float = 8.0, limit: int | None = None,
          part_bytes: int = PART_BYTES) -> dict[str, Any]:  # fmt: skip
@@ -283,20 +319,26 @@ def load(pool: Path = POOL, store: Path | None = None, workers: int = 8, max_gb:
     with guarded.exclusive(store / ".load.lock"):
         for p in store.glob("date=*/*.tmp"):
             p.unlink()
-        ident = {"pool": _pool_id(pool), "part_bytes": part_bytes, "schema": hashlib.sha256(
+        files = _pool_files(pool)
+        ident = {"pool": _files_id(files), "part_bytes": part_bytes, "schema": hashlib.sha256(
             str(SCHEMA_POOL).encode()).hexdigest()[:16]}  # fmt: skip
         ident_p = store / "plan.json"
         if not (store / "traces.parquet").exists() or not ident_p.exists():
             if any(store.glob("date=*/*.parquet")):
                 raise SystemExit(f"{store} has data files but no plan; move it away first")
+            new = None
+        else:
+            new = _added(pool, ident_p, ident, files)
+        if new is None or new:
             mem = min(6.0, max_gb / 2)
-            job = guarded.Job("plan", (str(pool), str(store), part_bytes, mem), int(min(mem + 2, max_gb * 0.75) * GB))
+            job = guarded.Job("plan", (str(pool), str(store), part_bytes, mem, new),
+                              int(min(mem + 2, max_gb * 0.75) * GB))  # fmt: skip
             (r,) = guarded.run(_plan, [job], limits)
             if r.status != "ok":
                 raise RuntimeError(f"plan {r.status}: {r.value}")
-            ident_p.write_text(json.dumps(ident, indent=1))
-        elif json.loads(ident_p.read_text()) != ident:
-            raise SystemExit(f"{store} was loaded from another pool or schema; move it away first")
+            tmp_p = ident_p.with_suffix(".tmp")
+            tmp_p.write_text(json.dumps({**ident, "index": files}, indent=1))
+            os.replace(tmp_p, ident_p)
         jobs, totals = _jobs(pool, store)
         print(f"plan: {totals}; {len(jobs)} jobs to do; memory limit {max_gb:g} GB", flush=True)
         jobs = jobs[:limit]

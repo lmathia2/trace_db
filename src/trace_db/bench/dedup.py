@@ -49,7 +49,7 @@ BANDS, ROWS = 16, 4  # LSH: candidate pairs above ~0.5 Jaccard; verified at NEAR
 NEAR = 0.9
 MIN_LINES = 3
 MAX_BUCKET_CMP = 64  # compare each bucket member with at most this many earlier members
-FORMAT_RANK = {"hal": 0, "exgentic": 0, "session": 1, "trajectory": 2, "tracelab": 3}
+FORMAT_RANK = {"hal": 0, "exgentic": 0, "openinference": 0, "session": 1, "trajectory": 2, "tracelab": 3}
 _WS = re.compile(r"\s+")
 _SKIP_KEYS = {"id", "uuid", "parentUuid", "timestamp", "signature", "requestId", "sessionId", "created"}
 

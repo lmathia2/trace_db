@@ -268,9 +268,11 @@ def _ns(step: Any) -> int | None:
 # --- conversion ------------------------------------------------------------------------------
 
 
-def unit_to_otlp(unit: Any, *, source: dict[str, str], fmt: str) -> dict[str, Any] | None:
+def unit_to_otlp(unit: Any, *, source: dict[str, str], fmt: str,
+                 groups: list[list[int]] | None = None) -> dict[str, Any] | None:  # fmt: skip
     """One trajectory unit (JSON value, bytes already externalized) -> OTLP doc, or None if no
-    step list is found. ``source``: repo, revision, path, unit (index within the file)."""
+    step list is found. ``source``: repo, revision, path, unit (index within the file).
+    ``groups``: the model calls, for sources whose roles ``call_groups`` cannot read."""
     found = find_steps(unit)
     if found is None:
         return None
@@ -321,7 +323,7 @@ def unit_to_otlp(unit: Any, *, source: dict[str, str], fmt: str) -> dict[str, An
             }
         )
     model = _model(unit)
-    calls = call_groups(steps)
+    calls = call_groups(steps) if groups is None else groups
     prev_span, prev_i = "", 0
     for g in calls:
         i, j = g[0], g[-1]

@@ -43,7 +43,7 @@ from trace_db.otlp import attrs_index, from_any, iter_spans, trace_digest
 TIER = "v3-full"
 EXGENTIC = "Exgentic/traces-v2"  # its documents carry no trace_db.source.repo
 SWE_ZERO = "AlienKevin/SWE-ZERO-12M-trajectories"
-STRATA = ("exgentic", "hal", "session", "tracelab", "swe_zero", "training_rows", "trajectory")
+STRATA = ("exgentic", "hal", "session", "tracelab", "swe_zero", "training_rows", "trajectory", "openinference")
 PHRASES = ("Segmentation fault", "Traceback (most recent call last)", "Permission denied", "RateLimitError",
            "xyzzy-no-such-phrase")  # fmt: skip
 Q6_VARIANTS = ("by_source", "by_source_model", "by_tool", "by_outcome")

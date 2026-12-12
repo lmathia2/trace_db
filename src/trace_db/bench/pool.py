@@ -35,6 +35,7 @@ from trace_db.otlp import attrs_index, canonical_bytes, from_any, iter_spans, te
 POOL = paths.SHARED / "corpus" / "v3-pool"
 RAW_HF = paths.SHARED / "raw" / "hf"
 RAW_URL = paths.SHARED / "raw" / "url"
+RAW_LABELLED = paths.SHARED / "raw" / "labelled"
 TASK_BYTES = 256 * 1024 * 1024
 TASK_FILES = 2000
 SPLIT_BYTES = 2 * TASK_BYTES  # larger one-trajectory-per-line files convert in parallel parts
@@ -107,7 +108,18 @@ def plan(pool: Path = POOL, only: str | None = None) -> list[dict[str, Any]]:
             key = _sha(json.dumps([u.name, [name]]).encode())[:12]
             url_tasks.append({"repo": u.name, "revision": f"sha256:{u.sha256}", "dir": u.name, "root": "url",
                               "files": [(name, name, u.bytes)], "id": f"url-{key}"})  # fmt: skip
-    return tasks + part_tasks + hal_tasks + url_tasks
+    from trace_db.bench.sources import labelled
+
+    lab_tasks = []
+    for ls in labelled.SOURCES:  # human-marked runs; ids outside the numbering
+        d = RAW_LABELLED / ls.repo.replace("/", "__")
+        if not (d / ".fetched.json").exists() or (only and only not in ls.repo):
+            continue
+        rels = sorted(p.relative_to(d).as_posix() for g in ls.files for p in d.glob(g))
+        key = _sha(json.dumps([ls.repo, rels]).encode())[:12]
+        lab_tasks.append({"repo": ls.repo, "revision": ls.revision, "dir": d.name, "root": "labelled",
+                          "files": [(r, r, (d / r).stat().st_size) for r in rels], "id": f"label-{key}"})  # fmt: skip
+    return tasks + part_tasks + hal_tasks + url_tasks + lab_tasks
 
 
 def _calls(doc: dict[str, Any]) -> tuple[int, int, int, int]:
@@ -145,8 +157,12 @@ def _write_blobs(pool: Path, blobs: dict[str, bytes]) -> None:
         os.replace(tmp, p)
 
 
+def _root(task: dict[str, Any]) -> Path:
+    return {"url": RAW_URL, "labelled": RAW_LABELLED}.get(task.get("root", ""), RAW_HF) / str(task["dir"])
+
+
 def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
-    from trace_db.bench.sources import exgentic, hal, sessions, tracelab
+    from trace_db.bench.sources import exgentic, hal, labelled, sessions, tracelab
     from trace_db.bench.sources import trajectories as tj
     from trace_db.bench.sources.units import Part, iter_units
 
@@ -158,7 +174,7 @@ def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
     shard_tmp = pool / (shard_rel + ".tmp")
     index, coverage = [], []
     totals: Counter[str] = Counter()
-    root = (RAW_URL if task.get("root") == "url" else RAW_HF) / task["dir"]
+    root = _root(task)
     part = Part(**task["part"]) if "part" in task else None
     special = "tracelab" if task.get("root") == "url" else SPECIAL.get(task["repo"])
     with open(shard_tmp, "wb") as out:
@@ -192,6 +208,15 @@ def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
                             doc = exgentic.row_to_otlp(payload)
                             rt_ok = not exgentic.source_diff(payload, doc)
                             fmt, digest = "exgentic", _sha(str(payload.get("session_id")).encode())
+                        elif task.get("root") == "labelled" and orig.endswith(".parquet"):
+                            run = labelled.ww_run(payload)  # the labels stop here
+                            doc = labelled.ww_to_otlp(run, source=src)
+                            rt_ok = tj.otlp_to_unit(doc) == run
+                            fmt, digest = "trajectory", _sha(text_bytes(tj._dumps(run)))
+                        elif task.get("root") == "labelled":
+                            doc = labelled.trail_to_otlp(payload, source=src)
+                            rt_ok = labelled.otlp_to_trail(doc) == payload
+                            fmt, digest = "openinference", _sha(text_bytes(tj._dumps(payload)))
                         elif kind == "session":
                             doc = sessions.session_to_otlp(payload, source=src)
                             rt_ok = sessions.otlp_to_lines(doc) == payload
@@ -272,7 +297,7 @@ def _peak(task: dict[str, Any], stored: str, name: str, size: int) -> int:
         return PEAK_FACTOR["hal"] * size
     else:
         kind = "parquet" if name.lower().endswith(".parquet") else "text"
-    p = (RAW_URL if task.get("root") == "url" else RAW_HF) / task["dir"] / stored
+    p = _root(task) / stored
     if name.lower().endswith(".gz"):
         with open(p, "rb") as fh:  # the gzip trailer holds the uncompressed size mod 2^32
             fh.seek(-4, os.SEEK_END)

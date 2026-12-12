@@ -69,6 +69,7 @@ def test_pool_splits_a_large_file_and_converts_the_same_traces(tmp_path: Path, m
     (raw / "org__r" / "t.jsonl").write_bytes("\n".join(ROWS).encode())
     monkeypatch.setattr(pool, "RAW_HF", raw)
     monkeypatch.setattr(pool, "RAW_URL", tmp_path / "none")
+    monkeypatch.setattr(pool, "RAW_LABELLED", tmp_path / "none")
 
     def convert(name: str) -> tuple[int, dict[tuple[str, int], str]]:
         out = tmp_path / name
