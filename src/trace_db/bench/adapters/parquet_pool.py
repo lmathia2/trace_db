@@ -33,10 +33,14 @@ import zstandard
 
 from trace_db.bench import guarded, paths
 from trace_db.bench.adapters import parquet_spans as b1
+from trace_db.bench.adapters.base import Mode
+from trace_db.bench.iocount import PROTOCOL
 from trace_db.bench.memory import GB
 from trace_db.bench.pool import POOL
-from trace_db.bench.semconv import PROMOTED
-from trace_db.otlp import trace_digest
+from trace_db.bench.semconv import PROMOTED, score_outcome
+from trace_db.bench.workload_pool import input_digest
+from trace_db.manifests import expand_call, input_ids
+from trace_db.otlp import canonical_bytes, trace_digest
 
 TIER = "v3-full"
 PROMOTED_POOL: b1.Promoted = {
@@ -317,6 +321,144 @@ def load(pool: Path = POOL, store: Path | None = None, workers: int = 8, max_gb:
         return {"plan": totals, "loaded_now": dict(sums), "failed": len(failed)}
 
 
+# Mirrors ``workload_pool``'s definitions. ``traces.parquet`` is the dimension table for a trace's
+# source; the eight ids it lacks are the second ids of Exgentic runs.
+_SOURCE = "coalesce(resource_attributes['trace_db.source.repo'], 'Exgentic/traces-v2')"
+SQL_POOL = {
+    "Q1_trace_open": """
+        SELECT span_id, coalesce(parent_span_id, ''), name, kind, epoch_ns(start_time), epoch_ns(end_time),
+               status_code, gen_ai_operation_name, gen_ai_request_model, gen_ai_usage_input_tokens,
+               gen_ai_usage_output_tokens, gen_ai_tool_name, step, message_role
+        FROM spans WHERE trace_id = $trace_id ORDER BY start_time, coalesce(step, -1), span_id""",
+    "Q2_calls": """
+        SELECT span_id, parent_span_id, epoch_ns(start_time), status_code,
+               attributes['trace_db.input.manifest.base'],
+               (attributes_typed['trace_db.input.manifest.keep']::JSON ->> '$.intValue')::BIGINT,
+               attributes['trace_db.input.manifest.add'], attributes['trace_db.input.provenance']
+        FROM spans WHERE trace_id = $trace_id AND gen_ai_operation_name = 'chat'""",
+    "Q2_records": """
+        SELECT span_id, record FROM spans WHERE trace_id = $trace_id AND list_contains($ids, span_id)""",
+    "Q2_logged": """
+        SELECT gen_ai_input_messages, record FROM spans WHERE trace_id = $trace_id AND span_id = $span_id""",
+    "Q3_filter": """
+        SELECT trace_id, span_id FROM spans
+        WHERE ($t0 IS NULL OR start_time >= make_timestamp_ns($t0))
+          AND ($t1 IS NULL OR start_time < make_timestamp_ns($t1))
+          AND gen_ai_operation_name = $op
+          AND ($model IS NULL OR gen_ai_request_model = $model)
+          AND ($status IS NULL OR status_code = $status)
+          AND ($tool IS NULL OR gen_ai_tool_name = $tool)""",
+    "Q4_text_search": """
+        WITH hits AS MATERIALIZED (
+          SELECT trace_id, count(*) AS n FROM spans
+          WHERE contains(record, $phrase) OR contains(gen_ai_tool_call_result, $phrase)
+             OR contains(error_type, $phrase) OR contains(status_message, $phrase)
+          GROUP BY trace_id)
+        SELECT coalesce(t.repo, 'Exgentic/traces-v2'), sum(n)::BIGINT, count(*)
+        FROM hits LEFT JOIN traces t USING (trace_id) GROUP BY 1""",
+    "Q5_observed": """
+        SELECT span_id, md5(gen_ai_input_messages) FROM spans
+        WHERE trace_id = $trace_id AND gen_ai_operation_name = 'chat' AND gen_ai_input_messages <> ''""",
+    "Q5_root": """
+        SELECT attributes['trace_db.outcome'], events FROM spans
+        WHERE trace_id = $trace_id AND parent_span_id IS NULL ORDER BY start_time, span_id LIMIT 1""",
+    "Q6_by_source": f"""
+        WITH s AS (SELECT trace_id, {_SOURCE} AS source, count(*) AS n,
+                          count(*) FILTER (WHERE gen_ai_operation_name = 'chat') AS calls,
+                          count(*) FILTER (WHERE gen_ai_operation_name = 'chat' AND status_code = 2) AS errors,
+                          count(*) FILTER (WHERE gen_ai_operation_name = 'execute_tool') AS tools
+                   FROM spans GROUP BY 1, 2)
+        SELECT source, count(*), sum(n)::BIGINT, sum(calls)::BIGINT, sum(errors)::BIGINT, sum(tools)::BIGINT
+        FROM s GROUP BY 1""",
+    "Q6_by_source_model": f"""
+        SELECT {_SOURCE}, gen_ai_request_model, count(*), count(*) FILTER (WHERE status_code = 2),
+               sum(gen_ai_usage_input_tokens)::BIGINT, sum(gen_ai_usage_output_tokens)::BIGINT,
+               max(gen_ai_usage_input_tokens)
+        FROM spans WHERE gen_ai_operation_name = 'chat' GROUP BY 1, 2""",
+    "Q6_by_tool": b1.SQL["Q6_by_tool"],
+    "Q6_by_outcome": f"""
+        SELECT {_SOURCE}, attributes['trace_db.outcome'] AS outcome, count(*) FROM spans
+        WHERE parent_span_id IS NULL AND outcome IS NOT NULL GROUP BY 1, 2""",
+    "Q7_reconstruct": b1.SQL["Q7_reconstruct"],
+}
+MEMORY_GB = 10.0  # engine memory; text search needs this much at 6 threads
+THREADS = 6
+
+
+class PoolConn(b1.DuckConn):
+    """The pool workload on one DuckDB connection. Input manifests are followed with the core
+    library (``trace_db.manifests``): SQL fetches the trace's calls, then just the records needed."""
+
+    def __init__(self, files: list[str], traces: str, mode: Mode, threads: int, memory_gb: float = MEMORY_GB):
+        super().__init__(files, mode, threads)
+        self.con.execute(f"SET memory_limit = '{memory_gb}GB'")
+        self.con.execute("SET preserve_insertion_order = false")
+        self.con.execute("SET enable_progress_bar = false")
+        self.con.execute(f"SET temp_directory = '{Path(traces).parent / '.duckdb.tmp'}'")
+        src = f"{PROTOCOL}://{traces}" if self.fs else traces
+        self.con.execute(f"CREATE VIEW traces AS SELECT * FROM read_parquet('{src}')")
+        if self.fs:
+            self.fs.reset()
+
+    def _sql(self, name: str, params: dict[str, Any]) -> list[tuple[Any, ...]]:
+        sql = SQL_POOL[name]
+        rows: list[tuple[Any, ...]] = self.con.execute(
+            sql, {k: v for k, v in params.items() if f"${k}" in sql}
+        ).fetchall()
+        return rows
+
+    def _input(self, p: dict[str, Any]) -> Any:
+        calls = {r[0]: r for r in self._sql("Q2_calls", p)}
+        c = calls.get(p["span_id"])
+        if c is None:
+            return None
+        if c[6] is not None:
+            deltas = {k: (r[4], r[5], json.loads(r[6])) for k, r in calls.items() if r[6] is not None}
+            ids = expand_call(deltas, p["span_id"])
+            records = dict(self._sql("Q2_records", {**p, "ids": sorted(set(ids))}))
+            return input_digest(records[i] for i in ids)
+        ((messages, record),) = self._sql("Q2_logged", p)
+        if messages:
+            return input_digest([messages])
+        return input_digest([record]) if c[7] == "observed" else None
+
+    def _retries(self, p: dict[str, Any]) -> dict[str, Any]:
+        calls = self._sql("Q2_calls", p)
+        key: dict[str, Any] = dict(self._sql("Q5_observed", p))
+        key |= input_ids({r[0]: (r[4], r[5], json.loads(r[6])) for r in calls if r[6] is not None})
+        groups: dict[Any, list[tuple[int, str, int]]] = defaultdict(list)
+        for r in calls:
+            if key.get(r[0]):
+                groups[(r[1], key[r[0]])].append((r[2], r[0], r[3]))
+        outcome = None
+        for label, events in self._sql("Q5_root", p):
+            if label is not None:
+                outcome = {"label": label, "value": None}
+            else:
+                ev = [{"name": e["name"], "attributes": json.loads(e["attributes_json"])} for e in events or []]
+                outcome = score_outcome(ev)
+        return {"groups": [{"spans": [x[1] for x in sorted(g)], "status": [x[2] for x in sorted(g)]}
+                           for g in groups.values() if len(g) > 1], "outcome": outcome}  # fmt: skip
+
+    def run(self, q: dict[str, Any]) -> Any:
+        c, p = q["class"], q["params"]
+        if c == "Q2_call_input":
+            return self._input(p)
+        if c == "Q5_retry_chain":
+            return self._retries(p)
+        if c == "Q3_filter" and p["source"] is not None:
+            # the source is a trace property: semi-join the trace list
+            sql = SQL_POOL[c] + " AND trace_id IN (SELECT trace_id FROM traces WHERE repo = $source)"
+            return self.con.execute(sql, p).fetchall()
+        if c == "Q6_cohort":
+            return self._sql(f"Q6_{p['variant']}", p)
+        if c == "Q7_reconstruct":
+            rows = self.con.sql(SQL_POOL[c], params=p).to_arrow_table().to_pylist()
+            data = canonical_bytes(b1.rows_to_doc(rows, COLS_POOL)) if rows else b""
+            return {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)} if rows else None
+        return [list(r) for r in self._sql(c, p)]
+
+
 class ParquetPool(b1.ParquetSpans):
     """The loaded store, for footprint and queries. Loading is ``load`` above."""
 
@@ -328,6 +470,11 @@ class ParquetPool(b1.ParquetSpans):
 
     def ingest(self, tier: str, exclude: set[str] | None = None) -> dict[str, Any]:
         raise SystemExit("use `trace-bench load-pool`")
+
+    def connect(self, tier: str, mode: Mode, threads: int = THREADS, memory_gb: float = MEMORY_GB) -> PoolConn:
+        root = self.store(tier).resolve()
+        return PoolConn([str(f.resolve()) for f in self.files(tier)], str(root / "traces.parquet"), mode, threads,
+                        memory_gb)  # fmt: skip
 
     def footprint(self, tier: str) -> dict[str, Any]:
         out = super().footprint(tier)

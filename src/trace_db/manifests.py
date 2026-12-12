@@ -111,3 +111,47 @@ def expand_manifests(doc: dict[str, Any]) -> dict[str, list[str]]:
     for sid in deltas:
         get(sid)
     return full
+
+
+Delta = tuple[str, int, list[str]]  # (base call or "", entries kept from it, entries appended)
+
+
+def expand_call(deltas: dict[str, Delta], call: str) -> list[str]:
+    """One call's full input list, reading only its chain of bases (linear in chain + result)."""
+    parts: list[list[str]] = []
+    need: int | None = None  # entries of the current call's list that are part of the answer
+    while call:
+        base, keep, add = deltas[call]
+        parts.append(add if need is None else add[: max(0, need - keep)])
+        need = keep if need is None else min(need, keep)
+        call = base if need else ""
+    return [x for p in reversed(parts) for x in p]
+
+
+def input_ids(deltas: dict[str, Delta]) -> dict[str, int]:
+    """call -> a number that is equal for two calls iff their full input lists are equal (0 = empty).
+
+    Lists are shared as a trie, so nothing is expanded."""
+    nodes: dict[tuple[int, str], int] = {}
+    parent, depth = [0], [0]
+    out: dict[str, int] = {}
+    for start in deltas:
+        chain = []
+        c = start
+        while c and c not in out:
+            chain.append(c)
+            c = deltas[c][0]
+        for c in reversed(chain):
+            base, keep, add = deltas[c]
+            node = out[base] if base else 0
+            while depth[node] > keep:
+                node = parent[node]
+            for x in add:
+                nxt = nodes.get((node, x))
+                if nxt is None:
+                    nxt = nodes[(node, x)] = len(parent)
+                    parent.append(node)
+                    depth.append(depth[node] + 1)
+                node = nxt
+            out[c] = node
+    return out
