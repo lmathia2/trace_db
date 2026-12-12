@@ -509,18 +509,20 @@ def workload_dir() -> Path:
 
 def build(pool: Path = POOL, wdir: Path | None = None, seed: int = 0, n: int = 15, n_search: int = 4, workers: int = 8,
           max_gb: float = 16.0, min_free_gb: float = 8.0) -> Path:  # fmt: skip
-    """Write ``queries.json`` (instances with expected digests). Resumable."""
-    from trace_db.bench.adapters.parquet_pool import _pool_id
+    """Write ``queries.json`` (instances with expected digests). Resumable; when the pool gained
+    sources, only their shards are scanned."""
+    from trace_db.bench.adapters.parquet_pool import _files_id, _pool_files, added_files
 
     wdir = wdir or workload_dir()
     wdir.mkdir(parents=True, exist_ok=True)
     limits = guarded.Limits(budget=int(max_gb * GB), min_free=int(min_free_gb * GB), workers=workers)
     with guarded.exclusive(wdir / ".lock"):
-        ident = {"pool": _pool_id(pool), "phrases": list(PHRASES), "schema": "trace-bench/pool-parts/v1"}
+        files = _pool_files(pool)
+        ident = {"pool": _files_id(files), "phrases": list(PHRASES), "schema": "trace-bench/pool-queries/v1"}
         ident_p = wdir / "parts.json"
-        if ident_p.exists() and json.loads(ident_p.read_text()) != ident:
-            raise SystemExit(f"{wdir} was built from another pool or phrase list; move it away first")
-        ident_p.write_text(json.dumps(ident))
+        if ident_p.exists() and (new := added_files(pool, ident_p, ident, files)):
+            print(f"the pool gained {len(new)} shards", flush=True)
+        ident_p.write_text(json.dumps({**ident, "index": files}))
         scan(pool, wdir, limits)
         queries: list[dict[str, Any]] = []
         est = int(min(9.0, max_gb * 0.75) * GB)  # one at a time: both are large

@@ -294,18 +294,18 @@ def _jobs(pool: Path, store: Path) -> tuple[list[guarded.Job], dict[str, int]]:
     return jobs, totals
 
 
-def _added(pool: Path, ident_p: Path, ident: dict[str, Any], files: dict[str, int]) -> list[str]:
-    """Index files the pool gained since the store was planned. Any other change is refused."""
+def added_files(pool: Path, ident_p: Path, ident: dict[str, Any], files: dict[str, int]) -> list[str]:
+    """Index files the pool gained since ``ident_p`` was written. Any other change is refused."""
     was = json.loads(ident_p.read_text())
     before = was.pop("index", None)
     if was == ident:
         return []
-    if before is None:  # plans written before the file list was kept: the files older than the plan
+    if before is None:  # written before the file list was kept: the files older than the plan
         at = ident_p.stat().st_mtime
         before = {n: s for n, s in files.items() if (pool / "index" / n).stat().st_mtime <= at}
     same = all(files.get(n) == s for n, s in before.items()) and _files_id(before) == was["pool"]
-    if not same or any(was[k] != ident[k] for k in ("part_bytes", "schema")):
-        raise SystemExit(f"{ident_p.parent} was loaded from another pool or schema; move it away first")
+    if not same or {**was, "pool": ""} != {**ident, "pool": ""}:
+        raise SystemExit(f"{ident_p.parent} was built from another pool or with other settings; move it away first")
     return sorted(set(files) - set(before))
 
 
@@ -328,7 +328,7 @@ def load(pool: Path = POOL, store: Path | None = None, workers: int = 8, max_gb:
                 raise SystemExit(f"{store} has data files but no plan; move it away first")
             new = None
         else:
-            new = _added(pool, ident_p, ident, files)
+            new = added_files(pool, ident_p, ident, files)
         if new is None or new:
             mem = min(6.0, max_gb / 2)
             job = guarded.Job("plan", (str(pool), str(store), part_bytes, mem, new),
