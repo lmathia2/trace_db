@@ -221,7 +221,17 @@ def canonicalize(doc: dict[str, Any]) -> dict[str, Any]:
 
 
 def canonical_bytes(doc: dict[str, Any], *, already_canonical: bool = False) -> bytes:
-    return _dumps(doc if already_canonical else canonicalize(doc)).encode("utf-8")
+    # Unpaired surrogates (text cut inside a character) have no UTF-8 form; inside JSON strings,
+    # the only place they can be, ``backslashreplace`` writes their exact JSON escape (\\ud835).
+    return _dumps(doc if already_canonical else canonicalize(doc)).encode("utf-8", "backslashreplace")
+
+
+def text_bytes(s: str) -> bytes:
+    """Bytes for hashing any source text: escaped raw bytes back to raw, other surrogates as is."""
+    try:
+        return s.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        return s.encode("utf-8", "surrogatepass")
 
 
 def trace_digest(doc: dict[str, Any], *, already_canonical: bool = False) -> str:

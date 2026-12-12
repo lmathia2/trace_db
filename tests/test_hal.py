@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import zipfile
 from pathlib import Path
@@ -94,13 +95,67 @@ def test_redact() -> None:
     json.loads(out)
 
 
-def test_decrypt_archive(tmp_path: Path) -> None:
-    pytest.importorskip("cryptography")
+def _archive(tmp: Path, text: bytes, salt_first: bool = False) -> Path:
+    fernet = pytest.importorskip("cryptography.fernet")
     salt = b"0123456789abcdef"
-    token = hal._fernet(salt).encrypt(json.dumps(_run()).encode())
+    token = fernet.Fernet(base64.urlsafe_b64encode(hal._key(salt))).encrypt(text)
     env = {"encrypted_data": base64.b64encode(token).decode(), "salt": base64.b64encode(salt).decode()}
-    z = tmp_path / "run_UPLOAD.zip"
-    with zipfile.ZipFile(z, "w") as f:
-        f.writestr("run_UPLOAD.json.encrypted", json.dumps(env))
-    name, raw = hal.read_archive(z)
-    assert name == "run_UPLOAD.json.encrypted" and json.loads(raw) == _run()
+    if salt_first:
+        env = dict(reversed(env.items()))
+    z = tmp / "run_UPLOAD.zip"
+    with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as f:
+        f.writestr("run_UPLOAD.json.encrypted", json.dumps(env, indent=2))
+    return z
+
+
+@pytest.mark.parametrize("chunk", [4, 48, 1 << 20])
+@pytest.mark.parametrize("n", [0, 1, 15, 16, 17, 1000])
+def test_decrypt_stream_matches_fernet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, n: int, chunk: int) -> None:
+    monkeypatch.setattr(hal, "CHUNK", chunk)
+    text = bytes(i % 251 for i in range(n))
+    assert b"".join(hal.decrypt_stream(_archive(tmp_path, text, salt_first=n % 2 == 0))) == text
+
+
+def test_tampered_archive_is_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    z = _archive(tmp_path, json.dumps(_run()).encode())
+    monkeypatch.setattr(hal, "HAL_PASSWORD", b"wrong")
+    with pytest.raises(ValueError, match="bad signature"):
+        list(hal.archive_units(z, tmp_path / "scratch"))
+    assert not (tmp_path / "scratch").exists()
+
+
+@pytest.mark.parametrize("indent", [None, 2])
+@pytest.mark.parametrize("chunk", [48, 1 << 20])
+def test_archive_units_equal_the_whole_document_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, indent: int | None, chunk: int
+) -> None:
+    monkeypatch.setattr(hal, "CHUNK", chunk)
+    run = _run()
+    run["note"] = 'brackets ]}{[ and "quotes" \\ \n \u2028 é key sk-abcdefghijklmnopqrstuvwx.'
+    run["numbers"] = [1, -2.5e3, None, True, {}, [], ""]
+    run["raw_logging_results"] += [None, "text", {"weave_task_id": "t0", "x": 'a"]}'}]
+    text = json.dumps(run, indent=indent, ensure_ascii=False).encode()
+    redacted, n = hal.redact(text)
+    assert n == 1
+    got = list(hal.archive_units(_archive(tmp_path, text), tmp_path / "scratch"))
+    assert [u for u, _ in got] == hal.run_units(json.loads(redacted))
+    assert {k for _, k in got} == {1}
+    assert not (tmp_path / "scratch").exists()
+
+
+@pytest.mark.parametrize("doc", [{"raw_logging_results": None}, {"raw_logging_results": []}, {"a": 1}])
+def test_archive_without_calls_has_no_units(tmp_path: Path, doc: dict[str, Any]) -> None:
+    assert list(hal.archive_units(_archive(tmp_path, json.dumps(doc).encode()), tmp_path / "s")) == []
+
+
+def test_redact_stream_matches_redact_at_every_cut() -> None:
+    raw = (
+        b'{"a": "key sk-abcdefghijklmnopqrstuvwx end", "c": "task-abcdefghijklmnopqrstuvwx", "d": "hf_'
+        + b"a" * 40
+        + b'"}'
+    )
+    want = hal.redact(raw)
+    for k in range(len(raw) + 1):
+        out = io.BytesIO()
+        n = hal.redact_stream([raw[:k], raw[k:]], out)
+        assert (out.getvalue(), n) == want

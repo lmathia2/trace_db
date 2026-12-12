@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
+import mmap
 import re
 import zipfile
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -23,30 +26,86 @@ HAL_PASSWORD = b"hal1234"  # published by HAL for researchers; see module docstr
 PBKDF2_ITERATIONS = 480_000
 
 
-def _fernet(salt: bytes) -> Any:
-    from cryptography.fernet import Fernet
-    from cryptography.hazmat.primitives import hashes
-    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-
-    kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=PBKDF2_ITERATIONS)
-    return Fernet(base64.urlsafe_b64encode(kdf.derive(HAL_PASSWORD)))
+def _key(salt: bytes) -> bytes:
+    """32 bytes: HMAC-SHA256 signing key, then AES-128 key (the Fernet spec's layout)."""
+    return hashlib.pbkdf2_hmac("sha256", HAL_PASSWORD, salt, PBKDF2_ITERATIONS, 32)
 
 
-def decrypt_bytes(envelope: dict[str, str]) -> bytes:
-    salt = base64.b64decode(envelope["salt"])
-    token = base64.b64decode(envelope["encrypted_data"])
-    out: bytes = _fernet(salt).decrypt(token)
-    return out
+CHUNK = 12 << 20  # a multiple of 4 (base64) and of 16 (AES blocks)
+_VALUE = re.compile(rb'"(encrypted_data|salt)"\s*:\s*"')
 
 
-def read_archive(path: Path) -> tuple[str, bytes]:
-    """(inner file name, decrypted bytes) for one HAL ``_UPLOAD.zip``."""
+def _envelope(z: zipfile.ZipFile, name: str) -> Iterator[tuple[str, bytes]]:
+    """(field, base64 chunk) pairs of the two-field JSON envelope, read as a stream."""
+    with z.open(name) as fh:
+        buf, field = b"", None
+        while True:
+            more = fh.read(CHUNK)
+            buf += more
+            while True:
+                if field is None:
+                    m = _VALUE.search(buf)
+                    if m is None:
+                        break
+                    field, buf = m.group(1).decode(), buf[m.end() :]
+                end = buf.find(b'"')
+                if end < 0:
+                    yield field, buf
+                    buf = b""
+                    break
+                yield field, buf[:end]
+                field, buf = None, buf[end + 1 :]
+            if not more:
+                return
+
+
+def _b64(chunks: Iterable[bytes], altchars: bytes | None = None) -> Iterator[bytes]:
+    buf = b""
+    for c in chunks:
+        buf += c
+        n = len(buf) // 4 * 4
+        yield base64.b64decode(buf[:n], altchars, validate=True)
+        buf = buf[n:]
+    if buf:
+        raise ValueError("truncated base64")
+
+
+def decrypt_stream(path: Path) -> Iterator[bytes]:
+    """Plaintext chunks of one HAL ``_UPLOAD.zip``. The signature is checked after the last chunk:
+    a consumer must not use the text before the iterator ends without an error."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
     with zipfile.ZipFile(path) as z:
         names = [n for n in z.namelist() if n.endswith(".encrypted")]
         if len(names) != 1:
             raise ValueError(f"{path.name}: expected one .encrypted entry, got {len(names)}")
-        envelope = json.loads(z.read(names[0]))
-    return names[0], decrypt_bytes(envelope)
+        # the salt may follow the data, so it needs its own pass
+        key = _key(base64.b64decode(b"".join(c for f, c in _envelope(z, names[0]) if f == "salt")))
+        token = _b64(_b64(c for f, c in _envelope(z, names[0]) if f == "encrypted_data"), b"-_")
+        mac = hmac.new(key[:16], digestmod="sha256")
+        dec, buf, held = None, b"", b""
+        for c in token:
+            buf += c
+            if dec is None:
+                if len(buf) < 25:
+                    continue
+                if buf[0] != 0x80:
+                    raise ValueError("not a Fernet token")
+                mac.update(buf[:25])  # version, timestamp, IV
+                dec = Cipher(algorithms.AES(key[16:]), modes.CBC(buf[9:25])).decryptor()
+                buf = buf[25:]
+            n = max(0, len(buf) - 32) // 16 * 16  # the last 32 bytes are the signature
+            mac.update(buf[:n])
+            out = held + dec.update(buf[:n])
+            out, held = out[:-16], out[-16:]  # the last block carries the padding
+            buf = buf[n:]
+            if out:
+                yield out
+        if dec is None or len(buf) != 32 or not hmac.compare_digest(mac.digest(), buf) or len(held) != 16:
+            raise ValueError(f"{path.name}: bad signature")
+        if not 1 <= held[-1] <= 16 or held[-held[-1] :] != held[-1:] * held[-1]:
+            raise ValueError(f"{path.name}: bad padding")
+        yield held[: -held[-1]]
 
 
 # --- secrets ---------------------------------------------------------------------------------
@@ -67,6 +126,115 @@ def redact(raw: bytes) -> tuple[bytes, int]:
         return m.group(0)[:3] + b"[REDACTED]"
 
     return KEYLIKE.sub(sub, raw), n
+
+
+_TOKEN_CHARS = rb"A-Za-z0-9_\-"
+_LAST_BREAK = re.compile(rb"[^" + _TOKEN_CHARS + rb"](?=[" + _TOKEN_CHARS + rb"]*\Z)")
+
+
+def redact_stream(chunks: Iterable[bytes], out: Any) -> int:
+    """``redact`` over a stream, written to ``out``: cuts only where no key can span the cut."""
+    n, buf = 0, b""
+    for c in chunks:
+        buf += c
+        tail = len(buf) - 4096  # look for the cut near the end first
+        m = _LAST_BREAK.search(buf, max(0, tail)) or _LAST_BREAK.search(buf)
+        if m is None:
+            continue
+        done, k = redact(buf[: m.end()])
+        out.write(done)
+        n, buf = n + k, buf[m.end() :]
+    done, k = redact(buf)
+    out.write(done)
+    return n + k
+
+
+# --- JSON spans ------------------------------------------------------------------------------
+
+# Possessive repeats: no backtracking state, so a 100 MB string costs no extra memory.
+_STR = rb'"[^"\\]*+(?:\\.[^"\\]*+)*+"'
+_STRING = re.compile(_STR, re.S)
+_NEST = re.compile(_STR + rb"|[{}\[\]]", re.S)
+_SCALAR = re.compile(rb"[^\s,\]}]+")
+_WS = re.compile(rb"\s*")
+
+
+def _skip(b: Any, i: int) -> int:
+    m = _WS.match(b, i)
+    assert m is not None
+    return m.end()
+
+
+def _value_end(b: Any, i: int) -> int:
+    """End offset of the JSON value starting at ``i``."""
+    c = b[i : i + 1]
+    if c in (b"{", b"["):
+        depth = 0
+        for m in _NEST.finditer(b, i):
+            t = b[m.start()]
+            if t in b"{[":
+                depth += 1
+            elif t in b"}]":
+                depth -= 1
+                if depth == 0:
+                    return m.end()
+        raise ValueError("unterminated JSON value")
+    v = (_STRING if c == b'"' else _SCALAR).match(b, i)
+    if v is None:
+        raise ValueError(f"bad JSON at byte {i}")
+    return v.end()
+
+
+def _items(b: Any, i: int) -> Iterator[tuple[int, int]]:
+    """Spans of the elements of the array at ``i``, or of its keys and values for an object."""
+    close = b"]" if b[i : i + 1] == b"[" else b"}"
+    i = _skip(b, i + 1)
+    while b[i : i + 1] != close:
+        end = _value_end(b, i)
+        yield i, end
+        i = _skip(b, end)
+        if b[i : i + 1] in (b",", b":"):
+            i = _skip(b, i + 1)
+        elif b[i : i + 1] != close:
+            raise ValueError(f"bad JSON at byte {i}")
+
+
+def archive_units(path: Path, scratch: Path) -> Iterator[tuple[dict[str, Any], int]]:
+    """(unit, redactions in the run) for one archive, holding one task in memory at a time.
+
+    The decrypted, redacted text goes to ``scratch`` (removed at once; the mapping keeps it
+    readable), so memory follows the largest task, not the run: runs reach 10 GB."""
+    with open(scratch, "w+b") as fh:
+        try:
+            nred = redact_stream(decrypt_stream(path), fh)
+            fh.flush()
+            text = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+        finally:
+            scratch.unlink()
+        with text:
+            start = _skip(text, 0)
+            if text[start : start + 1] != b"{":
+                raise ValueError(f"{path.name}: the run is not a JSON object")
+            spans = iter(_items(text, start))
+            doc: dict[str, Any] = {}
+            logs: list[tuple[int, int]] | None = None
+            for (a, b), (c, d) in zip(spans, spans, strict=True):
+                k = json.loads(text[a:b])
+                if k == "raw_logging_results" and text[c : c + 1] == b"[":
+                    logs = list(_items(text, c))
+                    doc[k] = []
+                else:
+                    doc[k] = json.loads(text[c:d])
+            if logs is None:
+                for u in run_units(doc):
+                    yield u, nred
+                return
+            by_task: dict[str, list[int]] = {}
+            for i, (a, b) in enumerate(logs):
+                by_task.setdefault(_task_of(json.loads(text[a:b])), []).append(i)
+            for t in sorted(by_task):
+                calls = [[i, json.loads(text[slice(*logs[i])])] for i in by_task[t]]
+                yield _unit(doc, t, calls), nred
 
 
 # --- run document -> units -------------------------------------------------------------------
@@ -92,26 +260,30 @@ def run_units(doc: dict[str, Any]) -> list[dict[str, Any]]:
 
     The header is the run document without its two per-task maps (identical in every unit of a
     run); the run is rebuilt from its units by merging calls on log_index and evals by task."""
-    logs = doc.get("raw_logging_results") or []
-    evals = doc.get("raw_eval_results") or {}
-    header = {k: v for k, v in doc.items() if k not in ("raw_logging_results", "raw_eval_results")}
-    results = doc.get("results") or {}
-    ok = set(results.get("successful_tasks") or [])
-    bad = set(results.get("failed_tasks") or [])
     by_task: dict[str, list[list[Any]]] = {}
-    for i, rec in enumerate(logs):
-        r = rec if isinstance(rec, dict) else {}
-        attrs = r.get("attributes")
-        attrs = attrs if isinstance(attrs, dict) else {}
-        t = str(attrs.get("weave_task_id") or r.get("weave_task_id") or "")
-        by_task.setdefault(t, []).append([i, rec])
-    units = []
-    for t in sorted(by_task):
-        outcome = "success" if t in ok else "failure" if t in bad else "unknown"
-        u = {"run": header, "task_id": t, "eval": evals.get(t) if isinstance(evals, dict) else None,
-             "outcome": outcome, "calls": by_task[t]}  # fmt: skip
-        units.append(u)
-    return units
+    for i, rec in enumerate(doc.get("raw_logging_results") or []):
+        by_task.setdefault(_task_of(rec), []).append([i, rec])
+    return [_unit(doc, t, by_task[t]) for t in sorted(by_task)]
+
+
+def _task_of(rec: Any) -> str:
+    r = rec if isinstance(rec, dict) else {}
+    attrs = r.get("attributes")
+    attrs = attrs if isinstance(attrs, dict) else {}
+    return str(attrs.get("weave_task_id") or r.get("weave_task_id") or "")
+
+
+def _unit(doc: dict[str, Any], task: str, calls: list[list[Any]]) -> dict[str, Any]:
+    evals = doc.get("raw_eval_results") or {}
+    results = doc.get("results") or {}
+    ok, bad = set(results.get("successful_tasks") or []), set(results.get("failed_tasks") or [])
+    return {
+        "run": {k: v for k, v in doc.items() if k not in ("raw_logging_results", "raw_eval_results")},
+        "task_id": task,
+        "eval": evals.get(task) if isinstance(evals, dict) else None,
+        "outcome": "success" if task in ok else "failure" if task in bad else "unknown",
+        "calls": calls,
+    }
 
 
 # --- unit -> OTLP ----------------------------------------------------------------------------

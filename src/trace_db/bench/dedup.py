@@ -42,6 +42,7 @@ from typing import Any
 from trace_db.bench import guarded
 from trace_db.bench.memory import GB
 from trace_db.bench.pool import POOL
+from trace_db.otlp import text_bytes
 
 NUM_PERM = 64
 BANDS, ROWS = 16, 4  # LSH: candidate pairs above ~0.5 Jaccard; verified at NEAR
@@ -125,10 +126,7 @@ def minhash(lines: set[str]) -> list[int]:
         return []
     xs, ms = _seeds()
     h = np.fromiter(
-        (
-            int.from_bytes(hashlib.blake2b(x.encode("utf-8", "surrogateescape"), digest_size=8).digest(), "little")
-            for x in lines
-        ),
+        (int.from_bytes(hashlib.blake2b(text_bytes(x), digest_size=8).digest(), "little") for x in lines),
         dtype=np.uint64,
         count=len(lines),
     )
@@ -139,7 +137,7 @@ def minhash(lines: set[str]) -> list[int]:
 
 
 def lines_sha(lines: set[str]) -> str:
-    return hashlib.sha256("\n".join(sorted(lines)).encode("utf-8", "surrogateescape")).hexdigest()
+    return hashlib.sha256(text_bytes("\n".join(sorted(lines)))).hexdigest()
 
 
 def sig_task(idx_path: Path, pool: Path = POOL) -> int:

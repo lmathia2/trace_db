@@ -30,7 +30,7 @@ import zstandard
 
 from trace_db.bench import guarded, paths
 from trace_db.bench.memory import GB
-from trace_db.otlp import attrs_index, canonical_bytes, from_any, iter_spans, unix_nano_to_day
+from trace_db.otlp import attrs_index, canonical_bytes, from_any, iter_spans, text_bytes, unix_nano_to_day
 
 POOL = paths.SHARED / "corpus" / "v3-pool"
 RAW_HF = paths.SHARED / "raw" / "hf"
@@ -39,7 +39,6 @@ TASK_BYTES = 256 * 1024 * 1024
 TASK_FILES = 2000
 SPLIT_BYTES = 2 * TASK_BYTES  # larger one-trajectory-per-line files convert in parallel parts
 SPECIAL = {"Exgentic/traces-v2": "exgentic", "agent-evals/hal_traces": "hal"}  # own adapters
-HAL_MAX_ZIP = 2 * 1024**3  # a Fernet token decrypts whole in memory; larger runs are skipped (coverage)
 
 
 def _sha(b: bytes) -> str:
@@ -146,16 +145,6 @@ def _write_blobs(pool: Path, blobs: dict[str, bytes]) -> None:
         os.replace(tmp, p)
 
 
-def _hal_units(p: Path) -> Any:
-    from trace_db.bench.sources import hal
-
-    raw, nred = hal.redact(hal.read_archive(p)[1])
-    doc = json.loads(raw)
-    del raw
-    for i, u in enumerate(hal.run_units(doc)):
-        yield "hal", i, (u, nred)
-
-
 def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
     from trace_db.bench.sources import exgentic, hal, sessions, tracelab
     from trace_db.bench.sources import trajectories as tj
@@ -168,7 +157,6 @@ def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
     shard_rel = f"shards/{task['id']}.jsonl.zst"
     shard_tmp = pool / (shard_rel + ".tmp")
     index, coverage = [], []
-    offset = 0
     totals: Counter[str] = Counter()
     root = (RAW_URL if task.get("root") == "url" else RAW_HF) / task["dir"]
     part = Part(**task["part"]) if "part" in task else None
@@ -177,84 +165,86 @@ def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
         for stored, orig, size in task["files"]:
             cov: Counter[str] = Counter()
             try:
-                if special == "hal" and size > HAL_MAX_ZIP:
-                    cov["skipped_too_large"] += 1
-                    units: Any = iter(())
-                elif special == "hal":
-                    units = _hal_units(root / stored)
+                if special == "hal":
+                    scratch = shard_tmp.with_suffix(".plain.tmp")
+                    units: Any = (("hal", i, x) for i, x in enumerate(hal.archive_units(root / stored, scratch)))
                 elif special == "tracelab":
                     units = (("tracelab", i, u) for i, u in tracelab.iter_sessions(root / stored))
                 else:
                     units = iter_units(root / stored, name=orig.rsplit("/", 1)[-1], part=part)
                 for kind, i, payload in units:
                     cov["units"] += 1
-                    src = {"repo": task["repo"], "revision": task["revision"], "path": orig, "unit": str(i)}
-                    blobs: dict[str, bytes] = {}
-                    if kind == "tracelab":
-                        doc = tracelab.unit_to_otlp(payload, source=src)
-                        rt_ok = tracelab.otlp_to_unit(doc) == payload
-                        fmt = "tracelab"
-                        digest = _sha("\n".join(x[1] for x in payload["lines"]).encode("utf-8", "surrogateescape"))
-                    elif kind == "hal":
-                        unit, nred = payload
-                        doc = hal.unit_to_otlp(unit, source=src, redactions=nred)
-                        rt_ok = hal.otlp_to_unit(doc) == unit
-                        fmt, digest = "hal", _sha(tj._dumps(unit).encode("utf-8", "surrogateescape"))
-                        cov["redacted_secrets"] += nred if i == 0 else 0
-                    elif special == "exgentic" and kind == "trajectory":
-                        doc = exgentic.row_to_otlp(payload)
-                        rt_ok = not exgentic.source_diff(payload, doc)
-                        fmt, digest = "exgentic", _sha(str(payload.get("session_id")).encode())
-                    elif kind == "session":
-                        doc = sessions.session_to_otlp(payload, source=src)
-                        rt_ok = sessions.otlp_to_lines(doc) == payload
-                        fmt = "session"
-                        digest = _sha("\n".join(payload).encode("utf-8", "surrogateescape"))
-                    else:
-                        unit = tj.externalize_bytes(payload, blobs)
-                        maybe = tj.unit_to_otlp(unit, source=src, fmt="trajectory")
-                        if maybe is None:
-                            cov["no_steps"] += 1
+                    try:
+                        src = {"repo": task["repo"], "revision": task["revision"], "path": orig, "unit": str(i)}
+                        blobs: dict[str, bytes] = {}
+                        if kind == "tracelab":
+                            doc = tracelab.unit_to_otlp(payload, source=src)
+                            rt_ok = tracelab.otlp_to_unit(doc) == payload
+                            fmt = "tracelab"
+                            digest = _sha(text_bytes("\n".join(x[1] for x in payload["lines"])))
+                        elif kind == "hal":
+                            unit, nred = payload
+                            doc = hal.unit_to_otlp(unit, source=src, redactions=nred)
+                            rt_ok = hal.otlp_to_unit(doc) == unit
+                            fmt, digest = "hal", _sha(text_bytes(tj._dumps(unit)))
+                            cov["redacted_secrets"] += nred if i == 0 else 0
+                        elif special == "exgentic" and kind == "trajectory":
+                            doc = exgentic.row_to_otlp(payload)
+                            rt_ok = not exgentic.source_diff(payload, doc)
+                            fmt, digest = "exgentic", _sha(str(payload.get("session_id")).encode())
+                        elif kind == "session":
+                            doc = sessions.session_to_otlp(payload, source=src)
+                            rt_ok = sessions.otlp_to_lines(doc) == payload
+                            fmt = "session"
+                            digest = _sha(text_bytes("\n".join(payload)))
+                        else:
+                            unit = tj.externalize_bytes(payload, blobs)
+                            maybe = tj.unit_to_otlp(unit, source=src, fmt="trajectory")
+                            if maybe is None:
+                                cov["no_steps"] += 1
+                                continue
+                            doc = maybe
+                            rt_ok = tj.otlp_to_unit(doc) == unit
+                            fmt = "trajectory"
+                            digest = _sha(text_bytes(tj._dumps(unit)))
+                        n_spans, calls, usage, start = _calls(doc)
+                        if calls == 0:
+                            cov["no_calls"] += 1
                             continue
-                        doc = maybe
-                        rt_ok = tj.otlp_to_unit(doc) == unit
-                        fmt = "trajectory"
-                        digest = _sha(tj._dumps(unit).encode("utf-8", "surrogateescape"))
-                    n_spans, calls, usage, start = _calls(doc)
-                    if calls == 0:
-                        cov["no_calls"] += 1
-                        continue
-                    data = canonical_bytes(doc, already_canonical=True)
-                    frame = cctx.compress(data + b"\n")
-                    out.write(frame)
-                    _write_blobs(pool, blobs)
-                    trace_id = next(s["traceId"] for _r, _c, s in iter_spans(doc))
-                    index.append(
-                        {
-                            "trace_id": trace_id,
-                            "repo": task["repo"],
-                            "path": orig,
-                            "unit": i,
-                            "format": fmt,
-                            "harness": _harness(doc),
-                            "n_spans": n_spans,
-                            "calls": calls,
-                            "calls_usage": usage,
-                            "start_ns": start,
-                            "day": unix_nano_to_day(start),
-                            "canonical_bytes": len(data),
-                            "sha256": _sha(data),
-                            "source_digest": digest,
-                            "blobs": sorted(blobs),
-                            "rt_ok": rt_ok,
-                            "file": shard_rel,
-                            "offset": offset,
-                            "length": len(frame),
-                        }
-                    )
-                    offset += len(frame)
-                    cov["converted"] += 1
-                    cov["rt_fail"] += not rt_ok
+                        data = canonical_bytes(doc, already_canonical=True)
+                        frame = cctx.compress(data + b"\n")
+                        offset = out.tell()
+                        out.write(frame)
+                        _write_blobs(pool, blobs)
+                        trace_id = next(s["traceId"] for _r, _c, s in iter_spans(doc))
+                        index.append(
+                            {
+                                "trace_id": trace_id,
+                                "repo": task["repo"],
+                                "path": orig,
+                                "unit": i,
+                                "format": fmt,
+                                "harness": _harness(doc),
+                                "n_spans": n_spans,
+                                "calls": calls,
+                                "calls_usage": usage,
+                                "start_ns": start,
+                                "day": unix_nano_to_day(start),
+                                "canonical_bytes": len(data),
+                                "sha256": _sha(data),
+                                "source_digest": digest,
+                                "blobs": sorted(blobs),
+                                "rt_ok": rt_ok,
+                                "file": shard_rel,
+                                "offset": offset,
+                                "length": len(frame),
+                            }
+                        )
+                        cov["converted"] += 1
+                        cov["rt_fail"] += not rt_ok
+                    except Exception as e:  # noqa: BLE001 - a bad unit costs only itself; recorded
+                        cov["error"] += 1
+                        cov[f"error:{type(e).__name__}"] += 1
             except Exception as e:  # noqa: BLE001 - a bad file must not stop the build; recorded
                 cov["error"] += 1
                 cov[f"error:{type(e).__name__}"] += 1
@@ -279,7 +269,7 @@ def _peak(task: dict[str, Any], stored: str, name: str, size: int) -> int:
     if task.get("root") == "url":
         kind = "tracelab"
     elif SPECIAL.get(task["repo"]) == "hal":
-        return 0 if size > HAL_MAX_ZIP else PEAK_FACTOR["hal"] * size  # larger ones are skipped unread
+        return PEAK_FACTOR["hal"] * size
     else:
         kind = "parquet" if name.lower().endswith(".parquet") else "text"
     p = (RAW_URL if task.get("root") == "url" else RAW_HF) / task["dir"] / stored
