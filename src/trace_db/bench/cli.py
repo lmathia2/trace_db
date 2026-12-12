@@ -73,11 +73,15 @@ def main(argv: list[str] | None = None) -> None:
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("fetch", help="download the pinned Exgentic traces-v2 shards (needs network)")
     po = sub.add_parser("pool", help="convert every downloaded source into the v3 pool (resumable)")
-    po.add_argument("--workers", type=int, default=12)
+    po.add_argument("--workers", type=int, default=8, help="most processes at once; memory may allow fewer")
+    po.add_argument("--max-gb", type=float, default=16.0, help="hard memory limit for the whole build")
+    po.add_argument("--min-free-gb", type=float, default=8.0, help="stop if the system has less free memory")
+    po.add_argument("--limit", type=int, help="convert only the first N remaining tasks")
     po.add_argument("--only", help="substring of repo names to restrict to")
     po.add_argument("--exclude", help="substring of repo names to leave out")
     dd = sub.add_parser("dedup", help="label cross-repo duplicate runs in the v3 pool (resumable)")
-    dd.add_argument("--workers", type=int, default=12)
+    dd.add_argument("--workers", type=int, default=8)
+    dd.add_argument("--max-gb", type=float, default=16.0, help="hard memory limit for the signature step")
     c3 = sub.add_parser("corpus-v3", help="sample a v3 tier from the deduplicated pool (v3-dev|v3-s10k|v3-s100k)")
     c3.add_argument("--tier", default="v3-dev")
     c3.add_argument("--seed", type=int, default=0)
@@ -146,13 +150,22 @@ def main(argv: list[str] | None = None) -> None:
     elif args.cmd == "pool":
         from trace_db.bench.pool import build as build_pool
 
-        print(build_pool(workers=args.workers, only=args.only, exclude=args.exclude))
+        print(
+            build_pool(
+                workers=args.workers,
+                only=args.only,
+                exclude=args.exclude,
+                max_gb=args.max_gb,
+                min_free_gb=args.min_free_gb,
+                limit=args.limit,
+            )
+        )
     elif args.cmd == "dedup":
         import json as _json
 
         from trace_db.bench import dedup
 
-        print(_json.dumps(dedup.run(workers=args.workers), indent=1)[:4000])
+        print(_json.dumps(dedup.run(workers=args.workers, max_gb=args.max_gb), indent=1)[:4000])
     elif args.cmd == "corpus-v3":
         from trace_db.bench import corpus_v3
 

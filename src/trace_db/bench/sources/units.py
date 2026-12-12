@@ -14,6 +14,7 @@ from __future__ import annotations
 import gzip
 import json
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,59 @@ def _open_text(p: Path, name: str) -> Any:
     return open(p, encoding="utf-8", errors="surrogateescape", newline="")
 
 
+@dataclass(frozen=True)
+class Part:
+    """A run of whole lines of one JSONL file; parts of a file convert independently."""
+
+    start: int  # byte range [start, end)
+    end: int
+    first_line: int
+    longest: int  # bytes of the longest line
+
+
+def _lines(p: Path, name: str, part: Part | None = None) -> Iterator[str]:
+    """The lines of a JSONL file (or of one part) one at a time, split on LF only and without it."""
+    with gzip.open(p, "rb") if name.endswith(".gz") else open(p, "rb") as fh:
+        pos, end = (part.start, part.end) if part else (0, None)
+        fh.seek(pos)
+        for raw in fh:
+            if end is not None and pos >= end:
+                return
+            pos += len(raw)
+            yield raw.removesuffix(b"\n").decode("utf-8", "surrogateescape")
+
+
+def one_trajectory_per_line(p: Path, name: str) -> bool:
+    """Decided on the first 50 lines (not a session log) and the first 20 that parse."""
+    sample: list[bool] = []
+    for i, x in enumerate(_lines(p, name.lower())):  # keeps no record: single lines reach 400 MB
+        if i >= 50 and len(sample) >= 20:
+            break
+        v = _parse(x)
+        if i < 50 and isinstance(v, dict) and detect([v]) != "generic":
+            return False
+        if v is not None and len(sample) < 20:
+            sample.append(_is_whole_traj(v))
+    return sum(sample) * 2 > len(sample)
+
+
+def split_lines(p: Path, part_bytes: int) -> list[Part]:
+    """Cut a JSONL file into parts of at least ``part_bytes`` at line ends (the last may be smaller)."""
+    parts: list[Part] = []
+    start = pos = first = n = longest = 0
+    with open(p, "rb") as fh:
+        for raw in fh:
+            pos += len(raw)
+            n += 1
+            longest = max(longest, len(raw))
+            if pos - start >= part_bytes:
+                parts.append(Part(start, pos, first, longest))
+                start, first, longest = pos, n, 0
+    if pos > start:
+        parts.append(Part(start, pos, first, longest))
+    return parts
+
+
 def _parse(line: str) -> Any:
     try:
         return json.loads(line)
@@ -47,10 +101,11 @@ def _is_whole_traj(v: Any) -> bool:
     return f is not None and bool(f[0]) and len(f[1]) >= 2
 
 
-def iter_units(p: Path, name: str | None = None) -> Iterator[tuple[str, int, Any]]:
+def iter_units(p: Path, name: str | None = None, part: Part | None = None) -> Iterator[tuple[str, int, Any]]:
     """Yield (kind, unit_index, payload): kind 'session' -> list[str] lines; 'trajectory' -> JSON value.
 
-    ``name``: the file's name in the source repo when stored under another name (case aliases)."""
+    ``name``: the file's name in the source repo when stored under another name (case aliases).
+    ``part``: only these lines, for a file with one trajectory per line (indexes stay file-wide)."""
     name = (name or p.name).lower()
     if name.endswith(".parquet"):
         import pyarrow.parquet as pq
@@ -63,6 +118,13 @@ def iter_units(p: Path, name: str | None = None) -> Iterator[tuple[str, int, Any
                 i += 1
         return
     if name.endswith((".jsonl", ".jsonl.gz")):
+        if part is not None or one_trajectory_per_line(p, name):
+            # one record in memory at a time: these files can be larger than memory
+            for i, x in enumerate(_lines(p, name, part), part.first_line if part else 0):
+                v = _parse(x)
+                if v is not None:
+                    yield "trajectory", i, v
+            return
         with _open_text(p, name) as fh:
             text = fh.read()
         lines = text.split("\n")
@@ -76,12 +138,6 @@ def iter_units(p: Path, name: str | None = None) -> Iterator[tuple[str, int, Any
         parsed = [_parse(x) for x in lines]
         good = [x for x in parsed if x is not None]
         if not good:
-            return
-        sample = good[:20]
-        if sum(_is_whole_traj(x) for x in sample) * 2 > len(sample):
-            for i, x in enumerate(parsed):
-                if x is not None:
-                    yield "trajectory", i, x
             return
         if len(good) == len(lines):
             yield "trajectory", 0, parsed  # the lines are the steps

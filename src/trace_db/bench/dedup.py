@@ -36,10 +36,11 @@ import json
 import re
 import time
 from collections import Counter, defaultdict
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+from trace_db.bench import guarded
+from trace_db.bench.memory import GB
 from trace_db.bench.pool import POOL
 
 NUM_PERM = 64
@@ -180,18 +181,40 @@ def sig_task(idx_path: Path, pool: Path = POOL) -> int:
     return len(rows)
 
 
-def signatures(workers: int = 12, pool: Path = POOL) -> int:
+SIG_FACTOR = 6  # peak memory / canonical bytes of the largest trace (bytes + parsed JSON + output lines)
+
+
+def _sig_estimate(idx_path: Path) -> int:
+    largest = 0
+    with open(idx_path) as fh:
+        for x in fh:
+            largest = max(largest, json.loads(x)["canonical_bytes"])
+    return 150 * 1024**2 + SIG_FACTOR * largest
+
+
+def _sig_run(a: tuple[str, str]) -> int:
+    return sig_task(Path(a[0]), Path(a[1]))
+
+
+def signatures(workers: int = 8, pool: Path = POOL, max_gb: float = 16.0) -> int:
     (pool / "dedup" / "sig").mkdir(parents=True, exist_ok=True)
     idx = sorted((pool / "index").glob("*.jsonl"))
     todo = [p for p in idx if not (pool / "dedup" / "sig" / (p.stem + ".parquet")).exists()]
     print(f"dedup signatures: {len(idx)} tasks, {len(todo)} to do", flush=True)
     n, t0 = 0, time.time()
-    with ProcessPoolExecutor(max_workers=workers) as ex:
-        futs = {ex.submit(sig_task, p, pool): p for p in todo}
-        for i, f in enumerate(as_completed(futs), 1):
-            n += f.result()
+    jobs = [guarded.Job(p.stem, (str(p), str(pool)), _sig_estimate(p)) for p in todo]
+    failed = []
+    limits = guarded.Limits(budget=int(max_gb * GB), workers=workers)
+    with guarded.exclusive(pool / ".build.lock"):  # never alongside a pool build
+        for i, r in enumerate(guarded.run(_sig_run, jobs, limits), 1):
+            if r.status == "ok":
+                n += r.value
+            else:
+                failed.append(f"{r.id}: {r.status} {r.value or ''} (peak {r.peak / GB:.1f} GB)")
             if i % 50 == 0 or i == len(todo):
                 print(f"[{i}/{len(todo)}] {(time.time() - t0) / 60:.1f} min; {n} traces", flush=True)
+    if failed:  # clustering without them would silently miss duplicates
+        raise RuntimeError("dedup signatures failed for " + "; ".join(failed[:5]))
     return n
 
 
@@ -334,6 +357,6 @@ def cluster(pool: Path = POOL) -> dict[str, Any]:
     return summary
 
 
-def run(workers: int = 12, pool: Path = POOL) -> dict[str, Any]:
-    signatures(workers, pool)
+def run(workers: int = 8, pool: Path = POOL, max_gb: float = 16.0) -> dict[str, Any]:
+    signatures(workers, pool, max_gb)
     return cluster(pool)

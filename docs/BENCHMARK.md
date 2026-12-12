@@ -177,6 +177,25 @@ tagged `<stamp>_<experiment>`.
 To add a candidate, implement `trace_db.bench.adapters.base.Adapter` and register it in
 `adapters/__init__.py`.
 
+### Building the v3 pool under a memory limit
+
+`trace-bench pool` and the signature step of `trace-bench dedup` keep all their processes
+together under `--max-gb` (default 16). On 2026-12-11 two builds with a fixed count of 12-14
+workers exhausted a 64 GB machine (kernel panic: watchdog timeout, compressor segments 100%).
+
+- **Map:** each task (a file batch, or a ~256 MB run of lines of a large JSONL file) converts in
+  its own process. **Reduce:** none needed; the per-task index files add up.
+- A task starts only when its estimated peak fits. Tasks above a quarter of the limit run one at
+  a time. If the total nears the limit, the worst overrunner is killed and retried.
+- The build stops if the system has under `--min-free-gb` (default 8) or swap grows by 1 GB.
+  Rerun it to resume. A lock refuses a second build on the same pool.
+- `memory.jsonl` logs the estimate and measured peak per task; `deferred.json` lists tasks that
+  did not finish. They stay "to do".
+
+Estimates (peak / uncompressed bytes of the largest file or row group) come from 33 single-task
+runs on a Mac16,9 (M4 Max, 64 GB): text 3-14x (one session 29x), Parquet 4-7x, HAL archives
+2-5x, TraceLab 2x.
+
 ## Reference results
 
 Reference numbers are not kept in this file, because hand-copied numbers drift (they did). The

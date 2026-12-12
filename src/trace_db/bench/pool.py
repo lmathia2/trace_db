@@ -4,14 +4,15 @@ Layout under ``data/corpus/v3-pool/``::
 
     shards/<task>.jsonl.zst     one zstd frame per trace (offset/length random access)
     index/<task>.jsonl          one entry per converted trace (source, format, sizes, digests)
-    coverage/<task>.jsonl       one entry per source file (units found, converted, skipped, why)
+    coverage/<task>.jsonl       one entry per source file or part of one (units found, converted, skipped, why)
     blobs/<sha[:2]>/<sha>       binary payloads referenced as {"$blob": sha256}
     manifest.json               source pins and totals (written by ``finalize``)
 
-A task is a batch of files from one repo; a task is done when its index file exists, so an
-interrupted build resumes. Every document is checked to rebuild its source unit exactly
-(``rt_ok``); only traces with at least one model call are written (others are counted in
-coverage). Benchmark tiers are sampled from the pool into the standard corpus layout.
+A task is a batch of files from one repo, or a run of lines of one very large JSONL file. Tasks
+are independent, so the index files together are the index of the pool. A task is done when its
+index file exists, so an interrupted build resumes. Every document is checked to rebuild its
+source unit exactly (``rt_ok``); only traces with at least one model call are written (others are
+counted in coverage). Benchmark tiers are sampled from the pool into the standard corpus layout.
 """
 
 from __future__ import annotations
@@ -21,13 +22,14 @@ import json
 import os
 import time
 from collections import Counter
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 import zstandard
 
-from trace_db.bench import paths
+from trace_db.bench import guarded, paths
+from trace_db.bench.memory import GB
 from trace_db.otlp import attrs_index, canonical_bytes, from_any, iter_spans, unix_nano_to_day
 
 POOL = paths.SHARED / "corpus" / "v3-pool"
@@ -35,6 +37,7 @@ RAW_HF = paths.SHARED / "raw" / "hf"
 RAW_URL = paths.SHARED / "raw" / "url"
 TASK_BYTES = 256 * 1024 * 1024
 TASK_FILES = 2000
+SPLIT_BYTES = 2 * TASK_BYTES  # larger one-trajectory-per-line files convert in parallel parts
 SPECIAL = {"Exgentic/traces-v2": "exgentic", "agent-evals/hal_traces": "hal"}  # own adapters
 HAL_MAX_ZIP = 2 * 1024**3  # a Fernet token decrypts whole in memory; larger runs are skipped (coverage)
 
@@ -45,10 +48,11 @@ def _sha(b: bytes) -> str:
 
 def plan(pool: Path = POOL, only: str | None = None) -> list[dict[str, Any]]:
     """Deterministic task list over all fetched repos (files sorted; batched per repo)."""
-    from trace_db.bench.sources.units import is_data
+    from trace_db.bench.sources.units import is_data, one_trajectory_per_line, split_lines
 
     tasks: list[dict[str, Any]] = []
     hal_tasks: list[dict[str, Any]] = []
+    part_tasks: list[dict[str, Any]] = []
     for d in sorted(RAW_HF.iterdir()):
         meta_p = d / ".fetched.json"
         if not d.is_dir() or not meta_p.exists():
@@ -71,7 +75,15 @@ def plan(pool: Path = POOL, only: str | None = None) -> list[dict[str, Any]]:
                 continue
             if not is_data(p.name.removesuffix("".join(s for s in p.suffixes if s.startswith(".~case")))):
                 continue
-            files.append((rel, original.get(rel, rel), p.stat().st_size))
+            orig, nbytes = original.get(rel, rel), p.stat().st_size
+            if nbytes > SPLIT_BYTES and orig.lower().endswith(".jsonl") and one_trajectory_per_line(p, orig):
+                key = _sha(json.dumps([repo, [rel]]).encode())[:12]
+                for k, part in enumerate(split_lines(p, TASK_BYTES)):  # ids outside the numbering
+                    f = (rel, orig, part.end - part.start)
+                    part_tasks.append({"repo": repo, "revision": rev, "dir": d.name, "files": [f],
+                                       "part": asdict(part), "id": f"part-{key}-{k:03d}"})  # fmt: skip
+                continue
+            files.append((rel, orig, nbytes))
         batch: list[tuple[str, str, int]] = []
         size = 0
         for f in files:
@@ -96,7 +108,7 @@ def plan(pool: Path = POOL, only: str | None = None) -> list[dict[str, Any]]:
             key = _sha(json.dumps([u.name, [name]]).encode())[:12]
             url_tasks.append({"repo": u.name, "revision": f"sha256:{u.sha256}", "dir": u.name, "root": "url",
                               "files": [(name, name, u.bytes)], "id": f"url-{key}"})  # fmt: skip
-    return tasks + hal_tasks + url_tasks
+    return tasks + part_tasks + hal_tasks + url_tasks
 
 
 def _calls(doc: dict[str, Any]) -> tuple[int, int, int, int]:
@@ -147,7 +159,7 @@ def _hal_units(p: Path) -> Any:
 def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
     from trace_db.bench.sources import exgentic, hal, sessions, tracelab
     from trace_db.bench.sources import trajectories as tj
-    from trace_db.bench.sources.units import iter_units
+    from trace_db.bench.sources.units import Part, iter_units
 
     idx_p = pool / "index" / f"{task['id']}.jsonl"
     if idx_p.exists():
@@ -159,6 +171,7 @@ def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
     offset = 0
     totals: Counter[str] = Counter()
     root = (RAW_URL if task.get("root") == "url" else RAW_HF) / task["dir"]
+    part = Part(**task["part"]) if "part" in task else None
     special = "tracelab" if task.get("root") == "url" else SPECIAL.get(task["repo"])
     with open(shard_tmp, "wb") as out:
         for stored, orig, size in task["files"]:
@@ -172,7 +185,7 @@ def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
                 elif special == "tracelab":
                     units = (("tracelab", i, u) for i, u in tracelab.iter_sessions(root / stored))
                 else:
-                    units = iter_units(root / stored, name=orig.rsplit("/", 1)[-1])
+                    units = iter_units(root / stored, name=orig.rsplit("/", 1)[-1], part=part)
                 for kind, i, payload in units:
                     cov["units"] += 1
                     src = {"repo": task["repo"], "revision": task["revision"], "path": orig, "unit": str(i)}
@@ -245,7 +258,7 @@ def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
             except Exception as e:  # noqa: BLE001 - a bad file must not stop the build; recorded
                 cov["error"] += 1
                 cov[f"error:{type(e).__name__}"] += 1
-            coverage.append({"repo": task["repo"], "path": orig, "bytes": size, **cov})
+            coverage.append({"repo": task["repo"], "path": orig, "bytes": size, **task.get("part", {}), **cov})
             totals.update(cov)
     os.replace(shard_tmp, pool / shard_rel)
     (pool / "coverage" / f"{task['id']}.jsonl").write_text("".join(json.dumps(c) + "\n" for c in coverage))
@@ -255,31 +268,104 @@ def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
     return dict(totals)
 
 
-def build(workers: int = 12, pool: Path = POOL, only: str | None = None, exclude: str | None = None) -> dict[str, int]:
+# Peak process memory / uncompressed bytes of the largest file (Parquet: its largest row group),
+# measured on 33 single-task runs, 2026-12-11 (docs/BENCHMARK.md). Text ranged 3-14x with one
+# session at 29x; the guard in ``guarded.run`` covers what an estimate misses.
+PEAK_FACTOR = {"text": 11, "parquet": 7, "hal": 5, "tracelab": 2}
+BASE_BYTES = 150 * 1024 * 1024  # interpreter, pyarrow, the task's index rows
+
+
+def _peak(task: dict[str, Any], stored: str, name: str, size: int) -> int:
+    if task.get("root") == "url":
+        kind = "tracelab"
+    elif SPECIAL.get(task["repo"]) == "hal":
+        return 0 if size > HAL_MAX_ZIP else PEAK_FACTOR["hal"] * size  # larger ones are skipped unread
+    else:
+        kind = "parquet" if name.lower().endswith(".parquet") else "text"
+    p = (RAW_URL if task.get("root") == "url" else RAW_HF) / task["dir"] / stored
+    if name.lower().endswith(".gz"):
+        with open(p, "rb") as fh:  # the gzip trailer holds the uncompressed size mod 2^32
+            fh.seek(-4, os.SEEK_END)
+            size = max(size, int.from_bytes(fh.read(4), "little"))
+    elif kind == "parquet" and size > 8 * 1024 * 1024:
+        import pyarrow.parquet as pq
+
+        md = pq.ParquetFile(p).metadata
+        size = max((md.row_group(i).total_byte_size for i in range(md.num_row_groups)), default=0)
+    return PEAK_FACTOR[kind] * size
+
+
+def estimate(task: dict[str, Any]) -> int:
+    """Expected peak memory of ``run_task``: files convert one after another, so the largest counts."""
+    if "part" in task:  # one line in memory at a time
+        return BASE_BYTES + PEAK_FACTOR["text"] * int(task["part"]["longest"])
+    peak = 0
+    for stored, name, size in task["files"]:
+        try:
+            peak = max(peak, _peak(task, stored, name, size))
+        except Exception:  # noqa: BLE001 - unreadable file: run_task records the error
+            peak = max(peak, PEAK_FACTOR["text"] * size)
+    return BASE_BYTES + peak
+
+
+def _run(a: tuple[dict[str, Any], str]) -> dict[str, int]:
+    return run_task(a[0], Path(a[1]))
+
+
+def _clean_partial(pool: Path) -> None:
+    """Remove temporary files of killed tasks (only safe while holding the build lock)."""
+    for pat in ("shards/*.tmp", "index/*.tmp", "blobs/*/*.tmp*"):
+        for p in pool.glob(pat):
+            p.unlink()
+
+
+def build(
+    workers: int = 8,
+    pool: Path = POOL,
+    only: str | None = None,
+    exclude: str | None = None,
+    max_gb: float = 16.0,
+    min_free_gb: float = 8.0,
+    limit: int | None = None,
+) -> dict[str, int]:
+    """Convert every task that is not done yet, with all processes together under ``max_gb``.
+
+    Tasks that do not fit even alone are listed in ``deferred.json`` and stay "to do"; they are
+    tried again by the next build. ``LowMemory`` stops the build; a rerun resumes it."""
     for sub in ("shards", "index", "coverage", "blobs"):
         (pool / sub).mkdir(parents=True, exist_ok=True)
-    tasks = [t for t in plan(pool, only) if not (exclude and exclude in t["repo"])]
-    todo = [t for t in tasks if not (pool / "index" / f"{t['id']}.jsonl").exists()]
-    (pool / ("plan.json" if not only else f"plan-{_sha(only.encode())[:8]}.json")).write_text(
-        json.dumps({"tasks": len(tasks), "todo": len(todo)})
-    )
-    print(f"pool: {len(tasks)} tasks, {len(todo)} to do", flush=True)
-    totals: Counter[str] = Counter()
-    t0 = time.time()
-    done = 0
-    # biggest first so the long tasks do not straggle at the end
-    todo.sort(key=lambda t: -sum(f[2] for f in t["files"]))
-    with ProcessPoolExecutor(max_workers=workers) as ex:
-        futs = {ex.submit(run_task, t, pool): t for t in todo}
-        for f in as_completed(futs):
-            done += 1
-            try:
-                totals.update(f.result())
-            except Exception as e:  # noqa: BLE001
-                totals["task_crash"] += 1
-                print("task crash", futs[f]["id"], type(e).__name__, str(e)[:200], flush=True)
-            if done % 25 == 0 or done == len(todo):
-                el = time.time() - t0
-                print(f"[{done}/{len(todo)}] {el / 60:.1f} min; converted {totals['converted']} "
-                      f"rt_fail {totals['rt_fail']} errors {totals['error']}", flush=True)  # fmt: skip
-    return dict(totals)
+    with guarded.exclusive(pool / ".build.lock"):
+        _clean_partial(pool)
+        tasks = [t for t in plan(pool, only) if not (exclude and exclude in t["repo"])]
+        todo = [t for t in tasks if not (pool / "index" / f"{t['id']}.jsonl").exists()]
+        (pool / ("plan.json" if not only else f"plan-{_sha(only.encode())[:8]}.json")).write_text(
+            json.dumps({"tasks": len(tasks), "todo": len(todo)})
+        )
+        todo = todo[:limit]
+        limits = guarded.Limits(budget=int(max_gb * GB), min_free=int(min_free_gb * GB), workers=workers)
+        print(f"pool: {len(tasks)} tasks, {len(todo)} to do; memory limit {max_gb:g} GB", flush=True)
+        by_id = {t["id"]: t for t in todo}
+        jobs = [guarded.Job(t["id"], (t, str(pool)), estimate(t)) for t in todo]
+        totals: Counter[str] = Counter()
+        deferred: list[dict[str, Any]] = []
+        t0 = time.time()
+        with open(pool / "memory.jsonl", "a") as log:  # measured peaks, to check the estimates against
+            for done, r in enumerate(guarded.run(_run, jobs, limits), 1):
+                t = by_id[r.id]
+                rec = {"id": r.id, "repo": t["repo"], "status": r.status, "bytes": sum(f[2] for f in t["files"]),
+                       "largest": max(f[2] for f in t["files"]), "estimate": r.estimate, "peak": r.peak,
+                       "seconds": round(r.seconds, 2)}  # fmt: skip
+                log.write(json.dumps(rec) + "\n")
+                log.flush()
+                if r.status == "ok":
+                    totals.update(r.value)
+                else:
+                    totals[f"task_{r.status}"] += 1
+                    deferred.append({**rec, "detail": r.value})
+                    print(f"task {r.status}: {r.id} {t['repo']} peak {r.peak / GB:.1f} GB {r.value or ''}", flush=True)
+                if done % 25 == 0 or done == len(todo):
+                    el = time.time() - t0
+                    print(f"[{done}/{len(todo)}] {el / 60:.1f} min; converted {totals['converted']} "
+                          f"rt_fail {totals['rt_fail']} errors {totals['error']}", flush=True)  # fmt: skip
+        (pool / "deferred.json").write_text(json.dumps(deferred, indent=1))
+        return dict(totals)

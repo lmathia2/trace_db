@@ -53,7 +53,7 @@ def _pool(tmp: Path, units: list[tuple[str, str, Any]]) -> Path:
             tid = doc["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["traceId"]
             idx.append({"trace_id": tid, "repo": repo, "path": path, "unit": k, "format": "trajectory",
                         "calls": 6, "n_spans": 10, "source_digest": tj._dumps(unit), "file": "shards/t.jsonl.zst",
-                        "offset": off, "length": len(frame)})  # fmt: skip
+                        "offset": off, "length": len(frame), "canonical_bytes": len(canonical_bytes(doc))})  # fmt: skip
             off += len(frame)
     (tmp / "index" / "t.jsonl").write_text("".join(json.dumps(x) + "\n" for x in idx))
     return tmp
