@@ -7,7 +7,8 @@ repetition is a fresh process under the memory limit that checks every answer ag
   accounting   a new connection per query, engine caches and prefetching off: bytes read, read
                calls, files opened. One thread for point queries; scans use all threads.
   warm         one connection: one unmeasured pass, then ``trials`` timed ones. Text search and
-               cohorts read tens of GB, so they get ``SCAN_TRIALS`` timed runs and no extra pass.
+               cohorts read tens of GB, so they get ``SCAN_TRIALS`` timed runs, no extra pass, and
+               their I/O is counted in the first repetition only.
   fresh        a new connection per query; the OS page cache is not dropped, so this is not cold.
 
 Point queries are reported per stratum: one source is 74% of the pool.
@@ -32,7 +33,7 @@ SCHEMA = "trace-bench/pool-scorecard/v1"
 HEAVY = ("Q4_text_search", "Q6_cohort")  # and any query marked ``heavy`` (it reads all text)
 # One trace, known in advance: single-threaded accounting, exactly repeatable.
 POINT = ("Q1_trace_open", "Q2_call_input", "Q5_retry_chain", "Q7_reconstruct", "Q11_window", "Q14_chain")
-SCAN_TRIALS = 2
+SCAN_TRIALS = 1  # per repetition; a full-text query takes 1-4 minutes
 
 
 def _label(q: dict[str, Any]) -> str:
@@ -66,6 +67,8 @@ def _rep(a: dict[str, Any]) -> dict[str, Any]:
 
     if a["accounting"]:
         for q in queries:
+            if _heavy(q) and a["rep"]:  # their I/O is counted once
+                continue
             n = 1 if q["class"] in POINT else threads
             conn = adapter.connect(a["tier"], "accounting", n, mem)
             check(q, conn.run(q), "accounting")
@@ -169,7 +172,7 @@ def run(adapter: str = "parquet_pool", store: Path | None = None, queries: Path 
     peaks = []
     for i in range(repeats):
         payload = {"adapter": adapter, "store": str(store), "tier": tier, "queries": str(qfile), "threads": threads,
-                   "memory_gb": memory_gb, "trials": trials, "accounting": i < 2}  # fmt: skip
+                   "memory_gb": memory_gb, "trials": trials, "accounting": i < 2, "rep": i}  # fmt: skip
         job = guarded.Job(f"rep-{i + 1:02d}", payload, int(min(memory_gb + 1.5, max_gb * 0.8) * GB))
         (r,) = guarded.run(_rep, [job], limits)
         if r.status != "ok":
