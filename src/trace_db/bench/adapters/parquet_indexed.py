@@ -1,0 +1,451 @@
+"""The strong baseline: Parquet files with a run lookup, deduplicated texts and a word index, read with DuckDB.
+
+``indexed_build`` writes the store. ``catalog.json`` lists its batches; a batch is a directory that never
+changes after it was published. How queries use it:
+
+- **one run**: ``runs.parquet`` names the shard and the run number; that shard's ``steps`` are sorted by run, and
+  the texts of the run are fetched by number.
+- **cohorts and filters**: ``steps`` holds no large texts, so these are the same SQL as on the span table.
+- **text**: words of the phrase -> ``terms`` -> ``postings`` -> candidate texts, whose text is then searched. The
+  index only ever leaves out texts that cannot match, so answers equal those of a full scan.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+from collections import OrderedDict, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
+
+from trace_db.bench.adapters import parquet_pool, parquet_spans, pool_search
+from trace_db.bench.adapters.base import Mode
+from trace_db.bench.indexed_build import LONG, MAX_TERM, PAYLOAD, SEARCHED, TEXT_COLS, WORD, fold, store_dir
+from trace_db.bench.semconv import score_outcome
+
+EXGENTIC = "Exgentic/traces-v2"
+POSTING_SHARE = 0.2  # a word held by more than this share of a shard's texts is not worth reading postings for
+
+
+class Texts:
+    """Reads texts of a shard by number: only the row groups that hold them."""
+
+    def __init__(self, open_file: Any, keep: int = 2000) -> None:
+        self.open_file = open_file
+        self.files: OrderedDict[str, tuple[Any, list[int]]] = OrderedDict()
+        self.keep = keep
+        self.lock = threading.Lock()
+
+    def meta(self, path: str) -> tuple[Any, list[int]]:
+        """(footer, first text number of every row group)."""
+        with self.lock:
+            if path in self.files:
+                self.files.move_to_end(path)
+                return self.files[path]
+        md = pq.read_metadata(self.open_file(path))
+        first, pos = [], 0
+        for i in range(md.num_row_groups):
+            first.append(pos)
+            pos += md.row_group(i).num_rows
+        with self.lock:
+            self.files[path] = (md, [*first, pos])
+            while len(self.files) > self.keep:
+                self.files.popitem(last=False)
+        return self.files[path]
+
+    def groups(self, path: str, ids: pa.Array) -> list[int]:
+        import numpy as np
+
+        _md, first = self.meta(path)
+        return [int(x) for x in np.unique(np.searchsorted(np.asarray(first), ids.to_numpy(), side="right") - 1)]
+
+    def read(self, path: str, groups: list[int]) -> pa.Table:
+        md, _first = self.meta(path)
+        with self.open_file(path) as fh:
+            return pq.ParquetFile(fh, metadata=md).read_row_groups(groups, use_threads=False)
+
+
+def needles(phrase: str) -> list[tuple[str, bool, bool]]:
+    """The words of a phrase as they must occur in a text that contains it: (word, may be the end of a longer
+    word, may be the start of a longer word)."""
+    f = fold(phrase)
+    return [(m.group(), m.start() == 0, m.end() == len(f)) for m in re.finditer(WORD, f)]
+
+
+def literals(pattern: str) -> list[str]:
+    """Strings that every match of a regular expression contains. Understands plain sequences, else finds none."""
+    from re import _constants as c  # type: ignore[attr-defined]
+    from re import _parser as p  # type: ignore[attr-defined]
+
+    out, run = [], ""
+    for op, arg in p.parse(pattern):
+        if op is c.LITERAL:
+            run += chr(arg)
+            continue
+        out.append(run)
+        run = ""
+        if op is c.BRANCH or (op is c.AT and arg not in (c.AT_BEGINNING, c.AT_END)):
+            return []
+    return [x for x in [*out, run] if x]
+
+
+class IndexedConn(parquet_pool.PoolConn):
+    def __init__(self, root: Path, mode: Mode, threads: int, memory_gb: float) -> None:
+        import duckdb
+
+        self.mode, self.threads, self.answer, self.fs = mode, threads, None, None
+        self.con = duckdb.connect(config={"threads": threads, "memory_limit": f"{memory_gb}GB"})
+        self.con.execute("SET preserve_insertion_order = false")
+        self.con.execute("SET enable_progress_bar = false")
+        self.con.execute(f"SET temp_directory = '{root / '.duckdb.tmp'}'")
+        cat = json.loads((root / "catalog.json").read_text())
+        self.shards: list[str] = [f"{root}/{b['dir']}/shards/{s:05d}" for b in cat["batches"] for s in b["shards"]]
+        self.base = [0]  # number of the first shard of every batch
+        for b in cat["batches"]:
+            self.base.append(self.base[-1] + len(b["shards"]))
+        dirs = [f"{root}/{b['dir']}" for b in cat["batches"]]
+        self.texts = Texts(lambda p: open(p, "rb"))  # noqa: SIM115
+        self.pool = ThreadPoolExecutor(threads)
+        # shard numbers count through all batches
+        for view, name in (("runs", "runs"), ("traces", "by_source")):
+            parts = " UNION ALL ".join(
+                f"SELECT * REPLACE (shard + {n} AS shard), source AS repo FROM read_parquet('{d}/{name}.parquet')"
+                for d, n in zip(dirs, self.base, strict=False)
+            )
+            self.con.execute(f"CREATE VIEW {view} AS {parts}")
+        self.con.execute("CREATE TABLE shard_of (filename VARCHAR, shard INTEGER)")
+        self.con.execute("INSERT INTO shard_of SELECT unnest($1), unnest(range($2))",
+                         [[f"{s}/steps.parquet" for s in self.shards], len(self.shards)])  # fmt: skip
+        self.con.execute(f"CREATE VIEW spans AS SELECT * FROM {self.files('steps')}")
+
+    def cursor(self) -> IndexedConn:
+        c = object.__new__(IndexedConn)
+        c.__dict__.update(self.__dict__)
+        c.con, c.answer = self.con.cursor(), None
+        return c
+
+    def close(self) -> None:
+        self.pool.shutdown()
+        self.con.close()
+
+    def files(self, name: str, shards: list[int] | None = None, options: str = "") -> str:
+        some = self.shards if shards is None else [self.shards[i] for i in shards]
+        return f"read_parquet({[f'{s}/{name}.parquet' for s in some]}{options})"
+
+    # ------------------------------------------------------------------- one run
+
+    def one_run(self, sql: str, p: dict[str, Any]) -> list[tuple[Any, ...]]:
+        """Run a query of the span table on the rows of ``$trace_id`` alone."""
+        return self.run_rel(sql, p).fetchall()  # type: ignore[no-any-return]
+
+    def run_rel(self, sql: str, p: dict[str, Any]) -> Any:
+        where = self.con.execute("SELECT shard, run FROM runs WHERE trace_id = $1", [p["trace_id"]]).fetchall()
+        used = [c for c in TEXT_COLS if re.search(rf"\b{c}\b", sql)]
+        if "SELECT *" in sql and "FROM spans WHERE trace_id = $trace_id ORDER" in sql:
+            used = list(TEXT_COLS)
+        rows, texts = [], []
+        for shard, run in where:
+            t = self.con.sql(
+                f"SELECT *, {shard}::INTEGER AS shard FROM {self.files('steps', [shard])} WHERE run = {run}"
+            )
+            t = t.to_arrow_table()
+            rows.append(t)
+            if used:
+                ids = pa.chunked_array([c for x in used for c in t.column(f"{x}_id").chunks]).drop_null().unique()
+                if "list_contains($ids, span_id)" in sql:  # only these records are wanted
+                    keep = pc.is_in(t.column("span_id"), pa.array(p["ids"], t.schema.field("span_id").type))
+                    ids = t.filter(keep).column("record_id").drop_null().unique()
+                if len(ids):
+                    path = f"{self.shards[shard]}/texts.parquet"
+                    got = self.texts.read(path, self.texts.groups(path, ids.cast(pa.int32())))
+                    got = got.filter(pc.is_in(got.column("text"), ids.cast(pa.int32())))
+                    texts.append(got.append_column("shard", pa.array([shard] * got.num_rows, pa.int32())))
+        if not rows:
+            rows = [self.con.sql("SELECT *, 0::INTEGER AS shard FROM spans LIMIT 0").to_arrow_table()]
+        self.con.register("run_rows", pa.concat_tables(rows))
+        none = pa.table({"text": pa.array([], pa.int32()), "t": pa.array([], pa.large_string()),
+                         "shard": pa.array([], pa.int32())})  # fmt: skip
+        self.con.register("run_texts", pa.concat_tables(texts) if texts else none)
+        cols = ", ".join(f"x{i}.t AS {c}" if c in used else f"NULL::VARCHAR AS {c}" for i, c in enumerate(TEXT_COLS))
+        joins = " ".join(f"LEFT JOIN run_texts x{i} ON x{i}.shard = r.shard AND x{i}.text = r.{c}_id"
+                         for i, c in enumerate(TEXT_COLS) if c in used)  # fmt: skip
+        body = f"(SELECT r.* EXCLUDE (shard), {cols} FROM run_rows r {joins})"
+        sql = re.sub(r"\bFROM spans\b", f"FROM {body} AS spans", sql)
+        return self.con.sql(sql, params={k: v for k, v in p.items() if f"${k}" in sql})
+
+    def _sql(self, name: str, params: dict[str, Any]) -> list[tuple[Any, ...]]:
+        sql = parquet_pool.SQL_POOL[name]
+        if "$trace_id" in sql:
+            return self.one_run(sql, params)
+        return super()._sql(name, params)
+
+    # ------------------------------------------------------------------- text
+
+    def _terms(self, word: tuple[str, bool, bool], shards: list[int]) -> list[tuple[int, str, int]]:
+        """(shard, term, texts) of every indexed word that ``word`` may be part of."""
+        w, before, after = word
+        src = self.files("terms", shards, ", filename = true")
+        if not before and not after:
+            where = "term = $1"
+        elif not before:
+            where = "term >= $1 AND term < $1 || chr(127)"  # words are ASCII
+        else:
+            where = "contains(term, $1)" if after else "suffix(term, $1)"
+        if len(w) > MAX_TERM:
+            where = f"term = '{LONG}' AND $1 <> ''"
+        elif before or after:
+            where = f"({where}) OR term = '{LONG}'"
+        pos = {f"{self.shards[s]}/terms.parquet": s for s in shards}
+        got = self.con.execute(f"SELECT filename, term, texts FROM {src} WHERE {where}", [w]).fetchall()
+        return [(pos[f], t, n) for f, t, n in got]
+
+    def candidates(self, phrase: str, shards: list[int]) -> dict[int, pa.Array | None]:
+        """Shard -> numbers of the texts that may contain ``phrase``; None means all of them."""
+        size = {s: self._searched(s) for s in shards}
+        ws = needles(phrase)
+        # inner words are looked up exactly; a word at the edge costs a scan of the terms, so it is used last
+        inner = sorted({w for w in ws if not w[1] and not w[2]}, key=lambda w: -len(w[0]))
+        edge = sorted({w for w in ws if w[1] or w[2]}, key=lambda w: (w[1], -len(w[0])))
+        best: dict[int, pa.Array | None] = dict.fromkeys(shards)
+        left = list(shards)
+        for group in ([inner] if inner else []) + [[w] for w in edge]:
+            if not left:
+                break
+            use: dict[int, list[list[str]]] = defaultdict(list)
+            for w in group:
+                found: dict[int, list[tuple[str, int]]] = defaultdict(list)
+                for s, t, n in self._terms(w, left):
+                    found[s].append((t, n))
+                for s in left:
+                    if not found[s]:
+                        best[s] = pa.array([], pa.int32())
+                    elif sum(n for _t, n in found[s]) <= POSTING_SHARE * size[s]:
+                        use[s].append([t for t, _n in found[s]])
+            jobs = {s: ts for s, ts in use.items() if best[s] is None or len(best[s])}
+            for s, ids in zip(jobs, self.pool.map(lambda kv: self._postings(*kv), jobs.items()), strict=True):
+                old = best[s]
+                best[s] = ids if old is None else old.filter(pc.is_in(old, ids))
+            # a small set is cheaper to read than to narrow further
+            left = [s for s in left if best[s] is None or len(best[s]) > 2000]
+        return best
+
+    def _searched(self, shard: int) -> int:
+        return max(1, self.texts.meta(f"{self.shards[shard]}/texts.parquet")[1][-1])
+
+    def _postings(self, shard: int, groups: list[list[str]]) -> pa.Array:
+        """Texts that hold, for every group, at least one of its terms."""
+        con = self.con.cursor()
+        con.execute("SET threads = 1") if False else None
+        src = self.files("postings", [shard])
+        out: pa.Array | None = None
+        for terms in sorted(groups, key=len):
+            lo, hi = min(terms), max(terms)
+            sql = (f"SELECT DISTINCT text FROM {src} WHERE term BETWEEN $lo AND $hi AND term IN (SELECT unnest($ts))"
+                   if len(terms) > 1 else f"SELECT text FROM {src} WHERE term = $lo AND $hi <> '' AND len($ts) > 0")  # fmt: skip
+            ids = (
+                con.sql(sql, params={"lo": lo, "hi": hi, "ts": terms}).to_arrow_table().column("text").combine_chunks()
+            )
+            out = ids if out is None else out.filter(pc.is_in(out, ids))
+        con.close()
+        assert out is not None
+        return out
+
+    def hits(self, name: str, phrase: str | None, *, regex: str | None = None, ignore_case: bool = False,
+             shards: list[int] | None = None) -> None:  # fmt: skip
+        """Register a table ``name`` (shard, text) of the texts that contain the phrase or match the pattern."""
+        shards = list(range(len(self.shards))) if shards is None else shards
+        keys = [phrase] if phrase is not None else literals(regex or "")
+        key = max(keys, key=len, default="")
+        cand = self.candidates(key or "", shards)
+
+        def check(job: tuple[int, list[int], pa.Array | None]) -> pa.Table:
+            s, groups, ids = job
+            t = self.texts.read(f"{self.shards[s]}/texts.parquet", groups)
+            if ids is not None:
+                t = t.filter(pc.is_in(t.column("text"), ids))
+            m = (pc.match_substring(t.column("t"), phrase) if phrase is not None
+                 else pc.match_substring_regex(t.column("t"), regex, ignore_case=ignore_case))  # fmt: skip
+            got = t.column("text").filter(m)
+            return pa.table({"shard": pa.array([s] * len(got), pa.int32()), "text": got})
+
+        jobs = []
+        self.looked_at = 0
+        for s in shards:
+            ids = cand[s]
+            if ids is not None and not len(ids):
+                continue
+            path = f"{self.shards[s]}/texts.parquet"
+            groups = list(range(len(self.texts.meta(path)[1]) - 1)) if ids is None else self.texts.groups(path, ids)
+            self.looked_at += len(groups)
+            jobs += [(s, groups[i : i + 32], ids) for i in range(0, len(groups), 32)]
+        empty = pa.table({"shard": pa.array([], pa.int32()), "text": pa.array([], pa.int32())})
+        found = pa.concat_tables([empty, *self.pool.map(check, jobs)])
+        self.con.register("found", found)
+        self.con.execute(f"CREATE OR REPLACE TEMP TABLE {name} AS SELECT DISTINCT shard, text FROM found")
+        self.con.unregister("found")
+
+    def _steps(self, shards: list[int] | None = None, name: str = "") -> str:
+        """Steps with their shard; only the shards that ``name`` has hits in."""
+        if name:
+            shards = [int(r[0]) for r in self.con.execute(f"SELECT DISTINCT shard FROM {name}").fetchall()]
+        if not shards and shards is not None:
+            return "(SELECT *, 0 AS shard FROM spans LIMIT 0)"
+        return f"(SELECT f.*, o.shard FROM {self.files('steps', shards, ', filename = true')} f JOIN shard_of o USING (filename))"
+
+    def _in_source(self, source: str) -> list[int]:
+        return [int(r[0]) for r in self.con.execute(
+            "SELECT DISTINCT shard FROM traces WHERE source = $1 ORDER BY 1", [source]).fetchall()]  # fmt: skip
+
+    def _spans_with(self, name: str) -> str:
+        """(trace_id, span_id, step, source) of the spans whose record is among the hits."""
+        return (f"(SELECT s.trace_id, s.span_id, s.step, s.source FROM {self._steps(name=name)} s "
+                f"JOIN {name} h ON h.shard = s.shard AND h.text = s.record_id)")  # fmt: skip
+
+    def _search(self, p: dict[str, Any]) -> list[tuple[Any, ...]]:
+        self.hits("h", p["phrase"])
+        steps = self._steps(name="h")
+        return self.con.execute(
+            f"""
+            WITH m AS (
+              SELECT s.trace_id, s.span_id, s.source FROM {steps} s JOIN h ON h.shard = s.shard AND h.text = s.record_id
+              UNION
+              SELECT s.trace_id, s.span_id, s.source FROM {steps} s
+                JOIN h ON h.shard = s.shard AND h.text = s.gen_ai_tool_call_result_id
+              UNION
+              SELECT trace_id, span_id, source FROM spans
+              WHERE contains(error_type, $phrase) OR contains(status_message, $phrase)),
+            t AS (SELECT trace_id, any_value(source) AS source, count(*) AS n FROM m GROUP BY 1)
+            SELECT source, sum(n)::BIGINT, count(*) FROM t GROUP BY 1""",
+            p,
+        ).fetchall()  # type: ignore[no-any-return]
+
+    def _text_query(self, variant: str, p: dict[str, Any]) -> list[Any]:
+        q = self.con.execute
+        if variant == "needle":
+            self.hits("h", p["text"])
+            return q(f"SELECT trace_id, span_id FROM {self._spans_with('h')}").fetchall()  # type: ignore[no-any-return]
+        if variant == "regex":
+            self.hits("h", None, regex=p["pattern"], ignore_case=p["ignore_case"])
+            return q(f"""WITH t AS (SELECT trace_id, any_value(source) AS source, count(*) AS n
+                                    FROM {self._spans_with("h")} GROUP BY 1)
+                         SELECT source, sum(n)::BIGINT, count(*) FROM t GROUP BY 1""").fetchall()  # type: ignore[no-any-return]
+        shards = self._in_source(p["source"])
+        src = {"source": p["source"]}
+        if variant == "text_then":
+            self.hits("ha", p["a"], shards=shards)
+            self.hits("hb", p["b"], shards=self._shards_of("ha"))
+            return q(
+                f"""
+                WITH a AS (SELECT trace_id, min(step) AS first FROM {self._spans_with("ha")}
+                           WHERE step IS NOT NULL AND source = $source GROUP BY 1)
+                SELECT b.trace_id, first, min(b.step) FROM {self._spans_with("hb")} b JOIN a USING (trace_id)
+                WHERE b.step > first GROUP BY b.trace_id, first""",
+                src,
+            ).fetchall()  # type: ignore[no-any-return]
+        if variant == "text_without":
+            self.hits("ha", p["a"], shards=shards)
+            self.hits("hb", p["b"], shards=self._shards_of("ha"))
+            self.hits("hc", p["without"], shards=self._shards_of("hb"))
+            return q(
+                f"""SELECT DISTINCT trace_id FROM {self._spans_with("ha")} WHERE source = $source
+                           AND trace_id IN (SELECT trace_id FROM {self._spans_with("hb")})
+                           AND trace_id NOT IN (SELECT trace_id FROM {self._spans_with("hc")})""",
+                src,
+            ).fetchall()  # type: ignore[no-any-return]
+        assert variant == "failed_run"
+        self.hits("h", p["phrase"], shards=shards)
+        return q(
+            f"""
+            SELECT t.trace_id, t.call_errors, h.n FROM traces t
+            JOIN (SELECT trace_id, count(*) AS n FROM {self._spans_with("h")} GROUP BY 1) h USING (trace_id)
+            WHERE t.source = $source AND t.outcome = 'failure' AND t.call_errors > 0""",
+            src,
+        ).fetchall()  # type: ignore[no-any-return]
+
+    def _shards_of(self, name: str) -> list[int]:
+        return [int(r[0]) for r in self.con.execute(f"SELECT DISTINCT shard FROM {name} ORDER BY 1").fetchall()]
+
+    # ------------------------------------------------------------------- dispatch
+
+    def run(self, q: dict[str, Any]) -> Any:
+        c, p = q["class"], q["params"]
+        self.answer = None
+        variant = p.get("variant")
+        if variant in ("needle", "regex", "text_then", "text_without", "failed_run"):
+            return [list(r) for r in self._text_query(variant, p)]
+        if c == "Q4_text_search":
+            return [list(r) for r in self._search(p)]
+        if variant == "task":
+            return [list(r) for r in self.con.execute("""
+                SELECT trace_id, outcome, calls, call_errors, input_tokens, root_ns FROM traces
+                WHERE task_id = $1 AND root_ns IS NOT NULL""", [p["task_id"]]).fetchall()]  # fmt: skip
+        if c == "Q6_cohort" and variant == "by_source":
+            return self.con.execute("""SELECT source, count(*), sum(n_rows)::BIGINT, sum(calls)::BIGINT,
+                sum(call_errors)::BIGINT, sum(tools)::BIGINT FROM traces GROUP BY 1""").fetchall()
+        if c == "Q6_cohort" and variant == "by_outcome":
+            return self.con.execute("""SELECT source, outcome, sum(roots)::BIGINT FROM traces
+                WHERE outcome IS NOT NULL GROUP BY 1, 2""").fetchall()
+        if c == "Q6_cohort" and variant == "by_source_model":
+            sql = parquet_pool.SQL_POOL["Q6_by_source_model"].replace(parquet_pool._SOURCE, "source")
+            return self.con.execute(sql).fetchall()
+        if c == "Q3_filter" and p["source"] is not None:
+            sql = parquet_pool.SQL_POOL[c] + " AND source = $source"
+            return self.con.execute(sql, p).fetchall()
+        if c == "Q7_reconstruct":
+            return self._rebuild(p)
+        if variant in ("around", "last_success", "links", "tool_result"):
+            return self._search_run(variant, p)
+        if variant in ("trace_calls", "top_traces"):
+            sql = pool_search.SQL[variant]
+            return [list(r) for r in self.con.execute(sql, {k: v for k, v in p.items() if k != "variant"}).fetchall()]
+        return super().run(q)
+
+    def _search_run(self, variant: str, p: dict[str, Any]) -> list[list[Any]]:
+        if variant != "tool_result":
+            return [list(r) for r in self.one_run(pool_search.SQL[variant], p)]
+        from trace_db.manifests import calls_containing
+
+        ((call, result),) = self.one_run(pool_search.SQL["links"], p)
+        tid = {"trace_id": p["trace_id"]}
+        md5 = dict(self.one_run(pool_search.SQL["hashes"], {**tid, "ids": [x for x in (call, result) if x]}))
+        users: list[tuple[int, str]] = []
+        if result:
+            calls = self.calls(tid)
+            seen = calls_containing({r[0]: (r[4], r[5], json.loads(r[6])) for r in calls if r[6] is not None}, result)
+            users = sorted((r[2], r[0]) for r in calls if r[0] in seen)
+        return [[md5.get(call), md5.get(result), len(users), users[0][1] if users else None]]
+
+    def _rebuild(self, p: dict[str, Any]) -> Any:
+        import hashlib
+
+        from trace_db.otlp import canonical_bytes
+
+        sql = parquet_pool.SQL_POOL["Q7_reconstruct"]
+        missing = [c for c in TEXT_COLS if not re.search(rf"\b{c}\b", sql)]
+        if missing:  # the span table's query selects every column
+            sql = f"{sql} /* {' '.join(missing)} */"
+        rows = self.run_rel(sql, p).to_arrow_table().to_pylist()
+        data = canonical_bytes(parquet_spans.rows_to_doc(rows, parquet_pool.COLS_POOL)) if rows else b""
+        self.answer = data
+        return {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)} if rows else None
+
+
+class ParquetIndexed(parquet_pool.ParquetPool):
+    name = "parquet_indexed"
+    description = "Parquet + DuckDB with run lookup, deduplicated texts and a word index"
+
+    def store(self, tier: str) -> Path:
+        return self.root or store_dir()
+
+    def connect(self, tier: str, mode: Mode, threads: int = parquet_pool.THREADS,
+                memory_gb: float = parquet_pool.MEMORY_GB) -> IndexedConn:  # fmt: skip
+        return IndexedConn(self.store(tier).resolve(), mode, threads, memory_gb)
+
+
+__all__ = ["PAYLOAD", "SEARCHED", "IndexedConn", "ParquetIndexed", "score_outcome"]

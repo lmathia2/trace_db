@@ -31,7 +31,7 @@ from trace_db.bench import guarded, paths
 from trace_db.bench.adapters import parquet_pool
 from trace_db.bench.memory import GB
 
-SHARD_BYTES = 2 << 30  # canonical JSON per shard
+SHARD_BYTES = 1 << 30  # canonical JSON per shard
 BLOCK_BYTES = 256 << 10  # raw text per row group of ``texts``
 STEP_ROWS = 60_000
 POSTING_ROWS = 100_000
@@ -76,7 +76,7 @@ def _con(mem: float, threads: int, tmp: Path) -> Any:
 
 def _prompts(a: dict[str, Any]) -> None:
     """Per run of some files: a hash of its first user message, which names the task, and its root span's facts."""
-    con = _con(a["mem"], 2, Path(a["out"]).with_suffix(".spill"))
+    con = _con(a["mem"], 1, Path(a["out"]).with_suffix(".spill"))
     con.execute(f"""COPY (
         SELECT trace_id,
                min_by(hash(record), (start_time, coalesce(step, -1), span_id))
@@ -84,8 +84,9 @@ def _prompts(a: dict[str, Any]) -> None:
                min_by(attributes['trace_db.task_id'], (start_time, span_id)) FILTER (WHERE parent_span_id IS NULL) AS task_id,
                min_by(attributes['trace_db.outcome'], (start_time, span_id)) FILTER (WHERE parent_span_id IS NULL) AS outcome
         FROM read_parquet({a["files"]}) GROUP BY 1)
-        TO '{a["out"]}' (FORMAT parquet)""")  # fmt: skip
+        TO '{a["out"]}.tmp' (FORMAT parquet)""")  # fmt: skip
     con.close()
+    os.replace(f"{a['out']}.tmp", a["out"])
 
 
 def _plan(a: dict[str, Any]) -> None:
@@ -102,6 +103,9 @@ def _plan(a: dict[str, Any]) -> None:
     con.execute(f"""CREATE TABLE o AS SELECT *,
           (row_number() OVER w - 1)::INTEGER AS run, ((sum(bytes) OVER w - bytes) // {a["shard_bytes"]})::INTEGER AS cut
         FROM r WINDOW w AS (ORDER BY source, prompt NULLS FIRST, trace_id ROWS UNBOUNDED PRECEDING)""")
+    runs, ids = con.execute("SELECT count(*), count(DISTINCT trace_id) FROM o").fetchall()[0]
+    if runs != ids:
+        raise RuntimeError(f"{runs} planned runs but {ids} trace ids")
     con.execute(f"""COPY (
         SELECT trace_id, run, (dense_rank() OVER (ORDER BY cut) - 1)::INTEGER AS shard, source, trace_id AS main FROM o
         UNION ALL SELECT a.trace_id, o.run, o.shard, o.source, a.main
@@ -298,16 +302,6 @@ def _build(a: dict[str, Any]) -> dict[str, Any]:
                          f"FROM read_parquet('{tmp}/steps.parquet') s {joins})", [f"t{k}" for k in range(len(TEXT_COLS))])  # fmt: skip
     if before != after:
         raise RuntimeError(f"shard {a['shard']} differs from its rows: {before} {after}")
-    facts = con.sql(f"""SELECT run, min_by(trace_id, rn) AS trace_id, any_value(source) AS source,
-            min(rn) AS first_row, count(*) AS n_rows, min(start_time) AS first_ns, max(end_time) AS last_ns,
-            count(*) FILTER (WHERE gen_ai_operation_name = 'chat') AS calls,
-            count(*) FILTER (WHERE gen_ai_operation_name = 'chat' AND status_code = 2) AS call_errors,
-            count(*) FILTER (WHERE gen_ai_operation_name = 'execute_tool') AS tools,
-            count(*) FILTER (WHERE gen_ai_operation_name = 'execute_tool' AND status_code = 2) AS tool_errors,
-            sum(gen_ai_usage_input_tokens) FILTER (WHERE gen_ai_operation_name = 'chat')::BIGINT AS input_tokens
-        FROM (SELECT *, file_row_number AS rn FROM read_parquet('{tmp}/steps.parquet', file_row_number = true))
-        GROUP BY run ORDER BY run""").to_arrow_table()  # fmt: skip
-    pq.write_table(facts, tmp / "facts.parquet")
     con.close()
     shutil.rmtree(tmp / "spill", ignore_errors=True)
     shutil.rmtree(out, ignore_errors=True)
@@ -319,15 +313,27 @@ def _build(a: dict[str, Any]) -> dict[str, Any]:
 
 
 def _runs(a: dict[str, Any]) -> int:
-    """``runs.parquet`` (sorted by trace id) and ``by_source.parquet`` (the same rows by source)."""
+    """``runs.parquet`` (sorted by trace id) and ``by_source.parquet`` (the same rows by source).
+
+    One row per trace id, so a document with two trace ids has two rows with the same run number."""
     root = Path(a["root"])
-    con = _con(a["mem"], 4, root / "runs.spill")
+    con = _con(a["mem"], 6, root / "runs.spill")
+    chat, tool = "gen_ai_operation_name = 'chat'", "gen_ai_operation_name = 'execute_tool'"
+    con.execute(f"""CREATE TABLE f AS
+        SELECT trace_id, any_value(run) AS run, any_value(source) AS source, count(*) AS n_rows,
+               min(start_time) AS first_time, max(end_time) AS last_time,
+               count(*) FILTER (WHERE {chat}) AS calls, count(*) FILTER (WHERE {chat} AND status_code = 2) AS call_errors,
+               count(*) FILTER (WHERE {tool}) AS tools, count(*) FILTER (WHERE {tool} AND status_code = 2) AS tool_errors,
+               sum(gen_ai_usage_input_tokens) FILTER (WHERE {chat})::BIGINT AS input_tokens,
+               count(*) FILTER (WHERE parent_span_id IS NULL) AS roots,
+               any_value(epoch_ns(end_time) - epoch_ns(start_time)) FILTER (WHERE parent_span_id IS NULL) AS root_ns
+        FROM read_parquet('{root}/shards/*/steps.parquet') GROUP BY 1""")
     con.execute(f"""CREATE TABLE r AS
-        SELECT p.trace_id, p.main, p.shard, f.* EXCLUDE (trace_id), t.day, t.canonical_bytes, t.n_spans, t.sha256,
-               t.format, t.harness, q.task_id, q.outcome
-        FROM read_parquet('{root}/plan.parquet') p JOIN read_parquet('{root}/shards/*/facts.parquet') f USING (run)
-        LEFT JOIN read_parquet('{a["traces"]}') t ON t.trace_id = p.trace_id
-        LEFT JOIN read_parquet('{a["prompts"]}/*.parquet') q ON q.trace_id = p.trace_id""")
+        SELECT f.*, p.main, p.shard, t.day, t.canonical_bytes, t.n_spans, t.sha256, t.format, t.harness,
+               q.task_id, q.outcome
+        FROM f JOIN read_parquet('{root}/plan.parquet') p USING (trace_id)
+        LEFT JOIN read_parquet('{a["traces"]}') t USING (trace_id)
+        LEFT JOIN read_parquet('{a["prompts"]}/*.parquet') q USING (trace_id)""")
     n: int = con.execute("SELECT count(*) FROM r").fetchall()[0][0]
     for name, by in (("runs", "trace_id"), ("by_source", "source, run")):
         con.execute(f"""COPY (SELECT * FROM r ORDER BY {by}) TO '{root}/{name}.parquet.tmp'
@@ -373,10 +379,10 @@ def run(root: Path | None = None, source: Path | None = None, sample: int = 0, s
                       f"largest job {max(peaks) / GB:.1f} GB", flush=True)  # fmt: skip
             yield r.value
 
-    todo = [(n, f) for n, f in zip(names, files, strict=True) if not (prompts / f"{n}.parquet").exists()]
-    parts = [todo[i : i + 8] for i in range(0, len(todo), 8)]
-    jobs = [guarded.Job(p[0][0], {"files": [str(f) for _n, f in p], "mem": 1.5, "out": str(prompts / f"{p[0][0]}.parquet")},
-                        int(1.8 * GB)) for p in parts]  # fmt: skip
+    pairs = list(zip(names, files, strict=True))
+    parts = [pairs[i : i + 8] for i in range(0, len(pairs), 8)]  # the same groups in every attempt
+    jobs = [guarded.Job(p[0][0], {"files": [str(f) for _n, f in p], "mem": 3.0, "out": str(prompts / f"{p[0][0]}.parquet")},
+                        int(1.8 * GB)) for p in parts if not (prompts / f"{p[0][0]}.parquet").exists()]  # fmt: skip
     if not (root / "plan.parquet").exists():
         list(each(_prompts, jobs, "prompts", 7))
         mixed = []
