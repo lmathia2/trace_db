@@ -121,7 +121,10 @@ E2: dict[str, Rows] = {
 def over_runs(s: str, f: Any, show: Any) -> str:
     """A figure for each run: the middle one, and the lowest and highest."""
     v = sorted(f([x[1] for x in q.values()]) for q in RUN[s])
-    return show(st.median(v)) + (f" ({show(v[0])}–{show(v[-1])})" if len(v) == 3 else "")
+    if len(v) < 3:
+        return str(show(st.median(v)))
+    lo, hi = (show(x).removesuffix(" s").removesuffix(" min") for x in (v[0], v[-1]))
+    return f"{show(st.median(v))} ({lo}–{hi})"
 
 
 LABEL = {x[0]: x[2] for x in load(Q / "q587-disk.json")}
