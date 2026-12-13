@@ -344,13 +344,74 @@ def best_tool(g: str) -> str:
     return f"{100 * max(ctx['coverage'][g][v]['32k']['tool_errors']['runs_complete']['value'] for v in VIEWS):.0f}%"
 
 
+def t_where() -> str:
+    """Time of each text search on the indexed store, split into index, reading and the rest."""
+    if not (Q / "where.json").exists():
+        return f'<tr><td colspan="8">{todo("to come")}</td></tr>'
+    out = ""
+    for x in sorted(load(Q / "where.json"), key=lambda x: -x["total_s"]):
+        index, search = x.get("index_s", 0.0), x.get("search_s", 0.0)
+        p = next(q["params"] for q in work if q["qid"] == x["qid"])
+        text = p.get("phrase") or p.get("pattern") or f"{p.get('a')}, then {p.get('b')}"
+        if x["qid"].startswith("Q8"):  # do not print text taken from a trace
+            text = "a string from a trace"
+        if p.get("variant") == "text_without":
+            text = f"{p['a']} and {p['b']}, without {p['without']}"
+        out += f'<tr><td>{x["qid"]}</td><td class="l">{text}</td><td>{x.get("candidates", 0):,}</td>'
+        out += f"<td>{x.get('matches', 0):,}</td>"
+        parts = (index, search - index, x["total_s"] - search, x["total_s"])
+        out += "".join(f"<td>{v:.1f} s</td>" for v in parts) + "</tr>"
+    return out
+
+
+MEANING = sorted((RUNS / "meaning_search").glob("*/scorecard.json"))
+RANKERS = {"words": "Words", "gemma2": "Meaning", "words+gemma2": "Both"}
+
+
+def t_meaning() -> str:
+    if not MEANING:
+        return f'<tr><td colspan="6">{todo("to come")}</td></tr>'
+    res, out = load(MEANING[-1])["results"], ""
+
+    def change(g: dict[str, float]) -> str:
+        return f"{100 * g['mean']:+.1f} ({100 * g['lo']:+.1f} to {100 * g['hi']:+.1f})"
+
+    for name, label in RANKERS.items():
+        for i, (v, text) in enumerate((("full", "the full step"), ("new", "only what the step adds"))):
+            m = res[f"{name} · {v}"]["all"]
+            out += f'<tr><td>{"" if i else label}</td><td class="l">{text}</td>'
+            for s in ("run", "sample"):
+                base = name == "words" and v == "full"
+                out += f"<td>{found(m[s])}</td><td>{'–' if base else change(m[f'{s}_gain'])}</td>"
+            out += "</tr>"
+    return out
+
+
+SOURCE = {"Kevin355/Who_and_When": "Who&amp;When", "PatronusAI/TRAIL": "TRAIL", "microsoft/AgentRx": "AgentRx"}
+WORDING = {"quote": "quotes the step", "described": "describes the mistake", "vague": "names no detail"}
+
+
+def t_meaning_kinds() -> str:
+    if not MEANING:
+        return f'<tr><td colspan="9">{todo("to come")}</td></tr>'
+    res, out = load(MEANING[-1])["results"], ""
+    for source, name in SOURCE.items():
+        for k, text in WORDING.items():
+            ms = [res[f"{n} · full"].get(f"{source} · {k}") for n in RANKERS]
+            if not ms[0] or ms[0]["run"]["questions"] < 5:
+                continue
+            out += f'<tr><td>{name}</td><td class="l">{text}</td><td>{ms[0]["run"]["questions"]}</td>'
+            for s in ("run", "sample"):
+                out += "".join(f"<td>{100 * m[s]['recall@10']['mean']:.0f}%</td>" for m in ms)
+            out += "</tr>"
+    return out
+
+
 def t_failures() -> str:
-    names = {"Kevin355/Who_and_When": "Who&amp;When", "PatronusAI/TRAIL": "TRAIL", "microsoft/AgentRx": "AgentRx"}
-    kinds = {"quote": "quotes the step", "described": "describes the mistake", "vague": "names no detail"}
     everywhere, in_run = fail["results"]["pool"], fail["results"]["run"]
     out = ""
-    for source, name in names.items():
-        rows = [(k, kinds[k]) for k in kinds if everywhere.get(f"{source} · {k}", {}).get("questions", 0) >= 5]
+    for source, name in SOURCE.items():
+        rows = [(k, WORDING[k]) for k in WORDING if everywhere.get(f"{source} · {k}", {}).get("questions", 0) >= 5]
         for k, text in rows:
             a, b = everywhere[f"{source} · {k}"], in_run[f"{source} · {k}"]
             out += f'<tr><td>{name}</td><td class="l">{text}</td><td>{a["questions"]}</td>'
@@ -443,6 +504,9 @@ KEY: dict[str, Any] = {
     "t_kinds": t_kinds(),
     "t_requests": t_requests(),
     "t_failures": t_failures(),
+    "t_where": t_where(),
+    "t_meaning": t_meaning(),
+    "t_meaning_kinds": t_meaning_kinds(),
     "t_cover": t_cover(),
     "best_tool_x": best_tool("exgentic"),
     "best_tool_t": best_tool("trajectory"),
