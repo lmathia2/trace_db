@@ -85,6 +85,7 @@ def main(argv: list[str] | None = None) -> None:
     lp.add_argument("--min-free-gb", type=float, default=8.0, help="stop if the system has less free memory")
     lp.add_argument("--limit", type=int, help="run only the first N remaining jobs")
     sub.add_parser("labels", help="write the human failure marks to data/labels/ (never part of the pool)")
+    sub.add_parser("sources", help="record where every loaded run came from -> docs/DATA_SOURCES.md, data_sources.json")
     wp = sub.add_parser("workload-pool", help="queries + answers for the whole v3 pool, by streaming (resumable)")
     wp.add_argument("--seed", type=int, default=0)
     wp.add_argument("--n", type=int, default=15, help="instances per point-query class and stratum")
@@ -220,6 +221,10 @@ def main(argv: list[str] | None = None) -> None:
         from trace_db.bench.sources import labelled
 
         print(labelled.build_labels(SHARED / "raw" / "labelled", SHARED / "labels" / "failures.jsonl"))
+    elif args.cmd == "sources":
+        from trace_db.bench import provenance
+
+        print(provenance.write())
     elif args.cmd == "fetch-all":
         _fetch_all(args)
     elif args.cmd == "corpus":
