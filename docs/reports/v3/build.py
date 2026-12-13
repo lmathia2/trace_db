@@ -37,14 +37,14 @@ def seconds(name: str) -> Rows:
     return {x[0]: (x[3], x[4][-1] / 1e3) for x in load(Q / name)}
 
 
-def s3log(name: str) -> dict[str, tuple[bool, float, int]]:
-    """Query id -> (right, seconds, requests), from a log of queries on the simulated S3."""
+def s3log(name: str) -> dict[str, tuple[bool, float, int, float]]:
+    """Query id -> (right, seconds, requests, GB read), from a log of queries on the simulated S3."""
     out = {}
     if (Q / name).exists():
         for line in (Q / name).read_text().splitlines():
-            m = re.match(r"(Q\d+-\d+) .*? ok=(\w+) s=\[([\d.]+)(?:, ([\d.]+))?\].*?req=\((\d+), ", line)
+            m = re.match(r"(Q\d+-\d+) .*? ok=(\w+) s=\[([\d.]+)(?:, ([\d.]+))?\].*?req=\((\d+), ([\d.]+)", line)
             if m:
-                out[m[1]] = (m[2] == "True", float(m[4] or m[3]), int(m[5]))
+                out[m[1]] = (m[2] == "True", float(m[4] or m[3]), int(m[5]), float(m[6]))
     return out
 
 
@@ -94,7 +94,46 @@ work = load(MAIN / "data/workload/v3-full/queries.json")["queries"]
 # ---- query speed
 plain = seconds("q587-plain.json")
 plain |= {k: v for k, v in seconds("q587-plain-6threads-text.json").items() if not plain[k][0]}
-E2 = {"plain": plain, "indexed": seconds("q587-disk.json"), "lance": seconds("q587-lance.json")}
+FIRST = {"plain": plain, "indexed": seconds("q587-disk.json"), "lance": seconds("q587-lance.json")}
+
+
+def repeat(s: str, n: int) -> Rows | None:
+    """Run ``n`` of a system, if it is finished."""
+    names = [f"rep-{s}-{n}.json"] + ([f"rep-plaintext-{n}.json"] if s == "plain" else [])
+    if not all((Q / x).exists() for x in names):
+        return None
+    out: Rows = {}
+    for x in names:
+        out |= seconds(x)
+    return out if len(out) == len(work) else None
+
+
+RUN = {s: [x for x in (FIRST[s], repeat(s, 2), repeat(s, 3)) if x] for s in FIRST}
+THREE = all(len(v) == 3 for v in RUN.values())
+# one time per query: the median over the finished runs; right only if right in all of them
+E2: dict[str, Rows] = {
+    s: {k: (all(x[k][0] for x in v), st.median(x[k][1] for x in v)) for k in v[0]} for s, v in RUN.items()
+}
+
+
+def over_runs(s: str, f: Any, show: Any) -> str:
+    """A figure for each run: the middle one, and the lowest and highest."""
+    v = sorted(f([x[1] for x in q.values()]) for q in RUN[s])
+    return show(st.median(v)) + (f" ({show(v[0])}–{show(v[-1])})" if len(v) == 3 else "")
+
+
+LABEL = {x[0]: x[2] for x in load(Q / "q587-disk.json")}
+LOOKUPS = {"Q1", "Q2", "Q5", "Q7", "Q11", "Q14", "Q15"}
+
+
+def kind(qid: str) -> str:
+    c, name = qid.split("-")[0], LABEL[qid]
+    if c in ("Q4", "Q16") or name in ("needle", "text_then", "failed_run", "text_without"):
+        return "text"
+    return "lookup" if c in LOOKUPS or c == "Q8" else "count"
+
+
+KINDS = {"lookup": "Look-ups", "count": "Filters and counts", "text": "Text searches"}
 CLASSES = {
     "Q1": ("Open a run", "every step of a run, in order"),
     "Q2": ("One call's full input", "the messages a model call received"),
@@ -168,8 +207,9 @@ total = {k: sum(v.values()) for k, v in parts.items()}
 PHRASES = {q["qid"]: q["params"]["phrase"] for q in work if q["class"] == "Q4_text_search"}
 far, direct, local = s3log("q587-lance-s3.log"), s3log("q587-s3-direct.log"), seconds("q587-s3-all.json")
 near = s3log("q587-s3-index.log")
-remote = {k: v for k, v in seconds("q587-s3-direct-all.json").items() if v[0]}  # 11 failed on a bug in our reader,
-remote |= {k: v[:2] for k, v in direct.items()}  # and these ran again with it fixed
+direct |= s3log("q587-s3-direct-text.log")
+remote = {k: v for k, v in seconds("q587-s3-direct-all.json").items() if v[0]} | {k: v[:2] for k, v in direct.items()}
+whole_remote = len(remote) == len(work)
 whole_far = len(far) == len(work)
 s3fig = [
     {
@@ -244,8 +284,87 @@ def t_serve() -> str:
     return out
 
 
+def t_kinds() -> str:
+    out = ""
+    for k, name in KINDS.items():
+        ids = [q for q in LABEL if kind(q) == k]
+        for i, (e, label) in enumerate(
+            (("plain", "Plain Parquet"), ("indexed", "Indexed Parquet"), ("lance", "LanceDB"))
+        ):
+            t = [E2[e][q][1] for q in ids]
+            part = sum(t) / sum(x[1] for x in E2[e].values())
+            out += (
+                f'<tr><td>{name + " (" + str(len(ids)) + ")" if not i else ""}</td><td class="l">{label}</td>'
+                f"<td>{sec(st.median(t))}</td><td>{sec(max(t))}</td><td>{sum(x > TARGET for x in t) or '–'}</td>"
+                f"<td>{100 * part:.0f}%</td></tr>"
+            )
+    return out
+
+
+def t_requests() -> str:
+    out = ""
+    for q, p in PHRASES.items():
+        a, b = direct[q], far.get(q)
+        out += f"<tr><td>{p}</td><td>{a[2]:,}</td><td>{a[3]:.0f} GB</td><td>{a[1]:.0f} s</td>"
+        out += f"<td>{b[2]:,}</td><td>{b[3]:.0f} GB</td><td>{b[1]:.0f} s</td></tr>" if b else "<td></td>" * 3
+    return out
+
+
+VIEWS = {
+    "stored_head": "Start of the run",
+    "stored_tail": "End of the run",
+    "last_tail": "End of the last model call",
+    "outline_head": "Outline of the steps",
+}
+
+
+def t_cover() -> str:
+    out = ""
+    for g in ("exgentic", "hal", "trajectory"):
+        for i, (v, name) in enumerate(VIEWS.items()):
+            m = ctx["coverage"][g][v]["32k"]
+            out += f'<tr><td>{"" if i else GROUPS[g]}</td><td class="l">{name}</td>'
+            for q in ("outcome", "failed_calls", "tool_errors", "final_answer"):
+                out += f"<td>{100 * m[q]['runs_complete']['value']:.0f}%</td>" if m.get(q) else "<td>–</td>"
+            out += "</tr>"
+    return out
+
+
+def best_tool(g: str) -> str:
+    return f"{100 * max(ctx['coverage'][g][v]['32k']['tool_errors']['runs_complete']['value'] for v in VIEWS):.0f}%"
+
+
+def t_failures() -> str:
+    names = {"Kevin355/Who_and_When": "Who&amp;When", "PatronusAI/TRAIL": "TRAIL", "microsoft/AgentRx": "AgentRx"}
+    kinds = {"quote": "quotes the step", "described": "describes the mistake", "vague": "names no detail"}
+    everywhere, in_run = fail["results"]["pool"], fail["results"]["run"]
+    out = ""
+    for source, name in names.items():
+        rows = [(k, kinds[k]) for k in kinds if everywhere.get(f"{source} · {k}", {}).get("questions", 0) >= 5]
+        for k, text in rows:
+            a, b = everywhere[f"{source} · {k}"], in_run[f"{source} · {k}"]
+            out += f'<tr><td>{name}</td><td class="l">{text}</td><td>{a["questions"]}</td>'
+            out += f"<td>{found(a)}</td><td>{found(b)}</td></tr>"
+        if not rows:
+            out += (
+                f'<tr><td>{name}</td><td class="l">{todo("to come")}</td>' + f"<td>{todo('to come')}</td>" * 3 + "</tr>"
+            )
+    return out
+
+
+def found(x: dict[str, Any]) -> str:
+    v = x["recall@10"]
+    return pct({"value": v.get("mean", v.get("value")), "lo": v["lo"], "hi": v["hi"]})
+
+
+new = {k: st.mean(x["new"] for x in daily if x["step"] == k) for k in ("day", "hour")}
+took = {k: st.mean(x["seconds"] for x in daily if x["step"] == k) for k in ("day", "hour")}
+per_run = (took["day"] - took["hour"]) / (new["day"] - new["hour"])
+share_text = {
+    e: 100 * sum(v[1] for q, v in E2[e].items() if kind(q) == "text") / sum(v[1] for v in E2[e].values()) for e in E2
+}
+raw_text = built["raw_text"]
 dup, ratio = sto["duplicates"]["all"], sto["floors"]["ratios"]
-view = ctx["coverage"]["all"]
 KEY: dict[str, Any] = {
     "runs": f"{every['runs']:,}",
     "n_q": len(work),
@@ -287,10 +406,10 @@ KEY: dict[str, Any] = {
     "direct_hi": f"{max(x['direct'] for x in s3fig):.0f}",
     "req_lo": f"{min(direct[k][2] for k in PHRASES) // 1000},000",
     "req_hi": f"{round(max(direct[k][2] for k in PHRASES) / 1000)},000",
-    "remote_right": f"{sum(v[0] for v in remote.values())} of {len(work)}",
-    "remote_left": len(work) - len(remote),
-    "remote_over": sum(v[1] > TARGET for v in remote.values()),
-    "remote_median": sec(st.median(v[1] for v in remote.values())),
+    "remote_right": f"{sum(v[0] for v in remote.values())} of {len(work)}" if whole_remote else todo("to come"),
+    "remote_over": sum(v[1] > TARGET for v in remote.values()) if whole_remote else todo("to come"),
+    "remote_median": sec(st.median(v[1] for v in remote.values())) if whole_remote else todo("to come"),
+    "remote_max": sec(max(v[1] for v in remote.values())) if whole_remote else todo("to come"),
     "near_right": f"{sum(v[0] for v in near.values())} of {len(near)}",
     "near_over": sum(v[1] > TARGET for v in near.values()),
     "near_median": sec(st.median(v[1] for v in near.values())),
@@ -300,34 +419,59 @@ KEY: dict[str, Any] = {
     "far_over": sum(t > TARGET for t in far_t) if whole_far else todo("to come"),
     "far_median": sec(st.median(far_t)) if whole_far else todo("to come"),
     "far_max": sec(max(far_t)) if whole_far else todo("to come"),
-    "far_status": "LanceDB done" if whole_far else todo("LanceDB nearly done"),
-    "far_note": "" if whole_far else todo(f"LanceDB has finished {len(far)} of {len(work)} queries, all correct."),
     "far_max_so_far": sec(max(far_t)) if far else todo("to come"),
     "far_lo": f"{min((x['lance'] for x in s3fig if x['lance']), default=0):.0f}",
     "f_n": pool["questions"],
     "f_steps": f"{fail['steps_ranked'] / 1e6:.0f} million",
-    "f_pool": pct(pool["recall@10"] | {"value": pool["recall@10"].get("mean", pool["recall@10"].get("value"))}),
-    "f_in": pct(inside["recall@10"] | {"value": inside["recall@10"].get("mean", inside["recall@10"].get("value"))}),
+    "f_pool": found(pool),
+    "f_in": found(inside),
     "t_classes": t_classes(),
     "t_groups": t_groups(),
     "t_context": t_context(),
     "t_misses": t_misses(),
     "t_serve": t_serve(),
+    "t_kinds": t_kinds(),
+    "t_requests": t_requests(),
+    "t_failures": t_failures(),
+    "t_cover": t_cover(),
+    "best_tool_x": best_tool("exgentic"),
+    "best_tool_t": best_tool("trajectory"),
+    "n_lookup": sum(kind(q) == "lookup" for q in LABEL),
+    "n_count": sum(kind(q) == "count" for q in LABEL),
+    "others": every["sources"] - 6,
+    "n_text": sum(kind(q) == "text" for q in LABEL),
+    "indexed_text_share": f"{share_text['indexed']:.0f}%",
+    "lance_text_share": f"{share_text['lance']:.0f}%",
+    "plain_text_share": f"{share_text['plain']:.0f}%",
+    "lance_wins": sum(E2["lance"][q][1] < E2["indexed"][q][1] for q in LABEL),
+    "raw_text": gb(raw_text),
+    "indexed_ratio": f"{raw_text / parts['indexed']['text']:.1f}",
+    "lance_ratio": f"{raw_text / parts['lance']['text']:.1f}",
+    "index_share": f"{100 * parts['indexed']['index'] / total['indexed']:.0f}%",
+    "day_runs": f"{new['day']:,.0f}",
+    "hour_runs": f"{new['hour']:,.0f}",
+    "per_run_ms": f"{1000 * per_run:.1f}",
+    "fixed_s": f"{took['hour'] - per_run * new['hour']:.0f}",
+    "parallel": f"{st.median(direct[q][2] * 0.03 / direct[q][1] for q in PHRASES):.0f}",
+    "runs_note": "The middle of three runs; brackets give the lowest and highest."
+    if THREE
+    else todo("From one run; the middle of three runs, with the lowest and highest, will replace it."),
 }
 for s in E2:
     KEY |= {f"{s}_gb": gb(total[s])} | {f"{s}_{k}": v for k, v in stats(E2[s]).items()}
+    KEY[f"{s}_over_r"] = over_runs(s, lambda t: sum(x > TARGET for x in t), lambda v: f"{v:.0f}")
+    KEY[f"{s}_median_r"] = over_runs(s, st.median, sec)
+    KEY[f"{s}_max_r"] = over_runs(s, max, sec)
+    KEY[f"{s}_total_r"] = over_runs(s, sum, lambda v: f"{v / 60:.1f} min")
 for s, name in (("upd", "39"), ("merged", "merged"), ("lupd", "lance39"), ("copy", "s3-all")):
     KEY |= {f"{s}_{k}": v for k, v in stats(seconds(f"q587-{name}.json")).items()}
-for v in ("stored_head", "stored_tail", "last_tail", "outline_head"):
-    for k, m in view[v]["32k"].items():
-        KEY[f"{v}_{k}"] = f"{100 * m['runs_complete']['value']:.0f}%"
-
+EXAMPLE = ctx["example"]["steps"]
 DATA = {
     "classes": classes,
     "groups": groups,
     "size": parts,
     "cdf": {k: [x["tokens"] for x in ctx["cdf"][k]] for k in ("stored", "logged")},
-    "steps": [{k: s.get(k) for k in "kind failed input repeated output".split()} for s in ctx["example"]["steps"]],
+    "steps": [{k: x.get(k) for k in ("kind", "failed", "input", "repeated", "output")} for x in EXAMPLE],
     "s3": s3fig,
 }
 
