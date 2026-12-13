@@ -1,0 +1,341 @@
+"""Build the v3 report page from the result files.
+
+Missing results become marked placeholders, so the page can be rebuilt whenever an experiment ends:
+python build.py OUT.html
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import statistics as st
+import sys
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+MAIN = Path("/Users/mathiasl/src/trace_db")
+RUNS = MAIN / "runs" / "v3-full"
+Q = RUNS / "parquet_indexed" / "20261213_strong-baseline"
+TARGET = 5.0
+Rows = dict[str, tuple[bool, float]]  # query id -> (right, seconds of the second run)
+
+
+def load(p: Path) -> Any:
+    return json.loads(p.read_text())
+
+
+def lines(p: Path) -> list[Any]:
+    return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+
+def newest(kind: str) -> Any:
+    return load(sorted((RUNS / kind).glob("*/scorecard.json"))[-1])
+
+
+def seconds(name: str) -> Rows:
+    return {x[0]: (x[3], x[4][-1] / 1e3) for x in load(Q / name)}
+
+
+def s3log(name: str) -> dict[str, tuple[bool, float, int]]:
+    """Query id -> (right, seconds, requests), from a log of queries on the simulated S3."""
+    out = {}
+    if (Q / name).exists():
+        for line in (Q / name).read_text().splitlines():
+            m = re.match(r"(Q\d+-\d+) .*? ok=(\w+) s=\[([\d.]+)(?:, ([\d.]+))?\].*?req=\((\d+), ", line)
+            if m:
+                out[m[1]] = (m[2] == "True", float(m[4] or m[3]), int(m[5]))
+    return out
+
+
+def todo(what: str) -> str:
+    return f'<span class="todo">{what}</span>'
+
+
+def gb(n: float) -> str:
+    return f"{n / 1e9:,.0f} GB"
+
+
+def sec(x: float) -> str:
+    return f"{x:.3f} s" if x < 0.1 else f"{x:.2f} s" if x < 1 else f"{x:.1f} s" if x < 100 else f"{x:.0f} s"
+
+
+def pct(v: dict[str, float]) -> str:
+    return f"{100 * v['value']:.1f}% ({100 * v['lo']:.1f}–{100 * v['hi']:.1f})"
+
+
+def num(v: dict[str, float]) -> str:
+    return f"{v['value']:,.0f} ({v['lo']:,.0f}–{v['hi']:,.0f})"
+
+
+def times(v: dict[str, float]) -> str:
+    return f"{v['value']:.2f} times ({v['lo']:.2f}–{v['hi']:.2f})"
+
+
+def spread(v: list[float], d: int = 0) -> str:
+    return f"{st.median(v):.{d}f} s ({min(v):.{d}f}–{max(v):.{d}f})"
+
+
+def stats(q: Rows) -> dict[str, Any]:
+    t = [x[1] for x in q.values()]
+    return {
+        "right": f"{sum(x[0] for x in q.values())} of {len(t)}",
+        "over": sum(x > TARGET for x in t),
+        "median": sec(st.median(t)),
+        "max": sec(max(t)),
+        "total": f"{sum(t) / 60:.1f} min",
+    }
+
+
+ctx, sto, fail = newest("context"), newest("storage"), newest("failure_search")
+built, lance = load(Q / "built.json"), load(MAIN / "data/stores/v3-full/lance_indexed/built.json")
+work = load(MAIN / "data/workload/v3-full/queries.json")["queries"]
+
+# ---- query speed
+plain = seconds("q587-plain.json")
+plain |= {k: v for k, v in seconds("q587-plain-6threads-text.json").items() if not plain[k][0]}
+E2 = {"plain": plain, "indexed": seconds("q587-disk.json"), "lance": seconds("q587-lance.json")}
+CLASSES = {
+    "Q1": ("Open a run", "every step of a run, in order"),
+    "Q2": ("One call's full input", "the messages a model call received"),
+    "Q3": ("Filter steps", "steps by model, status, tool, source and time"),
+    "Q4": ("Phrase search", "matches of a phrase in all text, by source"),
+    "Q5": ("Retries of a run", "repeated attempts and what they repeated"),
+    "Q6": ("Count by group", "runs, calls and errors by source, model, tool or outcome"),
+    "Q7": ("Rebuild a run", "the original document, byte for byte"),
+    "Q8": ("Exact string or id", "the steps that hold a given string or tool-call id"),
+    "Q9": ("Numeric range", "steps or runs by duration, tokens or calls; the largest ones"),
+    "Q10": ("Order of events", "recoveries, streaks of failures, A before B"),
+    "Q11": ("Steps around a step", "the neighbours of a step, or the last success before it"),
+    "Q12": ("Parent and sibling links", "failed children; errors under errors"),
+    "Q13": ("Combined conditions", "for example, failed runs that mention a phrase"),
+    "Q14": ("Follow a tool result", "the later calls that received a tool's result"),
+    "Q15": ("All runs of a task", "the outcome of every attempt at one task"),
+    "Q16": ("Pattern search", "matches of a regular expression, by source"),
+    "Q17": ("Trend over time", "calls, errors and tokens by month"),
+}
+count = Counter(q["class"].split("_")[0] for q in work)
+classes: list[dict[str, Any]] = []
+for c, (name, _) in CLASSES.items():
+    row: dict[str, Any] = {"id": c, "name": name, "n": count[c]}
+    for s, qs in E2.items():
+        t = [v[1] for k, v in qs.items() if k.split("-")[0] == c]
+        row[s] = [st.median(t), max(t), sum(x > TARGET for x in t)]
+    classes.append(row)
+
+# ---- data and context
+GROUPS = {
+    "swe_zero": "SWE-ZERO",
+    "training_rows": "Training rows",
+    "trajectory": "Trajectory sets",
+    "session": "Coding sessions",
+    "hal": "HAL",
+    "exgentic": "Exgentic",
+    "tracelab": "TraceLab",
+    "openinference": "TRAIL",
+}
+cen = ctx["census"]
+every = cen["all"]
+groups = [
+    {
+        "name": n,
+        "sources": cen["by"][k]["sources"],
+        "runs": cen["by"][k]["runs"] / every["runs"],
+        "bytes": cen["by"][k]["bytes"] / every["bytes"],
+        "count": cen["by"][k]["runs"],
+        "steps": cen["by"][k]["spans_q"][2],
+        "stored": ctx["tokens"][k]["stored"]["value"],
+        "logged": ctx["tokens"][k]["logged"]["value"],
+        "fit_stored": ctx["fit"][k]["stored"]["128k"]["value"],
+        "fit_logged": ctx["fit"][k]["logged"]["128k"]["value"],
+    }
+    for k, n in GROUPS.items()
+]
+
+# ---- storage: text, text index, steps and the rest
+b, lt = built["bytes"], lance["tables"]
+text_index = b["terms"] + b["postings"] + b["rterms"]
+parts = {
+    "plain": {"all": sto["manifest"]["store_bytes"]},
+    "indexed": {"text": b["texts"] + b["long"], "index": text_index, "rest": b["steps"] + built["runs_bytes"]},
+    "lance": {"text": lt["texts"]["data_bytes"], "index": lt["texts"]["index"]["t"]["bytes"]},
+}
+whole = sum(x["data_bytes"] + sum(i["bytes"] for i in x["index"].values()) for x in lt.values())
+parts["lance"]["rest"] = whole - sum(parts["lance"].values())
+total = {k: sum(v.values()) for k, v in parts.items()}
+
+# ---- simulated S3
+PHRASES = {q["qid"]: q["params"]["phrase"] for q in work if q["class"] == "Q4_text_search"}
+far, direct, local = s3log("q587-lance-s3.log"), s3log("q587-s3-direct.log"), seconds("q587-s3-all.json")
+near = s3log("q587-s3-index.log")
+remote = {k: v for k, v in seconds("q587-s3-direct-all.json").items() if v[0]}  # 11 failed on a bug in our reader,
+remote |= {k: v[:2] for k, v in direct.items()}  # and these ran again with it fixed
+whole_far = len(far) == len(work)
+s3fig = [
+    {
+        "name": p,
+        "copy": local[k][1],
+        "index": near[k][1],
+        "direct": direct[k][1],
+        "lance": far[k][1] if k in far else None,
+    }
+    for k, p in PHRASES.items()
+]
+far_t = [v[1] for v in far.values()]
+
+# ---- updates, several users, failure search
+daily, la = lines(Q / "daily.jsonl"), lines(Q / "lance-appended.jsonl")
+serve = [x for x in lines(Q / "serve.jsonl") if "qps" in x]
+pool = fail["results"]["pool"]["all"]
+inside = next(v for k, v in fail["results"].items() if k != "pool")["all"]
+
+
+def t_classes() -> str:
+    return "".join(
+        f'<tr><td>{c}</td><td class="l">{a}</td><td class="l">{b}</td><td>{count[c]}</td></tr>'
+        for c, (a, b) in CLASSES.items()
+    )
+
+
+def share(x: float) -> str:
+    return f"{100 * x:.1f}%" if x >= 0.0005 else "under 0.1%"
+
+
+def t_groups() -> str:
+    return "".join(
+        f"<tr><td>{g['name']}</td><td>{g['sources']}</td><td>{g['count']:,}</td><td>{share(g['runs'])}</td>"
+        f"<td>{share(g['bytes'])}</td><td>{g['steps']:,}</td></tr>"
+        for g in groups
+    )
+
+
+def t_context() -> str:
+    return "".join(
+        f"<tr><td>{g['name']}</td><td>{g['logged']:,.0f}</td><td>{g['stored']:,.0f}</td>"
+        f"<td>{100 * g['fit_logged']:.0f}%</td><td>{100 * g['fit_stored']:.0f}%</td></tr>"
+        for g in groups
+    )
+
+
+def t_misses() -> str:
+    return "".join(
+        f"<tr><td>{c['name']} ({c['id']})</td><td>{c['n']}</td>"
+        + "".join(f"<td>{c[s][2] or '–'}</td>" for s in E2)
+        + "</tr>"
+        for c in classes
+        if any(c[s][2] for s in E2)
+    )
+
+
+def t_serve() -> str:
+    out = ""
+    for mix, label in (("lookups", "look-ups only"), ("with_scans", "with broad searches")):
+        for e, n in (("plain", "Plain Parquet"), ("indexed", "Indexed Parquet"), ("lance", "LanceDB")):
+            if e == "plain" and mix == "with_scans":
+                continue
+            cells = []
+            for w in (1, 4, 8):
+                got = [x for x in serve if (x["engine"], x["mix"], x["workers"]) == (e, mix, w)]
+                if len(got) < 3:
+                    cells.append(todo("to come"))
+                else:
+                    cells.append(f"{st.median(x['qps'] for x in got):.1f} / {st.median(x['p95'] for x in got):,.0f}")
+            out += f'<tr><td>{n}</td><td class="l">{label}</td>' + "".join(f"<td>{c}</td>" for c in cells) + "</tr>"
+    return out
+
+
+dup, ratio = sto["duplicates"]["all"], sto["floors"]["ratios"]
+view = ctx["coverage"]["all"]
+KEY: dict[str, Any] = {
+    "runs": f"{every['runs']:,}",
+    "n_q": len(work),
+    "runs_m": f"{every['runs'] / 1e6:.1f} million",
+    "sources": every["sources"],
+    "steps_m": f"{every['spans'] / 1e6:.0f} million",
+    "calls_m": f"{every['calls'] / 1e6:.0f} million",
+    "tb": f"{every['bytes'] / 1e12:.2f} TB",
+    "swe_runs": f"{100 * groups[0]['runs']:.0f}%",
+    "swe_bytes": f"{100 * groups[0]['bytes']:.0f}%",
+    "stored": num(ctx["tokens"]["all"]["stored"]),
+    "logged": num(ctx["tokens"]["all"]["logged"]),
+    "stored_mid": f"{ctx['tokens']['all']['stored']['value']:,.0f}",
+    "logged_mid": f"{ctx['tokens']['all']['logged']['value']:,.0f}",
+    "fit_s": pct(ctx["fit"]["all"]["stored"]["128k"]),
+    "fit_l": pct(ctx["fit"]["all"]["logged"]["128k"]),
+    "fit32_s": pct(ctx["fit"]["all"]["stored"]["32k"]),
+    "resent": pct(ctx["resent"]["all"]["share_of_input_bytes"]),
+    "resent_mid": f"{100 * ctx['resent']['all']['share_of_input_bytes']['value']:.0f}%",
+    "given": gb(dup["bytes"]),
+    "once": gb(dup["one_per_source"]),
+    "save": f"{100 * (1 - dup['one_per_source'] / dup['bytes']):.0f}%",
+    "save_run": f"{100 * (1 - dup['one_per_run'] / dup['bytes']):.0f}%",
+    "vs_stream": times(ratio["b1_vs_stream_zstd9_long"]),
+    "vs_each": times(ratio["b1_vs_per_run_zstd3"]),
+    "index_gb": gb(parts["indexed"]["index"]),
+    "indexed_text": gb(parts["indexed"]["text"]),
+    "lance_text": gb(parts["lance"]["text"]),
+    "lance_index": gb(parts["lance"]["index"]),
+    "lance_x": f"{total['lance'] / total['indexed']:.2f}",
+    "indexed_x": f"{100 * (total['indexed'] / total['plain'] - 1):.0f}%",
+    "day": spread([x["seconds"] for x in daily if x["step"] == "day"]),
+    "hour": spread([x["seconds"] for x in daily if x["step"] == "hour"], 1),
+    "new_gb": f"{sum(x['bytes'] for x in daily if x['step'] in ('day', 'hour')) / 1e9:.1f} GB",
+    "lday": spread([x["seconds"] for x in la[:14]]),
+    "lhour": spread([x["seconds"] for x in la[14:]], 1),
+    "lnew_gb": f"{sum(x['mb'] for x in la) / 1e3:.1f} GB",
+    "direct_lo": f"{min(x['direct'] for x in s3fig):.0f}",
+    "direct_hi": f"{max(x['direct'] for x in s3fig):.0f}",
+    "req_lo": f"{min(direct[k][2] for k in PHRASES) // 1000},000",
+    "req_hi": f"{round(max(direct[k][2] for k in PHRASES) / 1000)},000",
+    "remote_right": f"{sum(v[0] for v in remote.values())} of {len(work)}",
+    "remote_left": len(work) - len(remote),
+    "remote_over": sum(v[1] > TARGET for v in remote.values()),
+    "remote_median": sec(st.median(v[1] for v in remote.values())),
+    "near_right": f"{sum(v[0] for v in near.values())} of {len(near)}",
+    "near_over": sum(v[1] > TARGET for v in near.values()),
+    "near_median": sec(st.median(v[1] for v in near.values())),
+    "near_max": sec(max(v[1] for v in near.values())),
+    "far_n": len(far),
+    "far_right": f"{sum(v[0] for v in far.values())} of {len(work)}" if whole_far else todo("to come"),
+    "far_over": sum(t > TARGET for t in far_t) if whole_far else todo("to come"),
+    "far_median": sec(st.median(far_t)) if whole_far else todo("to come"),
+    "far_max": sec(max(far_t)) if whole_far else todo("to come"),
+    "far_status": "LanceDB done" if whole_far else todo("LanceDB nearly done"),
+    "far_note": "" if whole_far else todo(f"LanceDB has finished {len(far)} of {len(work)} queries, all correct."),
+    "far_max_so_far": sec(max(far_t)) if far else todo("to come"),
+    "far_lo": f"{min((x['lance'] for x in s3fig if x['lance']), default=0):.0f}",
+    "f_n": pool["questions"],
+    "f_steps": f"{fail['steps_ranked'] / 1e6:.0f} million",
+    "f_pool": pct(pool["recall@10"] | {"value": pool["recall@10"].get("mean", pool["recall@10"].get("value"))}),
+    "f_in": pct(inside["recall@10"] | {"value": inside["recall@10"].get("mean", inside["recall@10"].get("value"))}),
+    "t_classes": t_classes(),
+    "t_groups": t_groups(),
+    "t_context": t_context(),
+    "t_misses": t_misses(),
+    "t_serve": t_serve(),
+}
+for s in E2:
+    KEY |= {f"{s}_gb": gb(total[s])} | {f"{s}_{k}": v for k, v in stats(E2[s]).items()}
+for s, name in (("upd", "39"), ("merged", "merged"), ("lupd", "lance39"), ("copy", "s3-all")):
+    KEY |= {f"{s}_{k}": v for k, v in stats(seconds(f"q587-{name}.json")).items()}
+for v in ("stored_head", "stored_tail", "last_tail", "outline_head"):
+    for k, m in view[v]["32k"].items():
+        KEY[f"{v}_{k}"] = f"{100 * m['runs_complete']['value']:.0f}%"
+
+DATA = {
+    "classes": classes,
+    "groups": groups,
+    "size": parts,
+    "cdf": {k: [x["tokens"] for x in ctx["cdf"][k]] for k in ("stored", "logged")},
+    "steps": [{k: s.get(k) for k in "kind failed input repeated output".split()} for s in ctx["example"]["steps"]],
+    "s3": s3fig,
+}
+
+if __name__ == "__main__":
+    page = (Path(__file__).parent / "page.html").read_text()
+    page = re.sub(r"\{\{todo:(.*?)\}\}", lambda m: todo(m[1]), page)
+    page = re.sub(r"\{\{(\w+)\}\}", lambda m: str(KEY[m[1]]), page)
+    page = page.replace("/*DATA*/null", json.dumps(DATA).replace("<", "\\u003c"))
+    Path(sys.argv[1]).write_text(page)
+    print(len(page), "characters;", page.count('class="todo"'), "placeholders")
+    print({k: v for k, v in KEY.items() if not k.startswith("t_")})

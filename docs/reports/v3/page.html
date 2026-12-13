@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Agent trace storage report (draft)</title>
+<meta name="claude:search" content="Draft technical report in the form of a short academic paper. It measures three ways to store and query 16.6 million agent traces: plain Parquet files, Parquet files with indexes, and LanceDB. Numbered sections, captioned figures and tables; results still being measured are marked as placeholders.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#191919);--ink:light-dark(#191919,#efefef);--mute:light-dark(#5f5f5f,#a6a6a6);--line:light-dark(#dedede,#3a3a3a);--grey:light-dark(#c4c4c4,#5c5c5c);--plain:light-dark(#257de0,#338ced);--indexed:light-dark(#f47230,#e76624);--lance:light-dark(#00b894,#00a888);--wait:light-dark(#fff1b8,#544713);--sans:"Helvetica Neue",Arial,sans-serif}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 "Source Serif 4",Charter,Georgia,serif;overflow-x:clip}
+article{max-width:780px;margin:0 auto;padding:40px 20px 80px}
+h1{font-size:clamp(27px,5vw,34px);line-height:1.2;font-weight:500;text-align:center;margin:0 0 8px;text-wrap:balance}
+h2{font-size:22px;font-weight:500;margin:40px 0 8px}h3{font-size:18px;font-weight:500;font-style:italic;margin:26px 0 6px}
+p{margin:0 0 12px}.meta{text-align:center;color:var(--mute);font-size:15px}
+.abs{margin:24px clamp(0px,5vw,36px) 8px;font-size:16px}.abs h2{text-align:center;font-size:17px;margin:0 0 6px}
+.draft{border-block:1px solid var(--line);padding:12px 0;font-size:15px;margin:20px 0}
+.todo{background:var(--wait);padding:1px 5px;border-radius:3px}
+figure{margin:20px 0 26px}figcaption,caption{font-size:15px;line-height:1.45;color:var(--ink);text-align:left}figcaption{margin-top:8px}caption{padding-bottom:7px}
+.scroll{overflow-x:auto;margin:16px 0 24px}
+table{border-collapse:collapse;width:100%;font:14px/1.4 var(--sans);font-variant-numeric:tabular-nums;border-block:1.5px solid var(--ink)}
+th{font-weight:500;border-bottom:1px solid var(--ink);vertical-align:bottom}th,td{padding:5px 8px;text-align:right}td{vertical-align:top}
+th:first-child,td:first-child,.l{text-align:left}tr.g td{padding-top:12px;font-weight:600;border-bottom:1px solid var(--line)}
+.key{display:flex;flex-wrap:wrap;gap:4px 16px;font:13px var(--sans);color:var(--mute);margin-bottom:8px}
+.key i{display:inline-block;width:11px;height:11px;border-radius:2px;margin-right:6px;vertical-align:-1px}
+svg{display:block;width:100%;overflow:visible;font:13px var(--sans)}svg text{fill:var(--ink)}svg .m{fill:var(--mute)}svg .ax{stroke:var(--line)}svg .lim{stroke:var(--ink);stroke-dasharray:4 3}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:24px}.sub{font-size:15px;margin-bottom:6px}
+.flow{display:grid;gap:10px;font:14px/1.45 var(--sans)}.flow>div{border:1px solid var(--grey);border-radius:4px;padding:10px 12px}.flow b{font-weight:600}
+.flow .parts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr));gap:8px;margin-top:8px}.flow .parts div{background:light-dark(#f4f4f4,#262626);padding:8px 10px;border-radius:3px}
+#tip{position:fixed;z-index:9;pointer-events:none;background:var(--ink);color:var(--bg);font:13px/1.4 var(--sans);padding:5px 9px;border-radius:4px;max-width:260px}
+ol.ref{font-size:15px;padding-left:28px}ol.ref li{margin-bottom:5px}a{color:inherit}code{font-size:.88em;overflow-wrap:anywhere}
+@media(max-width:600px){body{font-size:16px}table{font-size:13px}th,td{padding:5px 6px}}
+</style>
+</head>
+<body>
+<article>
+<h1>Do Agent Traces Need a New Database? Plain Files, Indexed Files and LanceDB on 16.6 Million Runs</h1>
+<p class="meta">trace_db project · Technical report · Draft of 13 December 2026</p>
+<p class="draft">This is a draft for reading. Text and numbers on a plain background come from finished runs. <span class="todo">Marked text</span> stands for a result that is still being measured, or says what will replace it.</p>
+
+<section class="abs">
+<h2>Abstract</h2>
+<p>A trace records every step an AI agent took: each call to a model, each tool it used, and all the text that passed between them. We ask whether storing and searching such traces needs a new kind of database. We collected {{runs_m}} runs from {{sources}} public sources, wrote {{n_q}} queries whose answers are known in advance, and compared three systems built from existing parts: plain Parquet files, the same kind of files with indexes added, and LanceDB. All three return every answer correctly. Our target was five seconds for every query. Plain files miss it on {{plain_over}} queries, LanceDB on {{lance_over}}, and indexed files on {{indexed_over}} that search the text of every run for something common. The indexes make the median query about five times faster and add {{indexed_x}} to the size of the store. LanceDB answers simple look-ups fastest but takes {{lance_x}} times the space of the indexed files. On this evidence, agent traces need good indexes more than they need a new database. Two parts are still being measured: {{todo:several users at once}} and {{todo:searching for failures by meaning}}.</p>
+</section>
+
+<section>
+<h2>1 Introduction</h2>
+<p>When an agent works on a task, it calls a model many times. Each call sends the whole conversation again: the instructions, the tool descriptions, and everything said and done so far. A trace that records these calls in full is therefore mostly repetition. In our data, {{resent}} of the bytes sent to models had already been sent earlier in the same run.</p>
+<p>This makes traces unlike the logs that databases usually hold. They consist mostly of text, the text repeats, and the questions people ask mix exact look-ups ("show me this run"), counts ("which model fails most often?") and text search ("which runs hit this error?"). More and more often the reader is another model, which can take in only a limited amount of text at once.</p>
+<p>One response is to build a database for this kind of data [1]. Before accepting that, we wanted to know how far existing parts go. An earlier version of this report measured one design, plain Parquet files, on 998 runs. This version uses the full dataset, which is over sixteen thousand times as many runs, a wider set of questions, and two stronger systems. It makes four contributions:</p>
+<p>First, a dataset of {{runs_m}} agent runs brought into one format (Section 2). Second, a store made of Parquet files with indexes, which answers most questions in under a tenth of a second and accepts new data every day (Section 3). Third, a comparison of that store with plain files and with LanceDB, in which every answer is checked (Section 4). Fourth, measurements of two things a model needs from a trace store: traces that fit in its context, and a way to find the step where a run went wrong (Sections 4.5 and 4.6).</p>
+<figure>
+<div class="two">
+<div><div class="sub">(a) Where the runs and the bytes come from</div><div class="key"><span><i style="background:var(--grey)"></i>share of runs</span><span><i style="background:var(--plain)"></i>share of bytes</span></div><svg id="f1a" role="img" aria-label="Share of runs and bytes by group of sources"></svg></div>
+<div><div class="sub">(b) Tokens per run</div><div class="key"><span><i style="background:var(--plain)"></i>each message once</span><span><i style="background:var(--grey)"></i>every call in full</span></div><svg id="f1b" role="img" aria-label="Share of runs up to a given number of tokens"></svg></div>
+</div>
+<figcaption>Figure 1: The dataset. (a) One source, SWE-ZERO, holds {{swe_runs}} of the runs and {{swe_bytes}} of the bytes, so we also report results by group. (b) The share of runs no larger than a given number of tokens, if each message is kept once and if every call is logged in full. Dashed lines mark two common context limits.</figcaption>
+</figure>
+</section>
+
+<section>
+<h2>2 Data</h2>
+<h3>2.1 Sources</h3>
+<p>The dataset combines {{sources}} public sources, each fixed to one version. Together they hold {{runs}} runs with {{steps_m}} steps, of which {{calls_m}} are model calls. Written out as JSON, this is {{tb}}. Table 1 lists the groups. SWE-ZERO is a very large collection of coding runs. The trajectory sets are published runs on coding and terminal tasks. The coding sessions are conversations between people and coding agents. HAL, Exgentic and TRAIL record every model call in full, as a monitoring tool would. The training rows are short question-and-answer records with little agent behaviour, and TraceLab has no text at all. We keep both, but show them apart.</p>
+<div class="scroll"><table><caption>Table 1: The dataset by group of sources. Some sources hold runs of two kinds and are counted in both groups, so the source counts add up to more than the total.</caption>
+<thead><tr><th>Group</th><th>Sources</th><th>Runs</th><th>Share of runs</th><th>Share of bytes</th><th>Steps in the median run</th></tr></thead><tbody>{{t_groups}}</tbody></table></div>
+<p>Some sources come with human notes on which step caused a failure. We keep these notes out of the store, in a separate file, so that no search can find an answer by finding the note.</p>
+<h3>2.2 An example run</h3>
+<p>Figure 2 follows one run from Exgentic. A fixed rule chose it: of 52 runs with six to twelve model calls, at least one tool call and a failed call that was retried, it is the one of median size. The first two model calls fail, and each retry sends the same input again. After that the agent alternates between calling the model and using a tool. Every model call repeats what came before and adds a few hundred tokens. The figure leaves out the tool descriptions, which are sent with every call and make up nearly all of the 759,768 tokens this run takes when logged in full.</p>
+<figure><div class="key"><span><i style="background:var(--grey)"></i>input sent before</span><span><i style="background:var(--plain)"></i>new input</span><span><i style="background:var(--indexed)"></i>tool result</span></div><svg id="f2" role="img" aria-label="Tokens in each step of an example run"></svg>
+<figcaption>Figure 2: One run, step by step, in tokens. Grey is text the model had already received in an earlier call. Tool descriptions are not drawn.</figcaption></figure>
+<h3>2.3 Preparation</h3>
+<p>Every run is converted to one format, OpenTelemetry's JSON for traces [2], which keeps its values and times exactly. Most sources record a conversation once rather than the full input of every call. For those we also store it once, and each model call refers to the messages it received. The full input of any call can be rebuilt from these references, and this is one of the queries we test.</p>
+<p>The data has limits. About 98% of the runs carry no date, so queries over time concern the other 2%. Times inside many runs were reconstructed by their publishers, and we draw no conclusions from them. The data has no customers or access rules. The licences are as each publisher states them, and 351 sources state none.</p>
+</section>
+
+<section>
+<h2>3 Systems and Method</h2>
+<h3>3.1 The three systems</h3>
+<p><em>Plain Parquet</em> is the simplest reasonable design. Each step is a row in a Parquet file [3], each distinct message is stored once per source, and DuckDB [4] runs the queries. There is no index. To find something, DuckDB reads the summary that Parquet keeps at the end of each file and skips the parts that cannot match.</p>
+<p><em>Indexed Parquet</em> keeps the same data in the same kind of files, also queried with DuckDB, and adds the structures that databases and search engines have long used (Figure 3). Runs are sorted so that attempts at the same task lie together, and grouped into 1,242 shards of about 1 GB of JSON each. A small table lists every run with its shard, task, model and outcome, so many questions never touch the large files. For text search, each shard has a list of its words and, for each word, the texts that contain it, which is known as an inverted index [5]. A search looks up its words, finds the texts that contain all of them, and then reads those texts to confirm the exact match. The index only narrows the search, so it cannot produce a wrong match, and it costs time only when many texts qualify.</p>
+<figure><div class="flow">
+<div><b>Catalog.</b> One small file that names the current set of files. Replacing it publishes new data in a single step.</div>
+<div><b>Run table.</b> One row per run: shard, source, task, model, outcome, counts of calls and errors.</div>
+<div><b>Shard, one of 1,242.</b> About 1 GB of JSON, cut into:<div class="parts"><div><b>Steps</b><br>one row per step, with typed columns</div><div><b>Texts</b><br>each distinct message once</div><div><b>Words</b><br>every word in the texts</div><div><b>Word positions</b><br>for each word, the texts that contain it</div></div></div>
+</div><figcaption>Figure 3: The indexed Parquet store. A query reads the catalog and the run table first, and opens only the shards it needs.</figcaption></figure>
+<p><em>LanceDB</em> [6] is an existing system for this kind of mixed data, with its own file format and built-in indexes. We store the same four tables in it and use its indexes for identifiers, categories, numbers and text. Its text index is built on three-letter sequences rather than words. Look-ups and text searches go through LanceDB. Counts and joins go through DuckDB, which can read the same tables.</p>
+<p>We spent more effort tuning the indexed Parquet store than LanceDB, and a LanceDB expert might well improve on our setup. We do not compare against an existing trace product such as Grafana Tempo or Langfuse, so nothing here says how these systems would do against one.</p>
+<h3>3.2 Queries</h3>
+<p>Table 2 lists the {{n_q}} queries in seventeen classes. They were drawn from the data with a fixed seed. A separate program, which shares no query code with the three systems, worked out every answer before any system ran.</p>
+<div class="scroll"><table><caption>Table 2: The queries.</caption><thead><tr><th>Class</th><th class="l">Question</th><th class="l">What it returns</th><th>Queries</th></tr></thead><tbody>{{t_classes}}</tbody></table></div>
+<h3>3.3 Measurement</h3>
+<div class="scroll"><table><caption>Table 3: How we measured.</caption><thead><tr><th>Aspect</th><th class="l">Rule</th></tr></thead><tbody>
+<tr><td>Correctness</td><td class="l">Every answer is compared with the known one. A wrong answer would disqualify the system's timing for that query.</td></tr>
+<tr><td>Speed</td><td class="l">Each query runs twice in a row and we report the second run, when recently used data is in memory. One user at a time, 12 threads.</td></tr>
+<tr><td>Target</td><td class="l">Every query in under 5 seconds. This was set after the first plain-file results were known.</td></tr>
+<tr><td>Memory</td><td class="l">All jobs together stay under 16 GB. A job that passes its own limit is stopped and reported.</td></tr>
+<tr><td>Remote storage</td><td class="l">A local S3-compatible server [7], cut off from the internet, with 30 ms added to every request.</td></tr>
+<tr><td>Uncertainty</td><td class="l">Ranges in brackets are 95% intervals unless the text says otherwise. Query times are from one measured run so far; {{todo:ranges over three runs to come}}.</td></tr>
+<tr><td>Machine</td><td class="l">Apple M4 Max with 64 GB of memory and a local SSD.</td></tr>
+</tbody></table></div>
+<h3>3.4 Experiments</h3>
+<p>Table 4 lists the experiments. The expectations for storage, use by a model and finding failures were written down before those experiments ran. The others were added or changed as the stronger systems took shape, and we say so where it matters.</p>
+<div class="scroll"><table><caption>Table 4: The experiments.</caption><thead><tr><th>Experiment</th><th class="l">Question</th><th class="l">What we expected</th><th class="l">Status</th></tr></thead><tbody>
+<tr><td>E1 Storage</td><td class="l">How large is each store?</td><td class="l">Plain files within twice the size of the best general compression</td><td class="l">done</td></tr>
+<tr><td>E2 Query speed</td><td class="l">Which queries meet the 5-second target?</td><td class="l">Plain files need over a minute for text search; indexes bring it to seconds</td><td class="l">one run done, {{todo:two to come}}</td></tr>
+<tr><td>E3 Remote storage</td><td class="l">Can the files stay on S3?</td><td class="l">Look-ups yes, broad text search no</td><td class="l">indexed files mostly done, {{far_status}}</td></tr>
+<tr><td>E4 Daily use</td><td class="l">What do new data and several users cost?</td><td class="l">New data within minutes; the 50 ms target for several users missed</td><td class="l">new data done, {{todo:users to come}}</td></tr>
+<tr><td>E5 Use by a model</td><td class="l">Does a run fit in a model's context?</td><td class="l">Yes for most runs if each message is kept once, no if every call is logged in full</td><td class="l">done</td></tr>
+<tr><td>E6 Finding failures</td><td class="l">Can search find the step a person blamed?</td><td class="l">Word search fails on the whole dataset; search by meaning helps</td><td class="l">words: first result; {{todo:meaning to come}}</td></tr>
+</tbody></table></div>
+<p>The earlier report also tried sixteen layouts of the plain files. We dropped that experiment. It tuned a design without indexes, and the indexed store answers the same need more directly.</p>
+</section>
+
+<section>
+<h2>4 Results</h2>
+<p>Table 5 gives the main numbers for the three systems. The sections after it take the experiments in turn.</p>
+<div class="scroll"><table><caption>Table 5: Scorecard. Query times are for the second of two runs on local disk.</caption><thead><tr><th>Measure</th><th>Plain Parquet</th><th>Indexed Parquet</th><th>LanceDB</th></tr></thead><tbody>
+<tr class="g"><td colspan="4">Queries</td></tr>
+<tr><td>Correct answers</td><td>{{plain_right}}</td><td>{{indexed_right}}</td><td>{{lance_right}}</td></tr>
+<tr><td>Queries over 5 seconds</td><td>{{plain_over}}</td><td>{{indexed_over}}</td><td>{{lance_over}}</td></tr>
+<tr><td>Median query</td><td>{{plain_median}}</td><td>{{indexed_median}}</td><td>{{lance_median}}</td></tr>
+<tr><td>Slowest query</td><td>{{plain_max}}</td><td>{{indexed_max}}</td><td>{{lance_max}}</td></tr>
+<tr><td>All queries, one after another</td><td>{{plain_total}}</td><td>{{indexed_total}}</td><td>{{lance_total}}</td></tr>
+<tr><td>Range over three runs</td><td>{{todo:to come}}</td><td>{{todo:to come}}</td><td>{{todo:to come}}</td></tr>
+<tr class="g"><td colspan="4">Cost</td></tr>
+<tr><td>Size on disk</td><td>{{plain_gb}}</td><td>{{indexed_gb}}</td><td>{{lance_gb}}</td></tr>
+<tr><td>Most memory used</td><td>8.5 GB</td><td>8.4 GB</td><td>8.8 GB</td></tr>
+<tr class="g"><td colspan="4">New data</td></tr>
+<tr><td>Time to add one day</td><td>not measured</td><td>{{day}}</td><td>{{lday}} *</td></tr>
+<tr><td>Queries over 5 seconds after 38 additions</td><td>not measured</td><td>{{upd_over}}</td><td>{{lupd_over}}</td></tr>
+<tr class="g"><td colspan="4">Several users</td></tr>
+<tr><td>Queries per second, 8 users, look-ups</td><td>{{todo:to come}}</td><td>{{todo:to come}}</td><td>{{todo:to come}}</td></tr>
+</tbody></table></div>
+<p>* The LanceDB time leaves out preparing the incoming data, which the indexed time includes, so the two cannot be compared directly. Brackets on this row give the shortest and longest time.</p>
+
+<h3>4.1 E1: Storage</h3>
+<p>We expected plain files to come within twice the size of the best general compression we could build, and they do. The plain store takes {{plain_gb}}. On a random sample of files, that is {{vs_stream}} the size of the same runs compressed together as one long stream, which is compact but cannot be queried, and {{vs_each}} the size of the runs compressed one by one.</p>
+<p>Keeping each message once saves a good deal. The sources' messages add up to {{given}}. Removing repeats within a run saves only {{save_run}}, because most sources had already done that. Removing repeats across the runs of a source saves {{save}}, leaving {{once}}. The gain comes from many attempts at the same task, which start with the same instructions and often read the same files.</p>
+<p>Indexes turn out to be cheap. The indexed store is only {{indexed_x}} larger than the plain one, even though its text index takes {{index_gb}}. The likely reason is that sorting similar runs together makes the text compress better, which pays for most of the index; we have not measured that effect by itself. LanceDB takes {{lance_gb}}, or {{lance_x}} times as much. Most of the difference is the text itself: {{lance_text}} against {{indexed_text}} for the same messages (Figure 4).</p>
+<figure><div class="key"><span><i style="background:var(--plain)"></i>text</span><span><i style="background:var(--indexed)"></i>text index</span><span><i style="background:var(--lance)"></i>steps, runs and other indexes</span><span><i style="background:var(--grey)"></i>not split</span></div><svg id="f4" role="img" aria-label="Store size by part"></svg><figcaption>Figure 4: Size of each store in GB, by what the space is used for. The plain store has no text index, and we did not split its size.</figcaption></figure>
+
+<h3>4.2 E2: Query speed</h3>
+<p>We expected plain files to handle look-ups and to need over a minute for text search. That is what happened (Figure 5). Opening a run or filtering steps takes a fraction of a second. A phrase search reads all the text and takes about 80 seconds, and the slowest search takes {{plain_max}}. With 12 threads, eleven text searches ran out of the 10 GB of memory we allowed, so we ran those with six. Questions about all runs of a task also miss the target, at nearly seven seconds, because no column holds the task.</p>
+<figure><div class="key"><span><i style="background:var(--plain)"></i>plain Parquet</span><span><i style="background:var(--indexed)"></i>indexed Parquet</span><span><i style="background:var(--lance)"></i>LanceDB</span><span>dot: median · line: up to the slowest</span></div><svg id="f5" role="img" aria-label="Query time by class for three systems"></svg><figcaption>Figure 5: Time per query by class, on a logarithmic scale. Dots are medians and lines reach the slowest query of the class. The dashed line is the 5-second target.</figcaption></figure>
+<p>The indexed store meets the target on 581 of 587 queries. Its median query takes {{indexed_median}}. The six that miss are all searches for text that occurs very often, such as "Traceback", "Permission denied" or "exit code". Finding the candidates takes two to four seconds. The rest of the time goes into reading the matching texts to confirm and count them, which a better index would not avoid.</p>
+<p>LanceDB is the fastest at simple look-ups. It opens a run in about 0.01 seconds, against 0.03 for the indexed files, and its median query takes {{lance_median}}. It falls behind on broad questions and misses the target {{lance_over}} times (Table 6). Its text index works on three-letter sequences, which are far less selective than words. In the searches we traced it had to read 31 to 37 GB of candidate text to confirm the matches.</p>
+<div class="scroll"><table><caption>Table 6: Queries over 5 seconds, by class. Classes where every system met the target are left out.</caption><thead><tr><th>Class</th><th>Queries</th><th>Plain Parquet</th><th>Indexed Parquet</th><th>LanceDB</th></tr></thead><tbody>{{t_misses}}</tbody></table></div>
+<p>What follows is that the choice depends on the questions. For look-ups alone, LanceDB is the better of the two, and the gap of a few hundredths of a second would matter only to a service with many users. For a mix that includes search and counting, the indexed files are faster overall and smaller. Neither reaches five seconds on every query.</p>
+
+<h3>4.3 E3: Remote storage</h3>
+<p>In practice the files would live on cloud storage such as S3, where every read is a separate request with a delay. We simulated this with a local server and 30 ms per request. That delay is an assumption and not a measurement of a real service. We tried three arrangements for the indexed store and one for LanceDB (Table 7).</p>
+<div class="scroll"><table><caption>Table 7: Queries with the files on simulated S3.</caption><thead><tr><th>Arrangement</th><th>Correct</th><th>Over 5 s</th><th>Median</th><th>Slowest</th></tr></thead><tbody>
+<tr><td>Indexed, full local copy</td><td>{{copy_right}}</td><td>{{copy_over}}</td><td>{{copy_median}}</td><td>{{copy_max}}</td></tr>
+<tr><td>Indexed, indexes local and texts on S3</td><td>{{near_right}}</td><td>{{near_over}}</td><td>{{near_median}}</td><td>{{near_max}}</td></tr>
+<tr><td>Indexed, everything read from S3</td><td>{{remote_right}} †</td><td>{{todo:to come}}</td><td>{{remote_median}}</td><td>{{todo:to come}}</td></tr>
+<tr><td>LanceDB, everything read from S3</td><td>{{far_right}}</td><td>{{far_over}}</td><td>{{far_median}}</td><td>{{far_max}}</td></tr>
+</tbody></table></div>
+<p>† Eleven queries first failed because of a bug in our reading code. We fixed it and ran six of them again, all correctly. {{todo:The last five, all broad text searches, must be run again.}} {{far_note}}</p>
+<p>This matches what we expected. Look-ups stay fast from S3, because they need only a few requests. Broad text searches do not. A phrase search over the indexed store makes {{req_lo}} to {{req_hi}} requests and takes {{direct_lo}} to {{direct_hi}} seconds, and LanceDB takes {{far_lo}} to {{far_max_so_far}} (Figure 6). Keeping only the indexes on local disk helps, but the matching texts still have to be fetched. With a full local copy, the store is as fast as if S3 were not there.</p>
+<figure><div class="key"><span><i style="background:var(--indexed)"></i>indexed, full local copy</span><span><i style="background:var(--plain)"></i>indexed, texts on S3</span><span><i style="background:var(--grey)"></i>indexed, all on S3</span><span><i style="background:var(--lance)"></i>LanceDB, all on S3</span></div><svg id="f6" role="img" aria-label="Phrase search time by arrangement"></svg><figcaption>Figure 6: The five phrase searches under each arrangement, in seconds. The last phrase occurs nowhere in the data.</figcaption></figure>
+<p>We therefore suggest S3 as the permanent home of the data and a full copy on the disk of the machine that answers queries. At {{indexed_gb}}, the copy fits on an ordinary laptop.</p>
+
+<h3>4.4 E4: Daily use</h3>
+<p><em>New data.</em> Traces arrive every day, so we held back 554,318 runs and added them as 14 daily batches followed by 24 hourly ones. Most runs have no date, so we assigned them to days ourselves. Adding a day to the indexed store took {{day}} and adding an hour took {{hour}}, where brackets give the shortest and longest. A reader sees either all of a batch or none of it. After all 38 additions, every answer was still correct. The median query had slowed from {{indexed_median}} to {{upd_median}}, and {{upd_over}} queries missed the target, up from {{indexed_over}}. Merging the small batches took a little over six minutes and brought both numbers back to where they started. A nightly merge would be enough.</p>
+<p>LanceDB also stayed correct. Its median query slowed from {{lance_median}} to {{lupd_median}}, and {{lupd_over}} queries missed the target, as before. The new data took {{lnew_gb}}, against {{new_gb}} in the indexed store. Its four tables are updated one after another, so a reader can briefly see a run in one table and not in another.</p>
+<p><em>Several users.</em> We run one, four and eight users at once, first with look-ups only and then with a mix in which one query in ten is a phrase search. Our target is that 95% of queries finish within 50 ms, and we expect all three systems to miss it. Plain files are left out of the second mix because a single text search already uses all the memory we allow.</p>
+<div class="scroll"><table><caption>Table 8: Several users at once. Each cell will give queries per second and the time in milliseconds within which 95% of queries finish.</caption><thead><tr><th>System</th><th class="l">Mix</th><th>1 user</th><th>4 users</th><th>8 users</th></tr></thead><tbody>{{t_serve}}</tbody></table></div>
+<p>{{todo:One paragraph to come: which system serves the most look-ups, whether one slow search holds up the other users, and whether the 50 ms target is met.}}</p>
+
+<h3>4.5 E5: Use by a model</h3>
+<p>If a model is to read a trace, the trace has to fit in its context. We expected this to depend on how the trace is kept, and it does. With each message kept once, the median run is {{stored}} tokens, and {{fit_s}} of runs fit in 128,000. If every call is logged in full, the median is {{logged}} tokens and {{fit_l}} fit. The overall figures mostly describe SWE-ZERO, whose runs are short. Table 9 shows that the groups differ widely. In Exgentic, which logs every call in full, only a quarter of the runs fit.</p>
+<div class="scroll"><table><caption>Table 9: Run size in tokens and the share of runs that fit in 128,000 tokens, with every call logged in full and with each message kept once. Exgentic, HAL, TraceLab and TRAIL are shown as their sources recorded them, so both figures are the same. TraceLab has no text, so its figures count only the structure of the runs.</caption><thead><tr><th>Group</th><th>Median, in full</th><th>Median, once</th><th>Fits, in full</th><th>Fits, once</th></tr></thead><tbody>{{t_context}}</tbody></table></div>
+<p>A run that does not fit has to be shortened, and the usual ways of doing so lose different things. Table 10 gives each a budget of 32,000 tokens and asks whether four kinds of evidence survive. We had expected cutting to lose tool errors. Instead, it mostly loses failed model calls, and it loses the outcome whenever the start of the run is cut. An outline of the steps without their text keeps the outcome and most failed calls, but loses the tool errors and often the final answer. No single view keeps everything.</p>
+<div class="scroll"><table><caption>Table 10: Share of runs in which all evidence of a kind survives a limit of 32,000 tokens, counting the runs that have such evidence.</caption><thead><tr><th>What the model is given</th><th>Outcome</th><th>Failed calls</th><th>Tool errors</th><th>Final answer</th></tr></thead><tbody>
+<tr><td>Start of the run</td><td>{{stored_head_outcome}}</td><td>{{stored_head_failed_calls}}</td><td>{{stored_head_tool_errors}}</td><td>{{stored_head_final_answer}}</td></tr>
+<tr><td>End of the run</td><td>{{stored_tail_outcome}}</td><td>{{stored_tail_failed_calls}}</td><td>{{stored_tail_tool_errors}}</td><td>{{stored_tail_final_answer}}</td></tr>
+<tr><td>End of the last model call</td><td>{{last_tail_outcome}}</td><td>{{last_tail_failed_calls}}</td><td>{{last_tail_tool_errors}}</td><td>{{last_tail_final_answer}}</td></tr>
+<tr><td>Outline of the steps</td><td>{{outline_head_outcome}}</td><td>{{outline_head_failed_calls}}</td><td>{{outline_head_tool_errors}}</td><td>{{outline_head_final_answer}}</td></tr>
+</tbody></table></div>
+
+<h3>4.6 E6: Finding failures</h3>
+<p>Three sources come with notes in which a person describes what went wrong in a run and points to the step: TRAIL [8], Who&amp;When [9] and AgentRx. We use each description as a search and ask whether the step the person chose is among the first ten results.</p>
+<p>We expected word search to fail on the whole dataset, and it does. Over {{f_n}} descriptions and {{f_steps}} steps, it finds the right step {{f_pool}} of the time. It does better when the description quotes the step, and badly when it only describes the mistake. If we already know which run failed and search only inside it, the figure rises to {{f_in}}, but many runs are short and picking ten steps at random would already reach 52%. These numbers were measured before AgentRx was added. {{todo:They will be replaced by a run that includes its 147 descriptions.}}</p>
+<div class="scroll"><table><caption>Table 11: Share of descriptions for which the right step is among the first ten results.</caption><thead><tr><th>Search</th><th>Whole dataset</th><th>Random sample plus the failed runs</th><th>Inside the failed run</th></tr></thead><tbody>
+<tr><td>By words</td><td>{{f_pool}}</td><td>{{todo:to come}}</td><td>{{f_in}}</td></tr>
+<tr><td>By meaning</td><td>not planned</td><td>{{todo:to come}}</td><td>{{todo:to come}}</td></tr>
+<tr><td>Ten steps at random</td><td>about 0%</td><td>{{todo:to come}}</td><td>52%</td></tr>
+</tbody></table></div>
+<p>Search by meaning compares embeddings, which are lists of numbers a model computes so that texts about the same thing get similar ones. Computing them for every step would take too long on one machine, so we compare both kinds of search on a random sample of steps. {{todo:One paragraph to come: whether search by meaning finds more of the described mistakes, and for which kind of description.}}</p>
+</section>
+
+<section>
+<h2>5 Limitations</h2>
+<p>The comparison covers three systems we set up ourselves and no existing trace product. The queries were written by us to reflect what trace tools do; they were not taken from the logs of real users. The five-second target was set after we had seen the first results for plain files. The queries were also used to tune the indexed store, so its results on new questions may be worse.</p>
+<p>Query times so far come from a single run on one fast laptop, with recently used data in memory. The S3 delay is simulated and does not include limits on bandwidth or the cost of requests. The split into days is ours. We have not tested what happens when a machine fails during an update, how to delete a person's data, or how to limit who may see which runs. A real service needs all three.</p>
+</section>
+
+<section>
+<h2>6 Related Work</h2>
+<p>Monitoring systems for software services keep traces in tables with one row per step, as ClickHouse and Grafana Tempo do [10, 11]. Our plain store follows the same pattern. Its file format descends from work on storing nested records by column [12]. The inverted index we add is the standard structure behind text search engines [5].</p>
+<p>Lance [6] redesigns the file format so that single rows can be read quickly, which matches its strong look-up times here. TrajectoryDB [1] argues that agent runs need a database of their own. Tools for observing AI applications, such as Langfuse, Arize Phoenix and LangSmith, record the same kind of data, but we know of no published measurements of what it costs them to store and search it.</p>
+</section>
+
+<section>
+<h2>7 Conclusion and Next Steps</h2>
+<p>We asked whether agent traces need a new database. For the questions we tested, with one user at a time, the answer is no. Parquet files with indexes answer 581 of 587 queries in under five seconds on {{runs_m}} runs, take barely more space than the files without indexes, and accept a day of new data in under a minute. Plain files are not enough once people search the text. LanceDB is a good choice when most questions are look-ups, at {{lance_x}} times the space.</p>
+<p>Two gaps remain, and neither is about the choice of database. Searches for very common text are still slow, because every match has to be read and confirmed; showing the first matches at once and counting the rest afterwards may serve people better. And a model cannot yet be handed a trace with confidence, because every simple way of shortening one loses some of the evidence. {{todo:This paragraph will also cover several users and search by meaning once those results are in.}}</p>
+<p>The next steps are to build shortened views that keep all four kinds of evidence, to test whether a model answers questions correctly from them, and to add access rules and deletion to the store.</p>
+</section>
+
+<section>
+<h2>References</h2>
+<ol class="ref">
+<li>TrajectoryDB: A New Database for Agent Trajectories. arXiv:2609.07782, 2026.</li>
+<li>OpenTelemetry. Semantic conventions for generative AI systems. opentelemetry.io/docs/specs/semconv/gen-ai.</li>
+<li>Apache Software Foundation. Apache Parquet file format. parquet.apache.org.</li>
+<li>M. Raasveldt and H. Mühleisen. DuckDB: an embeddable analytical database. In Proc. SIGMOD, 2019.</li>
+<li>J. Zobel and A. Moffat. Inverted files for text search engines. ACM Computing Surveys 38(2), 2006.</li>
+<li>Lance: Efficient Random Access in Columnar Storage through Adaptive Structural Encodings. arXiv:2504.15247, 2025.</li>
+<li>SeaweedFS. github.com/seaweedfs/seaweedfs.</li>
+<li>TRAIL: Trace Reasoning and Agentic Issue Localization. arXiv:2505.08638, 2025.</li>
+<li>Which Agent Causes Task Failures and When? On Automated Failure Attribution of LLM Multi-Agent Systems. arXiv:2505.00212, 2025.</li>
+<li>ClickHouse. OpenTelemetry exporter and traces schema. clickhouse.com/docs.</li>
+<li>Grafana Labs. Tempo Parquet backend. grafana.com/docs/tempo.</li>
+<li>S. Melnik et al. Dremel: interactive analysis of web-scale datasets. Proc. VLDB Endowment 3(1), 2010.</li>
+</ol>
+<p>{{todo:To come: references for the main datasets (SWE-ZERO, HAL, Exgentic, AgentRx), and the command and code version that reproduce every number.}}</p>
+</section>
+</article>
+<div id="tip" hidden></div>
+<script>{
+const D=/*DATA*/null,$=id=>document.getElementById(id),C=n=>`var(--${n})`;
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const t=(x,y,s,a='start',c='')=>`<text x="${x}" y="${y}" text-anchor="${a}" class="${c}">${esc(s)}</text>`;
+const r=(x,y,w,h,f,tip)=>`<rect x="${x}" y="${y}" width="${Math.max(1,w)}" height="${h}" rx="2" fill="${C(f)}" data-t="${esc(tip)}"/>`;
+const l=(x1,y1,x2,y2,c)=>`<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" class="${c}"/>`;
+const f=x=>x<.1?x.toFixed(3):x<1?x.toFixed(2):x<100?x.toFixed(1):x.toFixed(0),k=x=>x>=1e6?x/1e6+'M':x>=1e3?x/1e3+'k':x;
+const set=(s,h,b)=>{s.setAttribute('height',h);s.innerHTML=b};
+const F={
+f1a(s,w){const x0=118,u=w-x0-42;set(s,D.groups.length*34,D.groups.map((g,i)=>{const y=i*34,p=v=>v<.001?'<0.1%':(100*v).toFixed(1)+'%';return t(0,y+18,g.name)+r(x0,y+4,g.runs*u,10,'grey',g.name+': '+p(g.runs)+' of runs')+r(x0,y+16,g.bytes*u,10,'plain',g.name+': '+p(g.bytes)+' of bytes')+t(x0+Math.max(g.runs,g.bytes)*u+6,y+20,p(g.bytes),'start','m')}).join(''))},
+f1b(s,w){const h=250,a=500,b=1.2e6,X=v=>34+(w-44)*Math.log(v/a)/Math.log(b/a),Y=q=>h-34-q*(h-60);let o='';for(const q of[0,.5,1])o+=l(34,Y(q),w-10,Y(q),'ax')+t(28,Y(q)+4,q*100+'%','end','m');for(const v of[1e3,1e4,1e5,1e6])o+=t(X(v),h-14,k(v),'middle','m');
+for(const v of[32e3,128e3])o+=l(X(v),16,X(v),Y(0),'lim')+t(X(v),11,k(v),'middle','m');
+for(const[n,c,m]of[['logged','grey','every call in full'],['stored','plain','each message once']]){const p=D.cdf[n].map((v,i)=>[v,(i+1)*.02]);o+=`<polyline fill="none" stroke="${C(c)}" stroke-width="2.5" points="${p.map(([v,q])=>X(v)+','+Y(q)).join(' ')}"/>`+p.map(([v,q])=>`<circle cx="${X(v)}" cy="${Y(q)}" r="7" fill="transparent" data-t="${m}: ${Math.round(q*100)}% of runs have at most ${v.toLocaleString('en')} tokens"/>`).join('')}set(s,h,o)},
+f2(s,w){const M=Math.max(...D.steps.map(x=>x.input||0)),x0=104,u=(w-x0-92)/M;let n=0;set(s,D.steps.length*21,D.steps.map((x,i)=>{const y=i*21,call=x.kind=='model call';let b=t(0,y+14,(i+1)+' '+(call?'model call':'tool call'));if(call){const old=x.repeated||0,nw=x.input-old;b+=(old?r(x0,y+3,old*u,14,'grey',old+' tokens sent before'):'')+(nw?r(x0+old*u+(old?2:0),y+3,nw*u,14,'plain',nw+' new tokens'):'')+t(x0+x.input*u+8,y+14,x.failed?x.input+', failed':x.input.toLocaleString('en'),'start','m')}else b+=r(x0,y+3,x.output*u,14,'indexed',x.output+' tokens returned')+t(x0+x.output*u+8,y+14,x.output,'start','m');return b}).join(''))},
+f4(s,w){const N={plain:'Plain Parquet',indexed:'Indexed Parquet',lance:'LanceDB'},K={all:['grey','whole store'],text:['plain','text'],index:['indexed','text index'],rest:['lance','steps, runs and other indexes']},x0=118,u=(w-x0-62)/320e9;set(s,132,Object.keys(N).map((e,i)=>{const y=i*44+6;let x=x0,o=t(0,y+20,N[e]),sum=0;for(const p in K){const v=D.size[e][p];if(!v)continue;const z=Math.round(v/1e9);o+=r(x,y,v*u-2,30,K[p][0],K[p][1]+': '+z+' GB');if(p!='all'&&v*u>34)o+=`<text x="${x+v*u/2}" y="${y+20}" text-anchor="middle" style="fill:#111">${z}</text>`;x+=v*u;sum+=v}return o+t(x+6,y+20,Math.round(sum/1e9)+' GB')}).join(''))},
+f5(s,w){const x0=w<500?132:190,X=v=>x0+(w-x0-16)*Math.log(v/.005)/Math.log(300/.005),H=D.classes.length*38;let o='';for(const v of[.01,.1,1,10,100])o+=l(X(v),0,X(v),H,'ax')+t(X(v),H+18,v+' s','middle','m');o+=l(X(5),0,X(5),H,'lim');
+D.classes.forEach((c,i)=>{const y=i*38;o+=t(0,y+23,c.name);['plain','indexed','lance'].forEach((e,j)=>{const[m,z,n]=c[e],v=y+10+j*9,tip=`${c.name}, ${{plain:'plain Parquet',indexed:'indexed Parquet',lance:'LanceDB'}[e]}: median ${f(m)} s, slowest ${f(z)} s, ${n} of ${c.n} over 5 s`;o+=`<g data-t="${esc(tip)}"><line x1="${X(m)}" y1="${v}" x2="${X(z)}" y2="${v}" stroke="${C(e)}" stroke-width="2.5"/><circle cx="${X(m)}" cy="${v}" r="4" fill="${C(e)}"/></g>`})});set(s,H+24,o)},
+f6(s,w){const K=[['copy','indexed','indexed, full local copy'],['index','plain','indexed, texts on S3'],['direct','grey','indexed, all on S3'],['lance','lance','LanceDB, all on S3']],nar=w<560,x0=nar?0:200,M=Math.max(...D.s3.flatMap(q=>K.map(a=>q[a[0]]||0))),u=(w-x0-60)/M,S=nar?90:74;set(s,D.s3.length*S,D.s3.map((q,i)=>{const y=i*S,y1=y+(nar?20:4);return t(0,y+(nar?13:33),q.name.length>30?q.name.slice(0,28)+'…':q.name)+K.map(([a,c,n],j)=>q[a]==null?t(x0,y1+j*15+11,'to come','start','m'):r(x0,y1+j*15,q[a]*u,12,c,q.name+', '+n+': '+f(q[a])+' s')+t(x0+q[a]*u+6,y1+j*15+11,f(q[a]),'start','m')).join('')}).join(''))}};
+const draw=s=>F[s.id](s,s.clientWidth),ro=new ResizeObserver(es=>es.forEach(e=>{const w=Math.round(e.contentRect.width);if(e.target._w!=w){e.target._w=w;draw(e.target)}}));
+for(const id in F)ro.observe($(id));
+const tip=$('tip');addEventListener('pointermove',e=>{const g=e.target.closest?.('[data-t]');tip.hidden=!g;if(g){tip.textContent=g.dataset.t;tip.style.left=Math.max(8,Math.min(e.clientX+12,innerWidth-tip.offsetWidth-8))+'px';tip.style.top=e.clientY+14+'px'}});
+}</script>
+</body>
+</html>
