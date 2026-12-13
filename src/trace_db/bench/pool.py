@@ -162,7 +162,7 @@ def _root(task: dict[str, Any]) -> Path:
 
 
 def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
-    from trace_db.bench.sources import exgentic, hal, labelled, sessions, tracelab
+    from trace_db.bench.sources import codetrace, exgentic, hal, labelled, sessions, tracelab
     from trace_db.bench.sources import trajectories as tj
     from trace_db.bench.sources.units import Part, iter_units
 
@@ -177,6 +177,7 @@ def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
     root = _root(task)
     part = Part(**task["part"]) if "part" in task else None
     special = "tracelab" if task.get("root") == "url" else SPECIAL.get(task["repo"])
+    runs = codetrace.table(root, list(codetrace.META)) if task["repo"] == codetrace.REPO else {}
     with open(shard_tmp, "wb") as out:
         for stored, orig, size in task["files"]:
             cov: Counter[str] = Counter()
@@ -186,6 +187,8 @@ def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
                     units: Any = (("hal", i, x) for i, x in enumerate(hal.archive_units(root / stored, scratch)))
                 elif special == "tracelab":
                     units = (("tracelab", i, u) for i, u in tracelab.iter_sessions(root / stored))
+                elif runs:
+                    units = codetrace.units(root, stored, runs)
                 else:
                     units = iter_units(root / stored, name=orig.rsplit("/", 1)[-1], part=part)
                 for kind, i, payload in units:
@@ -208,6 +211,14 @@ def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
                             doc = exgentic.row_to_otlp(payload)
                             rt_ok = not exgentic.source_diff(payload, doc)
                             fmt, digest = "exgentic", _sha(str(payload.get("session_id")).encode())
+                        elif kind == "codetrace":
+                            maybe = codetrace.to_otlp(payload, source=src)
+                            if maybe is None:
+                                cov["no_steps"] += 1
+                                continue
+                            doc = maybe
+                            rt_ok = tj.otlp_to_unit(doc) == payload
+                            fmt, digest = "trajectory", _sha(text_bytes(tj._dumps(payload)))
                         elif task.get("root") == "labelled" and orig.endswith(".parquet"):
                             run = labelled.ww_run(payload)  # the labels stop here
                             doc = labelled.ww_to_otlp(run, source=src)

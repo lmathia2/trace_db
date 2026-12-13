@@ -1,4 +1,4 @@
-"""Agent runs whose failures people marked (TRAIL, Who&When).
+"""Agent runs whose failures people marked (TRAIL, Who&When; CodeTraceBench is in ``codetrace``).
 
 The runs join the pool like any other source. The marks never do: the run converters below drop
 every label field, and ``build_labels`` writes the marks to ``data/labels/`` (outside the pool and
@@ -20,6 +20,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from trace_db.bench.sources import codetrace
 from trace_db.bench.sources.trajectories import CLIENT, INTERNAL, _dumps, _hex, unit_to_otlp
 from trace_db.otlp import attrs_from_mapping, attrs_index, canonicalize, from_any, iso_to_unix_nano, iter_spans
 
@@ -37,6 +38,8 @@ SOURCES = (
                    "openinference", ("GAIA/*.json", "SWE Bench/*.json")),
     LabelledSource("Kevin355/Who_and_When", "59b9fcba1aaed7bbf206b5f4d3c68b8face2f49c", None,
                    "who_and_when", ("*.parquet",)),
+    LabelledSource(codetrace.REPO, "aa213b84ffb6690fc37ca15766d6ca174ec36d4d", "mit",
+                   "codetrace", ("bench_artifacts/full/*.tar.zst",)),
 )  # fmt: skip
 
 # --------------------------------------------------------------------------- TRAIL runs
@@ -211,7 +214,7 @@ def build_labels(raw: Path, out: Path) -> dict[str, Any]:
     import pyarrow.parquet as pq
 
     rows: list[dict[str, Any]] = []
-    trail, ww = SOURCES
+    trail, ww, ct = SOURCES
     d = raw / trail.repo.replace("/", "__")
     for folder, marks in (("GAIA", "gaia"), ("SWE Bench", "swe_bench")):
         for p in sorted((d / folder).glob("*.json")):
@@ -222,6 +225,9 @@ def build_labels(raw: Path, out: Path) -> dict[str, Any]:
         for i, row in enumerate(pq.read_table(p).to_pylist()):
             src = {"repo": ww.repo, "revision": ww.revision, "path": p.name, "unit": str(i)}
             rows.append({"source": ww.repo, **ww_label(row, src)})
+    d = raw / ct.repo.replace("/", "__")
+    if (d / codetrace.TABLE).exists():
+        rows += [{"source": ct.repo, **x} for x in codetrace.labels(d, ct.revision)]
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(".tmp")
     tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
