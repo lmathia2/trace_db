@@ -55,6 +55,8 @@ def publish(home: Path | str, batches: list[dict[str, Any]], seen: int) -> int:
         for s in b["shards"] if b["dir"] not in old else []:
             if not place.exists(f"{b['dir']}/shards/{s:05d}/postings.parquet"):
                 raise RuntimeError(f"batch {b['id']} lacks shard {s}")
+        if b["shards"] != list(range(len(b["shards"]))):  # readers number the shards of all batches in a row
+            raise RuntimeError(f"the shards of batch {b['id']} are not numbered from 0 without gaps")
     new = {"version": seen + 1, "published": time.time(), "batches": batches}
     if not place.swap("catalog.json", json.dumps(new).encode(), tag):
         raise Conflict(f"version {seen} was replaced")
