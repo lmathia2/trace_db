@@ -48,15 +48,13 @@ _STOP = (
 STOP = frozenset(_STOP.split())
 COLUMNS = ("record", "gen_ai_tool_call_result", "status_message")
 
+# Each step is scored where it is read: joining steps to words would copy the text once per word.
 SQL_TOP = """
-WITH q AS (SELECT unnest($terms) AS term, unnest($idf) AS idf),
-d AS (SELECT trace_id, span_id, concat_ws(chr(10), record, gen_ai_tool_call_result, status_message) AS t
-      FROM read_parquet($files) {where}),
-h AS (SELECT trace_id, span_id, strlen(t) AS len, lower(t) AS t FROM d WHERE {any}),
-s AS (SELECT trace_id, span_id, len, idf, (length(t) - length(replace(t, term, ''))) / length(term) AS tf
-      FROM h, q)
-SELECT trace_id, span_id, sum(idf * tf * {k} / (tf + {k1} * (1 - {b} + {b} * len / $avg_len))) AS score
-FROM s WHERE tf > 0 GROUP BY 1, 2 ORDER BY score DESC, trace_id, span_id LIMIT {top}"""
+WITH d AS (SELECT trace_id, span_id, concat_ws(chr(10), record, gen_ai_tool_call_result, status_message) AS t
+           FROM read_parquet($files) {where}),
+h AS (SELECT trace_id, span_id, {k1} * (1 - {b} + {b} * strlen(t) / $avg_len) AS norm, lower(t) AS t FROM d),
+s AS (SELECT trace_id, span_id, norm, {counts} FROM h WHERE {any})
+SELECT trace_id, span_id, {score} AS score FROM s ORDER BY score DESC, trace_id, span_id LIMIT {top}"""
 
 Question = dict[str, Any]
 Gold = dict[str, Any]
@@ -249,10 +247,14 @@ def metrics(qs: list[Question], golds: list[Gold], scope: str) -> dict[str, Any]
 
 def top_sql(model: dict[str, Any], qid: str, where: str = "") -> tuple[str, dict[str, Any]]:
     """The same ranking for one question as a DuckDB query, with its parameters except ``files``."""
-    use = [(t, w) for q, t, w in model["use"] if q == qid]
-    some = " OR ".join(f"contains(lower(t), '{t}')" for t, _ in use)  # terms are [a-z0-9_]+
-    sql = SQL_TOP.format(where=where, any=some, k=K1 + 1, k1=K1, b=B, top=TOP)
-    return sql, {"terms": [t for t, _ in use], "idf": [w for _, w in use], "avg_len": model["avg_len"]}
+    use = [(t, w) for q, t, w in model["use"] if q == qid]  # terms are [a-z0-9_]+
+    some = " OR ".join(f"contains(t, '{t}')" for t, _ in use)
+    counts = ", ".join(
+        f"(length(t) - length(replace(t, '{t}', ''))) / {len(t)} AS n{i}" for i, (t, _) in enumerate(use)
+    )
+    score = " + ".join(f"{w} * n{i} * {K1 + 1} / (n{i} + norm)" for i, (_, w) in enumerate(use))
+    sql = SQL_TOP.format(where=where, any=some, counts=counts, score=score, k1=K1, b=B, top=TOP)
+    return sql, {"avg_len": model["avg_len"]}
 
 
 def _files_of(files: list[str], traces: list[str]) -> list[str]:
