@@ -247,3 +247,44 @@ def build(home: Path, out: Path, max_gb: float = 12.0, files: int = 4) -> dict[s
         json.dumps({"tables": log, "shards": n, "source": str(home), "version": cat["version"]})
     )
     return log
+
+
+def _append(a: dict[str, Any]) -> dict[str, Any]:
+    """Add one batch to the four tables and index just the new rows. The run tables come last: a reader finds a run
+    only once its steps and texts are there. Each table changes atomically, the four together do not."""
+    import lance
+
+    t0 = time.time()
+    out: dict[str, Any] = {}
+    for table in ("texts", "steps", "by_source", "runs"):
+        t1 = time.time()
+        ds = lance.dataset(f"{a['out']}/{table}.lance")
+        dirs = a["shards"] if table in ("texts", "steps") else [(a["first"], a["dir"])]
+        schema = ds.schema
+        rows = (b for t in _batches(a["home"], table, dirs) for b in t.cast(schema).to_batches())
+        lance.write_dataset(
+            pa.RecordBatchReader.from_batches(schema, rows), ds, mode="append", max_rows_per_file=FILE_ROWS
+        )
+        t2 = time.time()
+        ds = lance.dataset(f"{a['out']}/{table}.lance")
+        ds.optimize.optimize_indices(num_indices_to_merge=0)
+        out[table] = {"write_s": round(t2 - t1, 2), "index_s": round(time.time() - t2, 2)}
+    return {"seconds": round(time.time() - t0, 2), "tables": out}
+
+
+def append(home: Path, batch: str, out: Path, max_gb: float = 8.0) -> dict[str, Any]:
+    """Add a batch of an indexed store (``batches/00007``) to the Lance tables."""
+    built = json.loads((out / "built.json").read_text())
+    first = built["shards"]
+    names = sorted(int(p.name) for p in (home / batch / "shards").iterdir() if p.is_dir())
+    a = {"home": str(home), "dir": batch, "out": str(out), "first": first,
+         "shards": [(first + i, f"{batch}/shards/{s:05d}") for i, s in enumerate(names)]}  # fmt: skip
+    lim = guarded.Limits(budget=int(max_gb * GB), workers=1)
+    (r,) = guarded.run(_append, [guarded.Job(batch, a, int(max_gb * 0.9 * GB))], lim)
+    if r.status != "ok":
+        raise RuntimeError(f"{batch}: {r.status} {r.value}, peak {r.peak / GB:.1f} GB")
+    built["shards"] = first + len(names)
+    tmp = out / "built.json.tmp"
+    tmp.write_text(json.dumps(built))
+    tmp.replace(out / "built.json")
+    return {**r.value, "peak_gb": round(r.peak / GB, 2)}
