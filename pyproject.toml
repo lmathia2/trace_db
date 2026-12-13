@@ -12,7 +12,7 @@ dependencies = []
 lance = ["pylance", "lancedb", "pyarrow"]
 duckdb = ["duckdb", "pyarrow"]
 parquet = ["pyarrow"]
-bench = ["trace-db[lance,duckdb]", "huggingface-hub", "fsspec", "zstandard"]
+bench = ["trace-db[lance,duckdb]", "huggingface-hub", "fsspec", "zstandard", "polars>=1.30"]
 hal = ["cryptography"]  # HAL trace archives are Fernet-encrypted (anti-contamination, public key)
 all = ["trace-db[lance,duckdb,bench,hal]"]
 
