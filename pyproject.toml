@@ -13,6 +13,7 @@ lance = ["pylance", "lancedb", "pyarrow"]
 duckdb = ["duckdb", "pyarrow"]
 parquet = ["pyarrow"]
 bench = ["trace-db[lance,duckdb]", "huggingface-hub", "fsspec", "zstandard", "polars>=1.30"]
+embed = ["sentence-transformers>=5", "torch", "torchvision", "pillow"]  # search by meaning, local models only
 hal = ["cryptography"]  # HAL trace archives are Fernet-encrypted (anti-contamination, public key)
 all = ["trace-db[lance,duckdb,bench,hal]"]
 
@@ -62,5 +63,5 @@ packages = ["trace_db"]
 mypy_path = "src"
 
 [[tool.mypy.overrides]]
-module = ["pyarrow", "pyarrow.*", "fsspec", "fsspec.*", "zstandard"]
+module = ["pyarrow", "pyarrow.*", "fsspec", "fsspec.*", "zstandard", "torch", "sentence_transformers"]
 ignore_missing_imports = true

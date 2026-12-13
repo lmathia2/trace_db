@@ -100,6 +100,12 @@ def main(argv: list[str] | None = None) -> None:
     fs = sub.add_parser("failure-search", help="rank all steps for each human failure description")
     fs.add_argument("--workers", type=int, default=8)
     fs.add_argument("--max-gb", type=float, default=16.0, help="hard memory limit for all processes")
+    ms = sub.add_parser("meaning-search", help="failure search by meaning on a random sample (needs the embed extra)")
+    ms.add_argument("--base", required=True, metavar="RUN_DIR", help="finished failure-search run to compare with")
+    ms.add_argument("--files", required=True, help="JSON list of the store files that run searched")
+    ms.add_argument("--n", type=int, default=100_000, help="sampled steps")
+    ms.add_argument("--models", nargs="+", default=["gemma2"], choices=["gemma2", "qwen3"])
+    ms.add_argument("--max-gb", type=float, default=16.0, help="hard memory limit for all processes")
     dd = sub.add_parser("dedup", help="label cross-repo duplicate runs in the v3 pool (resumable)")
     dd.add_argument("--workers", type=int, default=8)
     dd.add_argument("--max-gb", type=float, default=16.0, help="hard memory limit for the signature step")
@@ -206,6 +212,14 @@ def main(argv: list[str] | None = None) -> None:
         from trace_db.bench import failure_search
 
         print(failure_search.run(workers=args.workers, max_gb=args.max_gb))
+    elif args.cmd == "meaning-search":
+        import json
+        from pathlib import Path
+
+        from trace_db.bench import meaning_search
+
+        files = json.loads(Path(args.files).read_text())
+        print(meaning_search.run(Path(args.base), files, n=args.n, models=tuple(args.models), max_gb=args.max_gb))
     elif args.cmd == "dedup":
         import json as _json
 
