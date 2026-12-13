@@ -255,10 +255,7 @@ class IndexedConn(parquet_pool.PoolConn):
             used = list(TEXT_COLS)
         rows, texts = [], []
         for shard, run in where:
-            t = self.con.sql(
-                f"SELECT *, {shard}::INTEGER AS shard FROM {self.files('steps', [shard])} WHERE run = {run}"
-            )
-            t = t.to_arrow_table()
+            t = self._run_steps(shard, run)
             rows.append(t)
             if used:
                 ids = pa.chunked_array([c for x in used for c in t.column(f"{x}_id").chunks]).drop_null().unique()
@@ -266,9 +263,7 @@ class IndexedConn(parquet_pool.PoolConn):
                     keep = pc.is_in(t.column("span_id"), pa.array(p["ids"], t.schema.field("span_id").type))
                     ids = t.filter(keep).column("record_id").drop_null().unique()
                 if len(ids):
-                    path = self.path("texts", shard)
-                    got = self.texts.read(path, self.texts.groups(path, ids.cast(pa.int32())))
-                    got = got.filter(pc.is_in(got.column("text"), ids.cast(pa.int32())))
+                    got = self._read_texts(shard, ids.cast(pa.int32()))
                     texts.append(got.append_column("shard", pa.array([shard] * got.num_rows, pa.int32())))
         if not rows:
             rows = [self.con.sql("SELECT *, 0::INTEGER AS shard FROM spans LIMIT 0").to_arrow_table()]
@@ -282,6 +277,16 @@ class IndexedConn(parquet_pool.PoolConn):
         body = f"(SELECT r.* EXCLUDE (shard), {cols} FROM run_rows r {joins})"
         sql = re.sub(r"\bFROM spans\b", f"FROM {body} AS spans", sql)
         return self.con.sql(sql, params={k: v for k, v in p.items() if f"${k}" in sql})
+
+    def _run_steps(self, shard: int, run: int) -> pa.Table:
+        sql = f"SELECT *, {shard}::INTEGER AS shard FROM {self.files('steps', [shard])} WHERE run = {run}"
+        return self.con.sql(sql).to_arrow_table()
+
+    def _read_texts(self, shard: int, ids: pa.Array) -> pa.Table:
+        """(text, t) of these texts of a shard."""
+        path = self.path("texts", shard)
+        got = self.texts.read(path, self.texts.groups(path, ids))
+        return got.filter(pc.is_in(got.column("text"), ids))
 
     def _sql(self, name: str, params: dict[str, Any]) -> list[tuple[Any, ...]]:
         sql = parquet_pool.SQL_POOL[name]
@@ -417,6 +422,10 @@ class IndexedConn(parquet_pool.PoolConn):
         self.con.unregister("found")
         pa.default_memory_pool().release_unused()
 
+    def _numbered(self) -> str:
+        """All steps with their shard."""
+        return f"(SELECT *, file_index AS shard FROM {self.files('steps')})"
+
     def _steps(self, shards: list[int] | None = None, name: str = "") -> str:
         """Steps with their shard; only the shards that ``name`` has hits in."""
         if name:
@@ -438,10 +447,9 @@ class IndexedConn(parquet_pool.PoolConn):
         self.hits("h", p["phrase"])
         key = "(shard::BIGINT << 32) | "
         self.con.execute(f"CREATE OR REPLACE TEMP TABLE hk AS SELECT {key} text AS k FROM h")
-        steps = f"(SELECT *, file_index AS shard FROM {self.files('steps')})"
         return self.con.execute(
             f"""
-            WITH t AS (SELECT trace_id, source, count(*) AS n FROM {steps}
+            WITH t AS (SELECT trace_id, source, count(*) AS n FROM {self._numbered()}
                        WHERE {key} record_id IN (SELECT k FROM hk)
                           OR {key} gen_ai_tool_call_result_id IN (SELECT k FROM hk)
                           OR contains(error_type, $phrase) OR contains(status_message, $phrase) GROUP BY 1, 2)
