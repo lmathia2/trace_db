@@ -70,9 +70,9 @@ def entry(home: Path, number: int, name: str = "") -> dict[str, Any]:
 
 def batch_files(root: Path) -> list[Path]:
     """What readers of a batch need; the rest of its directory is left over from building it."""
-    top = ("runs", "by_source", "terms", "rterms", "continued")
+    top = ("runs", "by_source", "rterms", "continued")
     files = [root / "built.json", *(p for n in top if (p := root / f"{n}.parquet").exists())]
-    return files + [p for p in sorted((root / "shards").glob("*/*.parquet")) if p.name != "terms.parquet"]
+    return files + sorted((root / "shards").glob("*/*.parquet"))
 
 
 def _next(home: Path) -> int:

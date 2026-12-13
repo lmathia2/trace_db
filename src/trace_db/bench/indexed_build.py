@@ -359,24 +359,20 @@ def long_words(shard: Path) -> int:
     return (shard / "long.parquet").stat().st_size
 
 
-def _word_lists(a: dict[str, Any]) -> int:
-    """One sorted list of the words of all shards, and one sorted by the words spelled backwards, so that words
-    with a given end are found as fast as words with a given beginning."""
+def _word_list(a: dict[str, Any]) -> int:
+    """``rterms.parquet``: the words of all shards, sorted by the words spelled backwards, so that a word or all
+    words with a given end are found in one place. The lists of the shards serve words with a given beginning."""
     root = Path(a["root"])
-    src = f"""(SELECT term, parse_filename(parse_path(filename)[-2])::INTEGER AS shard, texts
-               FROM read_parquet('{root}/shards/*/terms.parquet', filename = true))"""
-    size = 0
-    for name, word in (("terms", "term"), ("rterms", "reverse(term)")):
-        to = root / f"{name}.parquet"
-        if not to.exists():
-            con = _con(a["mem"], a["threads"], root / "terms.spill")
-            con.execute(f"""COPY (SELECT {word} AS term, shard, texts FROM {src} WHERE term <> '{LONG}' ORDER BY 1, 2)
-                            TO '{to}.tmp' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 60000)""")
-            con.close()
-            os.replace(f"{to}.tmp", to)
-        size += to.stat().st_size
+    to = root / "rterms.parquet"
+    con = _con(a["mem"], a["threads"], root / "terms.spill")
+    con.execute(f"""COPY (SELECT reverse(term) AS term, parse_filename(parse_path(filename)[-2])::INTEGER AS shard, texts
+                          FROM read_parquet('{root}/shards/*/terms.parquet', filename = true)
+                          WHERE term <> '{LONG}' ORDER BY 1, 2)
+                    TO '{to}.tmp' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 60000)""")
+    con.close()
+    os.replace(f"{to}.tmp", to)
     shutil.rmtree(root / "terms.spill", ignore_errors=True)
-    return size
+    return to.stat().st_size
 
 
 def _runs(a: dict[str, Any]) -> int:
@@ -494,17 +490,15 @@ def run(root: Path | None = None, source: Path | None = None, sample: int = 0, s
     (n_runs,) = each(_runs, [job], "runs", 1)
     job = guarded.Job("words", {"root": str(root), "mem": min(8.0, max_gb * 0.6), "threads": 8},
                       int(min(11.0, max_gb * 0.9) * GB))  # fmt: skip
-    (words_bytes,) = each(_word_lists, [job], "words", 1)
+    (words_bytes,) = each(_word_list, [job], "words", 1)
     if not keep_cut:
         shutil.rmtree(cut, ignore_errors=True)
-        for f in (root / "shards").glob("*/terms.parquet"):
-            f.unlink()
     by = {json.loads(x)["shard"]: json.loads(x) for x in log.read_text().splitlines()}
     size = {}
     for v in by.values():
         for k, b in v["bytes"].items():
             size[k] = size.get(k, 0) + b
-    size["terms"] = words_bytes
+    size["rterms"] = words_bytes
     out = {"built": datetime.now(UTC).isoformat(timespec="seconds"), "runs": n_runs, "shards": len(by),
            "rows": sum(v["rows"] for v in by.values()), "texts": sum(v["texts"] for v in by.values()),
            "raw_text": sum(v["raw"] for v in by.values()), "given_text": sum(sum(v["given"].values()) for v in by.values()),

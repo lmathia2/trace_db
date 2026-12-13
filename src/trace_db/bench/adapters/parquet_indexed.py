@@ -32,6 +32,7 @@ from trace_db.bench import s3local
 from trace_db.bench.adapters import parquet_pool, parquet_spans, pool_search
 from trace_db.bench.adapters.base import Mode
 from trace_db.bench.indexed_build import (
+    LONG,
     MAX_TERM,
     PAYLOAD,
     SEARCHED,
@@ -195,10 +196,9 @@ class IndexedConn(parquet_pool.PoolConn):
                            any_value(outcome) AS outcome, max(n_spans) AS n_spans
                     FROM u SEMI JOIN pieces USING (trace_id) GROUP BY 1"""
             self.con.execute(f"CREATE VIEW {view} AS {parts}")
-        for name in ("terms", "rterms"):
-            parts = " UNION ALL ".join(f"SELECT term, shard + {n} AS shard, texts FROM read_parquet('{d}/{name}.parquet')"
-                                       for d, n in zip(dirs, self.base, strict=False))  # fmt: skip
-            self.con.execute(f"CREATE VIEW {name} AS {parts}")
+        parts = " UNION ALL ".join(f"SELECT term, shard + {n} AS shard, texts FROM read_parquet('{d}/rterms.parquet')"
+                                   for d, n in zip(dirs, self.base, strict=False))  # fmt: skip
+        self.con.execute(f"CREATE VIEW rterms AS {parts}")
         self.con.execute("CREATE TABLE shard_of (filename VARCHAR, shard INTEGER)")
         self.con.execute("INSERT INTO shard_of SELECT unnest($1), unnest(range($2))",
                          [[f"{s}/steps.parquet" for s in self.shards], len(self.shards)])  # fmt: skip
@@ -279,19 +279,19 @@ class IndexedConn(parquet_pool.PoolConn):
         w, before, after = word
         if len(w) > MAX_TERM or not shards:  # only fingerprints can tell
             return []
-        key, src = w, "terms"
-        if before and not after:
-            key, src = w[::-1], "rterms"
-        if before and after:
-            where = "contains(term, $1)"
-        elif before or after:
-            where = "term >= $1 AND term < $1 || chr(127)"  # words are ASCII
-        else:
-            where = "term = $1"
-        if len(shards) < len(self.shards):
+        some = len(shards) < len(self.shards)
+        if after and (not before or len(shards) < len(self.shards) // 2):  # the word lists of these shards
+            where = "contains(term, $1)" if before else "term >= $1 AND term < $1 || chr(127)"  # words are ASCII
+            sql = f"""SELECT o.shard, term, texts FROM {self.files("terms", shards, ", filename = true")} f
+                      JOIN shard_of o ON o.filename = replace(f.filename, '/terms.', '/steps.')
+                      WHERE {where} AND term <> '{LONG}'"""
+            return self.con.execute(sql, [w]).fetchall()
+        # the list of all shards, which is sorted by the words spelled backwards
+        where = "contains(term, $1)" if after else "term >= $1 AND term < $1 || chr(127)" if before else "term = $1"
+        if some:
             where += f" AND shard IN ({', '.join(map(str, shards))})"
-        got = self.con.execute(f"SELECT shard, term, texts FROM {src} WHERE {where}", [key]).fetchall()
-        return [(s, t[::-1], n) for s, t, n in got] if src == "rterms" else got
+        got = self.con.execute(f"SELECT shard, term, texts FROM rterms WHERE {where}", [w[::-1]]).fetchall()
+        return [(s, t[::-1], n) for s, t, n in got]
 
     def _long(self, shard: int, word: tuple[str, bool, bool]) -> pa.Array:
         """Texts of the shard with a word of more than ``MAX_TERM`` letters that ``word`` may be part of."""
