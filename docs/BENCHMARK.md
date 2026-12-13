@@ -217,11 +217,13 @@ Load of 2026-12-11 (Mac16,9, M4 Max, 64 GB; pyarrow 26.0.1; commits 9ed2687 and 
 770,323,149 spans, 1,722 files, 176.3 GB against 223.7 GB of OTLP+zstd frames (0.79x). 86 minutes, peak 12.13 GB
 for all processes, no swap. `record` is 154 GB of it.
 
-Labelled runs (`bench/sources/labelled.py`): TRAIL (148 runs) and Who&When (184 runs) are in the same store as
-everything else, loaded on 2026-12-12 as 4 further files; total 16,641,615 traces, 770,334,967 spans. Their human
-failure labels are **not** in the store: the label fields are stripped before conversion, and `trace-bench labels`
-writes them to `data/labels/failures.jsonl`. TRAIL's terms forbid resharing it publicly, so neither the runs nor
-the labels may leave the machine.
+Labelled runs (`bench/sources/labelled.py`, `codetrace.py`) are in the same store as everything else, added on
+2026-12-12: TRAIL (148 runs), Who&When (184) and CodeTraceBench (2,986 of 3,316; the rest have no agent log). Total:
+16,644,601 traces, 770,788,177 spans, 1,751 files. Their human failure labels are **not** in the store: the converters
+refuse label fields, and `trace-bench labels` writes them to `data/labels/failures.jsonl`, by trace and span id. Marks
+that cannot be tied to a step keep a `problem` and are not scored. For CodeTraceBench only marks that quote their step
+count (10,688 of 19,040, in 1,048 runs): its step numbers alone are not reliable. TRAIL's terms forbid resharing it
+publicly, so neither the runs nor the labels may leave the machine.
 
 #### Queries on the full pool (`trace-bench workload-pool`, `trace-bench run-pool`)
 
@@ -239,6 +241,22 @@ Expected answers come from plain Python over the pool, never from the store.
   for Q11, 17% for Q8, 11% for Q5). The likely cause is that it reorders conditions by measured speed. Compare
   I/O of those classes as a median over passes, with `io_spread` as the noise level.
 - `run-pool --rescore RUN_DIR` recomputes the statistics of a finished run from its saved samples.
+- The reference run `20261212T214649Z_corpus-v3` was made before CodeTraceBench was added (16,641,615 traces). Its
+  workload is kept in the run directory as `queries.json`. All 587 queries were checked again after the addition.
+
+#### Failure search (`trace-bench failure-search`)
+
+Question: a person's description of a failure. Answer: the step they marked. 832 distinct descriptions from TRAIL and
+Who&When (CodeTraceBench marks steps but does not describe the failures). Two scopes: the whole pool, and the run
+known to have failed. Reported: recall@10, recall@20, MRR, and inside a run also what random order would give.
+
+- The ranker is the lexical baseline: BM25 over each step's text with the 8 rarest words of the description, as
+  substrings. One pass scores all steps for all questions and counts those above each gold step, so ranks are exact.
+  `failure_search.top_sql` is the same ranking as a DuckDB query.
+- Descriptions that repeat six words in a row of their step (`quote`) or have at most eight words (`vague`) are
+  reported apart from the others (`described`).
+- Whole-pool recall is a lower bound: a similar failure in an unlabelled run counts as a miss.
+- Inside a run, compare with chance: half of the labelled runs have 11 steps or fewer.
 
 ## Reference results
 
