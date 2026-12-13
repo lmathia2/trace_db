@@ -20,7 +20,8 @@ def _record(kind: str) -> str:
 def test_new_text_drops_the_repeated_conversation() -> None:
     assert ms.new_text(_record("LLM")) == "step\nthe answer"
     assert ms.new_text(_record("TOOL") + "\nfailed") == "step\nearlier talk\nthe answer\nfailed"
-    assert ms.new_text('{"role":"user"}') == '{"role":"user"}'  # other sources are unchanged
+    for other in ('{"role":"user"}', '{"timestamp":"t","type":"user"}'):  # other sources are unchanged
+        assert ms.new_text(other) == other
 
 
 @pytest.mark.parametrize("n", [1, 200, 1999, 2000, 2001, 3800, 3801, 9000])

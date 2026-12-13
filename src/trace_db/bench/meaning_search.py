@@ -54,6 +54,8 @@ def new_text(text: str) -> str:
     if not text.startswith('{"timestamp"'):
         return text
     r, end = json.JSONDecoder().raw_decode(text)
+    if not {"span_attributes", "span_name"} <= set(r):  # session logs also start with a time
+        return text
     a = r["span_attributes"]
     tool = a.get("openinference.span.kind") == "TOOL"
     keep = [r["span_name"]]
