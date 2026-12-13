@@ -41,6 +41,8 @@ def _label(q: dict[str, Any]) -> str:
     p = q["params"]
     if q["class"] in SEARCH_CLASSES:
         return str(p["variant"])
+    if q["class"] == "Q1_trace_open" and not q["stratum"]:
+        return "absent trace"
     return str(q["stratum"] or p.get("phrase") or p.get("variant") or "all")
 
 
@@ -110,6 +112,17 @@ def _fidelity(store: Path) -> dict[str, Any]:
             "note": "each file was published only after every trace in it rebuilt its canonical digest"}  # fmt: skip
 
 
+def _mid(xs: list[float], digits: int) -> dict[str, Any]:
+    """``runner._dist`` with the midpoint median: its nearest-rank p50 is one of the two middle values,
+    which is far from the middle of a small group with unlike members."""
+    return {**runner._dist(xs, digits), "p50": round(runner._median(xs), digits)}
+
+
+def _spread(passes: list[dict[str, int]]) -> float:
+    """Largest relative difference of any I/O count between passes."""
+    return max((max(v) / min(v) - 1 if min(v) else 0.0) for k in passes[0] if (v := [x[k] for x in passes]))
+
+
 def summarize(queries: list[dict[str, Any]], reps: list[dict[str, Any]]) -> tuple[dict[str, Any], list[str]]:
     """Per class and label: medians over instances of each instance's median, and I/O.
 
@@ -134,14 +147,16 @@ def summarize(queries: list[dict[str, Any]], reps: list[dict[str, Any]]) -> tupl
             if per_rep:
                 times = ([x for i in range(len(reps)) for x in ms.get((q["qid"], mode, i), [])] for q in qs)
                 every = [runner._median(xs) for xs in times if xs]
-                out[f"{mode}_ms"] = {**runner._dist(every, 1), "rep_min": round(min(per_rep), 1),
+                out[f"{mode}_ms"] = {**_mid(every, 1), "rep_min": round(min(per_rep), 1),
                                      "rep_max": round(max(per_rep), 1)}  # fmt: skip
-        first = [io[q["qid"]][0] for q in qs if io.get(q["qid"])]
+        passes = [io[q["qid"]] for q in qs if io.get(q["qid"])]
         for k in ("bytes_read", "read_calls", "files_opened"):
-            if first:
-                out[k] = runner._dist([float(x[k]) for x in first], 0)
-        out["result_bytes"] = runner._dist([float(q["expected"]["result_bytes"]) for q in qs], 0)
-        out["result_rows"] = runner._dist([float(q["expected"]["size"]) for q in qs], 0)
+            if passes:
+                out[k] = _mid([runner._median([float(x[k]) for x in p]) for p in passes], 0)
+        if repeated := [_spread(p) for p in passes if len(p) > 1]:
+            out["io_spread"] = {"p50": round(runner._median(repeated), 4), "max": round(max(repeated), 4)}
+        out["result_bytes"] = _mid([float(q["expected"]["result_bytes"]) for q in qs], 0)
+        out["result_rows"] = _mid([float(q["expected"]["size"]) for q in qs], 0)
         return out
 
     groups: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
@@ -201,7 +216,8 @@ def run(adapter: str = "parquet_pool", store: Path | None = None, queries: Path 
             "io_determinism": {"status": "fail" if varying_points else "pass" if repeats > 1 else "not_tested",
                                "varying_point_queries": varying_points[:10],
                                "varying_scans": [k for k in varying if k not in varying_points],
-                               "note": "only point queries must repeat exactly; scans read with several threads"},
+                               "note": "answers never vary. Queries with one pushed-down condition repeat exactly. "
+                               "With two or more, DuckDB reads a varying amount even on one thread; see io_spread"},
             "append": {"status": "not_tested"},
             "concurrency": {"status": "not_tested"},
         },
@@ -219,6 +235,20 @@ def run(adapter: str = "parquet_pool", store: Path | None = None, queries: Path 
     (out / "scorecard.json").write_text(json.dumps(sc, indent=1))
     (out / "summary.md").write_text(render(sc))
     print(render(sc))
+    return out
+
+
+def rescore(out: Path, queries: Path | None = None) -> Path:
+    """Recompute the statistics of a finished run from its saved samples; gates and manifest are kept."""
+    sc = json.loads((out / "scorecard.json").read_text())
+    raw = (queries or workload_pool.workload_dir() / "queries.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != sc["manifest"]["queries_sha256"]:
+        raise ValueError("the workload changed since this run")
+    reps = [json.loads(p.read_text()) for p in sorted(out.glob("rep-*.json"))]
+    sc["queries"], _ = summarize(json.loads(raw)["queries"], reps)
+    sc["rescored_by"] = runner._git()
+    (out / "scorecard.json").write_text(json.dumps(sc, indent=1))
+    (out / "summary.md").write_text(render(sc))
     return out
 
 
@@ -240,19 +270,21 @@ def render(sc: dict[str, Any]) -> str:
         f"engine memory {m['engine_memory_gb']:g} GB",
         "",
         "Times are ms: median over instances of each instance's median; range = that median per repetition.",
+        "I/O spread: largest relative difference between two accounting passes of one query.",
         "",
         "| query | group | n | warm p50 (range) | warm max | fresh p50 | bytes read p50 | read calls p50 "
-        "| files p50 | result p50 |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| I/O spread | files p50 | result p50 |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for c, r in sc["queries"].items():
         for k, s in ([("**all**", r["all"])] if len(r["by"]) > 1 and c not in HEAVY else []) + list(r["by"].items()):
             w, fr = s.get("warm_ms", {}), s.get("fresh_ms", {})
             span = f"{w.get('rep_min', '–')}–{w.get('rep_max', '–')}"
+            spread = f"{100 * s['io_spread']['max']:.1f}%" if "io_spread" in s else "–"
             lines.append(
                 f"| {c} | {k} | {s['instances']} | {w.get('p50', '–')} ({span})"
                 f" | {w.get('max', '–')} | {fr.get('p50', '–')} | {_size(s.get('bytes_read', {}).get('p50', 0))}"
-                f" | {s.get('read_calls', {}).get('p50', '–')} | {s.get('files_opened', {}).get('p50', '–')}"
+                f" | {s.get('read_calls', {}).get('p50', '–')} | {spread} | {s.get('files_opened', {}).get('p50', '–')}"
                 f" | {_size(s['result_bytes']['p50'])} |"
             )
     return "\n".join(lines) + "\n"

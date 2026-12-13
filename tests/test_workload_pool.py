@@ -95,11 +95,30 @@ def test_benchmark_run_reports_wrong_answers(built: tuple[Path, Path, Path], tmp
     sc = bench("good")
     assert sc["valid"] and sc["gates"]["io_determinism"]["status"] == "pass"
     assert sc["queries"]["Q1_trace_open"]["by"]["session"]["bytes_read"]["p50"] > 0
+    (run,) = (tmp_path / "good").iterdir()
+    pool_bench.rescore(run, wdir / "queries.json")
+    assert json.loads((run / "scorecard.json").read_text())["queries"] == sc["queries"]
     d = json.loads((wdir / "queries.json").read_text())
     d["queries"][0]["expected"]["digest"] = "0" * 64
     (wdir / "queries.json").write_text(json.dumps(d))
     sc = bench("bad")
     assert not sc["valid"] and sc["gates"]["parity"]["wrong"] == 2 * 3  # every mode of both repetitions
+
+
+def test_summary_uses_the_middle_of_unlike_queries_and_reports_io_spread() -> None:
+    def q(i: int) -> dict[str, Any]:
+        return {"qid": f"q{i}", "class": "Q8_exact", "params": {"variant": "v"}, "stratum": None,
+                "expected": {"result_bytes": 1, "size": 1}}  # fmt: skip
+
+    def rep(n: int) -> dict[str, Any]:
+        io = {"mode": "accounting", "read_calls": 1, "files_opened": 1}
+        return {"samples": [{"qid": f"q{i}", "mode": "warm", "ms": ms} for i, ms in enumerate((10.0, 100.0))]
+                + [{"qid": f"q{i}", "bytes_read": n, **io} for i in range(2)]}  # fmt: skip
+
+    report, varying = pool_bench.summarize([q(0), q(1)], [rep(100), rep(110)])
+    s = report["Q8_exact"]["all"]
+    assert s["warm_ms"]["rep_min"] <= s["warm_ms"]["p50"] == 55.0 <= s["warm_ms"]["rep_max"]
+    assert s["bytes_read"]["p50"] == 105 and s["io_spread"]["max"] == 0.1 and varying == ["q0", "q1"]
 
 
 def test_build_resumes_and_is_deterministic(built: tuple[Path, Path, Path]) -> None:

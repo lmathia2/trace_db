@@ -217,8 +217,28 @@ Load of 2026-12-11 (Mac16,9, M4 Max, 64 GB; pyarrow 26.0.1; commits 9ed2687 and 
 770,323,149 spans, 1,722 files, 176.3 GB against 223.7 GB of OTLP+zstd frames (0.79x). 86 minutes, peak 12.13 GB
 for all processes, no swap. `record` is 154 GB of it.
 
-The Q1-Q7 workload does not cover this store yet: Q2 and Q4 read `gen_ai.*` payload fields, which most sources
-do not fill, and the oracle keeps all span facts in memory.
+Labelled runs (`bench/sources/labelled.py`): TRAIL (148 runs) and Who&When (184 runs) are in the same store as
+everything else, loaded on 2026-12-12 as 4 further files; total 16,641,615 traces, 770,334,967 spans. Their human
+failure labels are **not** in the store: the label fields are stripped before conversion, and `trace-bench labels`
+writes them to `data/labels/failures.jsonl`. TRAIL's terms forbid resharing it publicly, so neither the runs nor
+the labels may leave the machine.
+
+#### Queries on the full pool (`trace-bench workload-pool`, `trace-bench run-pool`)
+
+587 queries in 17 classes. Q1-Q7 are the original ones, per source stratum. The others (`workload_search.py`,
+SQL in `adapters/pool_search.py`) are: Q8 exact id or string, Q9 numeric range and top-k, Q10 order of steps,
+Q11 window around a step, Q12 parent/child structure, Q13 several conditions in one run, Q14 from a tool call to
+its result and its next use, Q15 comparison of the runs of one task, Q16 regular expression, Q17 trend by day.
+Expected answers come from plain Python over the pool, never from the store.
+
+- A run has 3 repetitions in fresh processes. Queries that read all text are timed once per repetition, and
+  their I/O is counted once. Times are with the operating system's file cache, on a local SSD: "warm" reuses a
+  connection, "fresh" opens a new one. Neither is a cold disk or a remote store; for those use bytes and calls.
+- `io_determinism` fails on this store. Queries with one pushed-down condition read exactly the same bytes each
+  time. With two or more, DuckDB 2.0.1 reads a varying amount, even with one thread (up to 52% between two passes
+  for Q11, 17% for Q8, 11% for Q5). The likely cause is that it reorders conditions by measured speed. Compare
+  I/O of those classes as a median over passes, with `io_spread` as the noise level.
+- `run-pool --rescore RUN_DIR` recomputes the statistics of a finished run from its saved samples.
 
 ## Reference results
 

@@ -95,6 +95,7 @@ def main(argv: list[str] | None = None) -> None:
     rb.add_argument("--repeats", type=int, default=3)
     rb.add_argument("--trials", type=int, default=5)
     rb.add_argument("--max-gb", type=float, default=16.0, help="hard memory limit for all processes")
+    rb.add_argument("--rescore", metavar="RUN_DIR", help="only recompute the statistics of this finished run directory")
     dd = sub.add_parser("dedup", help="label cross-repo duplicate runs in the v3 pool (resumable)")
     dd.add_argument("--workers", type=int, default=8)
     dd.add_argument("--max-gb", type=float, default=16.0, help="hard memory limit for the signature step")
@@ -189,8 +190,13 @@ def main(argv: list[str] | None = None) -> None:
 
         print(workload_pool.build(seed=args.seed, n=args.n, workers=args.workers, max_gb=args.max_gb))
     elif args.cmd == "run-pool":
+        from pathlib import Path
+
         from trace_db.bench import pool_bench
 
+        if args.rescore:
+            print(pool_bench.rescore(Path(args.rescore)))
+            return
         print(pool_bench.run(args.adapter, repeats=args.repeats, trials=args.trials, max_gb=args.max_gb))
     elif args.cmd == "dedup":
         import json as _json
