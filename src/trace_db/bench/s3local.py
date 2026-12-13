@@ -19,6 +19,7 @@ import http.client
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -88,6 +89,12 @@ def prepare(con: Any, port: int = PORT) -> None:
     con.execute("SET enable_http_metadata_cache = true")
     con.execute("SET parquet_metadata_cache = true")
     con.execute("SET validate_external_file_cache = 'NO_VALIDATION'")
+
+
+def lance_options(port: int = PORT) -> dict[str, str]:
+    """What Lance needs to use the local server, and only that: no credentials of this machine are looked up."""
+    return {"aws_access_key_id": KEY, "aws_secret_access_key": SECRET, "aws_region": REGION, "allow_http": "true",
+            "aws_endpoint": f"http://{HOST}:{port}", "aws_virtual_hosted_style_request": "false"}  # fmt: skip
 
 
 DUCK = {"autoinstall_known_extensions": "false", "autoload_known_extensions": "false"}
@@ -199,7 +206,16 @@ def serve(directory: Path, delay_ms: float) -> None:
     (directory / "s3.json").write_text(json.dumps({"identities": [who]}))
     cmd = ["sandbox-exec", "-f", str(directory / "offline.sb"), str(BUNDLE / "seaweedfs" / "weed"), "server",
            f"-dir={directory}/data", f"-ip={HOST}", f"-ip.bind={HOST}", "-filer", "-s3", f"-s3.port={PORT}",
-           f"-s3.config={directory}/s3.json", "-master.volumeSizeLimitMB=8000", "-volume.max=200"]  # fmt: skip
+           f"-s3.config={directory}/s3.json", "-master.volumeSizeLimitMB=8000", "-volume.max=200",
+           "-master.telemetry=false"]  # fmt: skip
+    for _ in range(60):  # a server that is still stopping holds the port
+        try:
+            socket.create_connection((HOST, 9333), timeout=1).close()
+        except OSError:
+            break
+        time.sleep(0.5)
+    else:
+        raise SystemExit("another server is running")
     env = {"PATH": "/usr/bin:/bin", "HOME": str(directory), "GOMEMLIMIT": "1500MiB"}
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # so that the server is stopped as well
     with open(directory / "server.log", "w") as log:
@@ -353,7 +369,7 @@ class Place:
 
         store = self._fs
         assert store is not None
-        base = f"{self.root[5:]}/{name}"
+        base = f"{self.root[5:]}/{name}".rstrip("/")  # no name: the store itself
         found = store.get_file_info(fs.FileSelector(base, allow_not_found=True, recursive=True))
         have = {i.path: i.size for i in found}
 

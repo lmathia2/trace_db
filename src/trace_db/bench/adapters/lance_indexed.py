@@ -43,23 +43,32 @@ def ranges(numbers: list[int], most: int = 1 << 30) -> list[tuple[int, int]]:
 
 
 class LanceConn(IndexedConn):
-    def __init__(self, root: Path, mode: Mode, threads: int, memory_gb: float) -> None:
+    def __init__(self, root: Path | str, mode: Mode, threads: int, memory_gb: float, port: int | None = None) -> None:
         import duckdb
         import lance
 
-        self.mode, self.threads, self.answer, self.fs, self.counted = mode, threads, None, None, False
+        place = s3local.Place(root, port)
+        root = place.root
+        self.mode, self.threads, self.answer, self.fs = mode, threads, None, None
+        self.counted = place.s3 and place.port == s3local.PROXY
+        if self.counted and mode == "accounting":
+            s3local.counts(reset=True)
+        options = s3local.lance_options(place.port) if place.s3 else None
         self.con = duckdb.connect(config={"threads": threads, "memory_limit": f"{memory_gb}GB", **s3local.DUCK})
         self.con.execute(f"LOAD '{paths.MAIN / 'bundle' / 'duckdb' / 'lance.duckdb_extension'}'")
         self.con.execute("SET preserve_insertion_order = false")
         self.con.execute("SET enable_progress_bar = false")
         self.con.execute(f"SET temp_directory = '{Path(tempfile.gettempdir()) / f'trace_db.{os.getpid()}.tmp'}'")
-        built = json.loads((root / "built.json").read_text())
+        if options:
+            pairs = ", ".join(f"'{k}': '{v}'" for k, v in options.items())
+            self.con.execute(f"CREATE SECRET lance_s3 (TYPE lance, SCOPE '{root}', STORAGE_OPTIONS MAP {{{pairs}}})")
+        built = json.loads(place.get("built.json")[0] or b"{}")
         self.table = {t: f"'{root}/{t}.lance'" for t in ("runs", "by_source", "steps", "texts")}
         self.shards = [str(i) for i in range(built["shards"])]
         # one session: the limits hold for both tables together
         session = lance.Session(index_cache_size_bytes=INDEX_CACHE, metadata_cache_size_bytes=META_CACHE)  # type: ignore[attr-defined]
-        self.steps_of = lance.dataset(f"{root}/steps.lance", session=session)
-        self.text_of = lance.dataset(f"{root}/texts.lance", session=session)
+        self.steps_of = lance.dataset(f"{root}/steps.lance", session=session, storage_options=options)
+        self.text_of = lance.dataset(f"{root}/texts.lance", session=session, storage_options=options)
         self.con.execute(f"CREATE VIEW runs AS SELECT *, source AS repo FROM {self.table['runs']}")
         self.con.execute(f"CREATE VIEW traces AS SELECT *, source AS repo FROM {self.table['by_source']}")
         self.con.execute(f"CREATE VIEW spans AS SELECT * EXCLUDE (shard, rk) FROM {self.table['steps']}")
