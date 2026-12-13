@@ -153,7 +153,8 @@ def _scatter(a: dict[str, Any]) -> list[tuple[int, int, int]]:
     order = pc.sort_indices(pa.table({"s": shard, "r": run, "n": n}),
                             sort_keys=[("s", "ascending"), ("r", "ascending"), ("n", "ascending")])  # fmt: skip
     counts = sorted((x["values"], x["counts"]) for x in pc.value_counts(shard.combine_chunks()).to_pylist())
-    pieces, pos = [], 0
+    pieces: list[Any] = []
+    pos = 0
     tmp = out.with_suffix(".tmp")
     opts = pa.ipc.IpcWriteOptions(compression="zstd")
     with pa.OSFile(str(tmp), "wb") as f, pa.ipc.new_file(f, src.schema, options=opts) as w:
@@ -345,7 +346,8 @@ def _runs(a: dict[str, Any]) -> int:
 
 
 def run(root: Path | None = None, source: Path | None = None, sample: int = 0, seed: int = 1, max_gb: float = 14.0,
-        min_free_gb: float = 8.0, keep_cut: bool = False) -> dict[str, Any]:  # fmt: skip
+        min_free_gb: float = 8.0, keep_cut: bool = False, quiet: bool = False,
+        shard_bytes: int = SHARD_BYTES) -> dict[str, Any]:  # fmt: skip
     """``sample``: use only this many random files of the old store (0: all of them). Resumes where it stopped."""
     import random
 
@@ -360,7 +362,7 @@ def run(root: Path | None = None, source: Path | None = None, sample: int = 0, s
     if sample:
         files = sorted(random.Random(seed).sample(files, sample))
     names = [f"{p.parent.name[5:]}_{int(p.stem.split('-')[1]):05d}" for p in files]
-    ident = {"files": {n: f.stat().st_size for n, f in zip(names, files, strict=True)}, "shard_bytes": SHARD_BYTES,
+    ident = {"files": {n: f.stat().st_size for n, f in zip(names, files, strict=True)}, "shard_bytes": shard_bytes,
              "block_bytes": BLOCK_BYTES, "max_term": MAX_TERM}  # fmt: skip
     if (root / "ident.json").exists() and json.loads((root / "ident.json").read_text()) != ident:
         raise SystemExit(f"{root} was built from other files; move it away first")
@@ -374,7 +376,7 @@ def run(root: Path | None = None, source: Path | None = None, sample: int = 0, s
             if r.status != "ok":
                 raise RuntimeError(f"{what} {r.id} {r.status}, peak {r.peak / GB:.1f} GB: {r.value}")
             peaks.append(r.peak)
-            if k % max(1, len(jobs) // 40) == 0 or k == len(jobs):
+            if not quiet and (k % max(1, len(jobs) // 40) == 0 or k == len(jobs)):
                 print(f"{datetime.now():%H:%M} {what} [{k}/{len(jobs)}] {(time.time() - t0) / 60:.1f} min, "
                       f"largest job {max(peaks) / GB:.1f} GB", flush=True)  # fmt: skip
             yield r.value
@@ -386,18 +388,19 @@ def run(root: Path | None = None, source: Path | None = None, sample: int = 0, s
     if not (root / "plan.parquet").exists():
         list(each(_prompts, jobs, "prompts", 7))
         mixed = []
-        for line in (source / "files.jsonl").read_text().splitlines():
+        log = source / "files.jsonl"
+        for line in log.read_text().splitlines() if log.exists() else []:
             f = json.loads(line)
             if not sample or any(str(p).endswith(f["file"]) for p in files):
                 mixed += [(o, m) for m, others in f.get("mixed_ids", {}).items() for o in others]
         picked = [f"{p.parent.name[5:]}/{int(p.stem.split('-')[1])}" for p in files] if sample else []
-        job = guarded.Job("plan", {"out": str(root / "plan.parquet"), "prompts": str(prompts), "mixed": mixed, "mem": 6.0,
-                                   "traces": str(source / "traces.parquet"), "parts": picked, "shard_bytes": SHARD_BYTES},
-                          8 * GB)  # fmt: skip
+        job = guarded.Job("plan", {"out": str(root / "plan.parquet"), "prompts": str(prompts), "mixed": mixed, "mem": min(6.0, max_gb * 0.6),
+                                   "traces": str(source / "traces.parquet"), "parts": picked, "shard_bytes": shard_bytes},
+                          int(min(8.0, max_gb * 0.9) * GB))  # fmt: skip
         list(each(_plan, [job], "plan", 1))
     if not (root / "pieces.json").exists():
         jobs = [guarded.Job(n, {"file": str(f), "out": str(cut / f"{n}.arrow"), "plan": str(root / "plan.parquet")},
-                            int(min(6.0, 1.2 + 14 * f.stat().st_size / GB) * GB))
+                            int(min(6.0, max_gb * 0.9, 0.5 + 14 * f.stat().st_size / GB + min(0.7, 70 * f.stat().st_size / GB)) * GB))
                 for n, f in zip(names, files, strict=True) if not (cut / f"{n}.json").exists()]  # fmt: skip
         list(each(_scatter, jobs, "cut", 6))
         pieces: dict[int, list[Any]] = {}
@@ -414,13 +417,13 @@ def run(root: Path | None = None, source: Path | None = None, sample: int = 0, s
         jobs.append(guarded.Job(f"{s:05d}", {"shard": s, "pieces": [p[:2] for p in ps], "cut": str(cut), "mem": 2.5,
                                              "threads": 3, "index_parts": max(1, size // (256 << 20)),
                                              "out": str(root / "shards" / f"{s:05d}")},
-                                int(min(max_gb * 0.9, 1.5 + 2.2 * size / GB) * GB)))  # fmt: skip
+                                int(min(max_gb * 0.9, 0.5 + 2.2 * size / GB + min(1.0, 10 * size / GB)) * GB)))  # fmt: skip
     with log.open("a") as f:
         for v in each(_build, jobs, "shard", 5):
             f.write(json.dumps(v) + "\n")
             f.flush()
     job = guarded.Job("runs", {"root": str(root), "prompts": str(prompts), "traces": str(source / "traces.parquet"),
-                               "mem": 8.0}, 10 * GB)  # fmt: skip
+                               "mem": min(8.0, max_gb * 0.6)}, int(min(10.0, max_gb * 0.9) * GB))  # fmt: skip
     (n_runs,) = each(_runs, [job], "runs", 1)
     if not keep_cut:
         shutil.rmtree(cut, ignore_errors=True)

@@ -118,6 +118,19 @@ class IndexedConn(parquet_pool.PoolConn):
                 f"SELECT * REPLACE (shard + {n} AS shard), source AS repo FROM read_parquet('{d}/{name}.parquet')"
                 for d, n in zip(dirs, self.base, strict=False)
             )
+            more = [f"{d}/continued.parquet" for d, b in zip(dirs, cat["batches"], strict=True) if b.get("continued")]
+            if view == "traces" and more:  # runs that arrived in pieces: add the pieces up
+                self.con.execute(f"CREATE TABLE pieces AS SELECT DISTINCT trace_id FROM read_parquet({more})")
+                parts = f"""
+                    WITH u AS ({parts})
+                    SELECT * FROM u ANTI JOIN pieces USING (trace_id) UNION ALL BY NAME
+                    SELECT trace_id, any_value(source) AS source, any_value(repo) AS repo, sum(n_rows)::BIGINT AS n_rows,
+                           min(first_time) AS first_time, max(last_time) AS last_time, sum(calls)::BIGINT AS calls,
+                           sum(call_errors)::BIGINT AS call_errors, sum(tools)::BIGINT AS tools,
+                           sum(tool_errors)::BIGINT AS tool_errors, sum(input_tokens)::BIGINT AS input_tokens,
+                           sum(roots)::BIGINT AS roots, any_value(root_ns) AS root_ns, any_value(task_id) AS task_id,
+                           any_value(outcome) AS outcome, max(n_spans) AS n_spans
+                    FROM u SEMI JOIN pieces USING (trace_id) GROUP BY 1"""
             self.con.execute(f"CREATE VIEW {view} AS {parts}")
         self.con.execute("CREATE TABLE shard_of (filename VARCHAR, shard INTEGER)")
         self.con.execute("INSERT INTO shard_of SELECT unnest($1), unnest(range($2))",
@@ -227,12 +240,12 @@ class IndexedConn(parquet_pool.PoolConn):
                         best[s] = pa.array([], pa.int32())
                     elif sum(n for _t, n in found[s]) <= POSTING_SHARE * size[s]:
                         use[s].append([t for t, _n in found[s]])
-            jobs = {s: ts for s, ts in use.items() if best[s] is None or len(best[s])}
+            jobs = {s: ts for s, ts in use.items() if (b := best[s]) is None or len(b)}
             for s, ids in zip(jobs, self.pool.map(lambda kv: self._postings(*kv), jobs.items()), strict=True):
                 old = best[s]
                 best[s] = ids if old is None else old.filter(pc.is_in(old, ids))
             # a small set is cheaper to read than to narrow further
-            left = [s for s in left if best[s] is None or len(best[s]) > 2000]
+            left = [s for s in left if (b := best[s]) is None or len(b) > 2000]
         return best
 
     def _searched(self, shard: int) -> int:
@@ -241,7 +254,6 @@ class IndexedConn(parquet_pool.PoolConn):
     def _postings(self, shard: int, groups: list[list[str]]) -> pa.Array:
         """Texts that hold, for every group, at least one of its terms."""
         con = self.con.cursor()
-        con.execute("SET threads = 1") if False else None
         src = self.files("postings", [shard])
         out: pa.Array | None = None
         for terms in sorted(groups, key=len):
@@ -300,7 +312,7 @@ class IndexedConn(parquet_pool.PoolConn):
 
     def _in_source(self, source: str) -> list[int]:
         return [int(r[0]) for r in self.con.execute(
-            "SELECT DISTINCT shard FROM traces WHERE source = $1 ORDER BY 1", [source]).fetchall()]  # fmt: skip
+            "SELECT DISTINCT shard FROM runs WHERE source = $1 ORDER BY 1", [source]).fetchall()]  # fmt: skip
 
     def _spans_with(self, name: str) -> str:
         """(trace_id, span_id, step, source) of the spans whose record is among the hits."""
@@ -323,18 +335,18 @@ class IndexedConn(parquet_pool.PoolConn):
             t AS (SELECT trace_id, any_value(source) AS source, count(*) AS n FROM m GROUP BY 1)
             SELECT source, sum(n)::BIGINT, count(*) FROM t GROUP BY 1""",
             p,
-        ).fetchall()  # type: ignore[no-any-return]
+        ).fetchall()
 
     def _text_query(self, variant: str, p: dict[str, Any]) -> list[Any]:
         q = self.con.execute
         if variant == "needle":
             self.hits("h", p["text"])
-            return q(f"SELECT trace_id, span_id FROM {self._spans_with('h')}").fetchall()  # type: ignore[no-any-return]
+            return q(f"SELECT trace_id, span_id FROM {self._spans_with('h')}").fetchall()
         if variant == "regex":
             self.hits("h", None, regex=p["pattern"], ignore_case=p["ignore_case"])
             return q(f"""WITH t AS (SELECT trace_id, any_value(source) AS source, count(*) AS n
                                     FROM {self._spans_with("h")} GROUP BY 1)
-                         SELECT source, sum(n)::BIGINT, count(*) FROM t GROUP BY 1""").fetchall()  # type: ignore[no-any-return]
+                         SELECT source, sum(n)::BIGINT, count(*) FROM t GROUP BY 1""").fetchall()
         shards = self._in_source(p["source"])
         src = {"source": p["source"]}
         if variant == "text_then":
@@ -347,7 +359,7 @@ class IndexedConn(parquet_pool.PoolConn):
                 SELECT b.trace_id, first, min(b.step) FROM {self._spans_with("hb")} b JOIN a USING (trace_id)
                 WHERE b.step > first GROUP BY b.trace_id, first""",
                 src,
-            ).fetchall()  # type: ignore[no-any-return]
+            ).fetchall()
         if variant == "text_without":
             self.hits("ha", p["a"], shards=shards)
             self.hits("hb", p["b"], shards=self._shards_of("ha"))
@@ -357,7 +369,7 @@ class IndexedConn(parquet_pool.PoolConn):
                            AND trace_id IN (SELECT trace_id FROM {self._spans_with("hb")})
                            AND trace_id NOT IN (SELECT trace_id FROM {self._spans_with("hc")})""",
                 src,
-            ).fetchall()  # type: ignore[no-any-return]
+            ).fetchall()
         assert variant == "failed_run"
         self.hits("h", p["phrase"], shards=shards)
         return q(
@@ -366,7 +378,7 @@ class IndexedConn(parquet_pool.PoolConn):
             JOIN (SELECT trace_id, count(*) AS n FROM {self._spans_with("h")} GROUP BY 1) h USING (trace_id)
             WHERE t.source = $source AND t.outcome = 'failure' AND t.call_errors > 0""",
             src,
-        ).fetchall()  # type: ignore[no-any-return]
+        ).fetchall()
 
     def _shards_of(self, name: str) -> list[int]:
         return [int(r[0]) for r in self.con.execute(f"SELECT DISTINCT shard FROM {name} ORDER BY 1").fetchall()]

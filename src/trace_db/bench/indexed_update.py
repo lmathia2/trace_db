@@ -1,0 +1,239 @@
+"""Add, publish and merge batches of the indexed store (``indexed_build``, ``adapters/parquet_indexed``).
+
+A batch arrives as a *landing* directory of span rows: ``date=*/part-*.parquet`` in the schema of the span table,
+and ``traces.parquet`` with one row per run. ``append`` turns it into a batch directory with the same builder that
+makes the whole store, so its cost follows the size of the batch. Nothing is visible until ``publish`` replaces
+``catalog.json``; readers keep the catalog they opened.
+
+Delivered twice: a run whose digest the store already has is skipped. A run that goes on in a later batch: spans the
+store already has are dropped, the others become a further piece of the run, and the run table's view adds the
+pieces up. ``merge`` rewrites several batches as one, which removes the duplicate texts and the pieces.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import shutil
+import time
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
+
+from trace_db.bench import guarded, indexed_build
+from trace_db.bench.memory import GB
+
+
+class Conflict(RuntimeError):
+    """Someone else published first."""
+
+
+def catalog(home: Path) -> dict[str, Any]:
+    p = home / "catalog.json"
+    out: dict[str, Any] = json.loads(p.read_text()) if p.exists() else {"version": 0, "batches": []}
+    return out
+
+
+def publish(home: Path, batches: list[dict[str, Any]], seen: int) -> int:
+    """Make exactly ``batches`` the store, if its version is still ``seen``. On S3 this is one PUT with If-Match."""
+    home.mkdir(parents=True, exist_ok=True)
+    with open(home / "catalog.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if catalog(home)["version"] != seen:
+            raise Conflict(f"expected version {seen}, found {catalog(home)['version']}")
+        for b in batches:
+            for s in b["shards"]:
+                if not (home / b["dir"] / "shards" / f"{s:05d}" / "postings.parquet").exists():
+                    raise RuntimeError(f"batch {b['id']} lacks shard {s}")
+        tmp = home / "catalog.json.tmp"
+        with open(tmp, "w") as f:
+            json.dump({"version": seen + 1, "published": time.time(), "batches": batches}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, home / "catalog.json")
+    return seen + 1
+
+
+def entry(home: Path, number: int) -> dict[str, Any]:
+    root = home / "batches" / f"{number:05d}"
+    built = json.loads((root / "built.json").read_text())
+    continued = root / "continued.parquet"
+    return {"id": number, "dir": f"batches/{number:05d}", "shards": sorted(int(p.name) for p in (root / "shards").iterdir()),
+            "runs": built["runs"], "bytes": sum(built["bytes"].values()) + built["runs_bytes"],
+            "continued": continued.exists()}  # fmt: skip
+
+
+def _next(home: Path) -> int:
+    return max([int(p.name) for p in (home / "batches").glob("[0-9]*")], default=-1) + 1
+
+
+def _known(a: dict[str, Any]) -> dict[str, int]:
+    """Write to ``out`` what of the landing is new, and to ``continued`` the runs the store has a part of."""
+    landing, out = Path(a["landing"]), Path(a["out"])
+    con = indexed_build._con(a["mem"], 4, out / "spill")
+    runs = [f"{a['home']}/{b['dir']}/runs.parquet" for b in a["batches"]]
+    con.execute(f"CREATE TABLE t AS SELECT * FROM read_parquet('{landing}/traces.parquet')")
+    con.execute("CREATE TABLE have (trace_id VARCHAR, sha256 VARCHAR, file VARCHAR, run INTEGER)")
+    for b, r in zip(a["batches"], runs, strict=True):
+        con.execute(f"""INSERT INTO have SELECT r.trace_id, r.sha256,
+                        '{a["home"]}/{b["dir"]}/shards/' || lpad(r.shard::VARCHAR, 5, '0') || '/steps.parquet', r.run
+                        FROM read_parquet('{r}') r SEMI JOIN t USING (trace_id)""")
+    con.execute("CREATE TABLE same AS SELECT DISTINCT t.trace_id FROM t JOIN have h USING (trace_id, sha256)")
+    con.execute("CREATE TABLE part AS SELECT DISTINCT trace_id FROM have ANTI JOIN same USING (trace_id)")
+    n, same, part = con.execute(
+        "SELECT (SELECT count(*) FROM t), (SELECT count(*) FROM same), (SELECT count(*) FROM part)"
+    ).fetchall()[0]
+    con.execute("CREATE TABLE old (trace_id VARCHAR, span_id VARCHAR)")
+    if part:
+        files = [r[0] for r in con.execute("SELECT DISTINCT file FROM have SEMI JOIN part USING (trace_id)").fetchall()]
+        con.execute(
+            f"INSERT INTO old SELECT trace_id, span_id FROM read_parquet({files}) SEMI JOIN part USING (trace_id)"
+        )
+        con.execute(f"COPY part TO '{out}/continued.parquet' (FORMAT parquet)")
+    con.execute("SET preserve_insertion_order = true")
+    for f in sorted(landing.glob("date=*/*.parquet")):
+        to = out / f.relative_to(landing)
+        to.parent.mkdir(parents=True, exist_ok=True)
+        con.execute(f"""COPY (SELECT * FROM read_parquet('{f}', hive_partitioning = false) s
+                              ANTI JOIN same USING (trace_id) ANTI JOIN old USING (trace_id, span_id))
+                        TO '{to}' (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE 50000)""")
+    con.execute(f"COPY (SELECT * FROM t ANTI JOIN same USING (trace_id)) TO '{out}/traces.parquet' (FORMAT parquet)")
+    con.close()
+    return {"delivered": n, "already_there": same, "continued": part, "new": n - same}
+
+
+def _one(fn: Any, payload: Any, max_gb: float, what: str) -> Any:
+    lim = guarded.Limits(budget=int(max_gb * GB), workers=1)
+    (r,) = guarded.run(fn, [guarded.Job(what, payload, int(max_gb * 0.9 * GB))], lim)
+    if r.status != "ok":
+        raise RuntimeError(f"{what} {r.status}: {r.value}")
+    return r.value
+
+
+def append(home: Path, landing: Path, max_gb: float = 3.0, shard_bytes: int = 512 << 20) -> dict[str, Any]:
+    """Build the new part of ``landing`` as a batch and publish it."""
+    t0 = time.time()
+    cat = catalog(home)
+    number = _next(home)
+    root = home / "batches" / f"{number:05d}"
+    fresh = home / f"landing-{number:05d}"
+    shutil.rmtree(fresh, ignore_errors=True)
+    fresh.mkdir(parents=True)
+    n = _one(_known, {"landing": str(landing), "out": str(fresh), "home": str(home), "batches": cat["batches"],
+                      "mem": max_gb * 0.6}, max_gb, "known")  # fmt: skip
+    if not n["new"]:
+        shutil.rmtree(fresh)
+        return {**n, "version": cat["version"], "seconds": round(time.time() - t0, 2)}
+    (fresh / "files.jsonl").write_text(
+        (landing / "files.jsonl").read_text() if (landing / "files.jsonl").exists() else ""
+    )
+    indexed_build.run(root, fresh, max_gb=max_gb, quiet=True, shard_bytes=shard_bytes)
+    if n["continued"]:
+        shutil.copy(fresh / "continued.parquet", root / "continued.parquet")
+    shutil.rmtree(fresh)
+    built = time.time()
+    while True:  # another batch may have been published meanwhile; batches are independent, so just retry
+        cat = catalog(home)
+        try:
+            version = publish(home, [*cat["batches"], entry(home, number)], cat["version"])
+            break
+        except Conflict:
+            continue
+    return {**n, "batch": number, "version": version, "build_s": round(built - t0, 2),
+            "seconds": round(time.time() - t0, 2), "bytes": entry(home, number)["bytes"]}  # fmt: skip
+
+
+def _export(a: dict[str, Any]) -> int:
+    """Span rows of some batches, as a landing directory."""
+    out = Path(a["out"])
+    con = indexed_build._con(a["mem"], 4, out / "spill")
+    con.execute("SET preserve_insertion_order = true")
+    dirs = [f"{a['home']}/{b['dir']}" for b in a["batches"]]
+    runs = [f"{d}/runs.parquet" for d in dirs]
+    con.execute(f"CREATE TABLE r AS SELECT * FROM read_parquet({runs})")
+    con.execute("CREATE TABLE many AS SELECT trace_id FROM r GROUP BY 1 HAVING count(*) > 1")
+    many = pa.array([r[0] for r in con.execute("SELECT trace_id FROM many").fetchall()], pa.string())
+    schema = pq.read_schema(a["schema"])
+    (out / "date=0000-00-00").mkdir(parents=True)
+
+    def rows(steps: pa.Table, texts: pa.ChunkedArray) -> pa.Table:
+        """Steps with their texts put back, in the columns of the span table."""
+        cols = [texts.take(steps.column(f"{c}_id")) if c in indexed_build.TEXT_COLS else steps.column(c)
+                for c in schema.names]  # fmt: skip
+        return pa.table(cols, names=schema.names).cast(schema)
+
+    n, pieces = 0, []
+    for b, d in zip(a["batches"], dirs, strict=True):
+        for s in b["shards"]:
+            shard = f"{d}/shards/{s:05d}"
+            texts = pq.read_table(f"{shard}/texts.parquet", columns=["t"]).column("t")  # row number = text number
+            with pq.ParquetWriter(f"{out}/date=0000-00-00/part-{n:05d}.parquet", schema, compression="zstd") as w:
+                for batch in pq.ParquetFile(f"{shard}/steps.parquet").iter_batches(5000):
+                    t = pa.Table.from_batches([batch])
+                    in_pieces = pc.is_in(t.column("trace_id").cast(pa.string()), many)
+                    if pc.any(in_pieces).as_py():
+                        pieces.append(rows(t.filter(in_pieces), texts))
+                        t = t.filter(pc.invert(in_pieces))
+                    if t.num_rows:
+                        w.write_table(rows(t, texts))
+            n += 1
+    if pieces:  # all pieces of a run must lie in one file, in order
+        keys = [("trace_id", "ascending"), ("start_time", "ascending"), ("step", "ascending"), ("span_id", "ascending")]
+        whole = pa.concat_tables(pieces).sort_by(keys)
+        pq.write_table(whole, f"{out}/date=0000-00-00/part-{n:05d}.parquet", compression="zstd", row_group_size=5000)
+    con.execute(f"""COPY (SELECT trace_id, any_value(source) AS repo, '0000-00-00' AS day, 0 AS part,
+                          arg_max(canonical_bytes, coalesce(n_spans, 0)) AS canonical_bytes,
+                          arg_max(sha256, coalesce(n_spans, 0)) AS sha256, max(n_spans) AS n_spans,
+                          any_value(format) AS format, any_value(harness) AS harness
+                          FROM r WHERE main = trace_id GROUP BY 1) TO '{out}/traces.parquet' (FORMAT parquet)""")
+    mixed: dict[str, list[str]] = {}
+    for other, main in con.execute("SELECT DISTINCT trace_id, main FROM r WHERE main <> trace_id").fetchall():
+        mixed.setdefault(main, []).append(other)
+    (out / "files.jsonl").write_text(json.dumps({"file": "all", "mixed_ids": mixed}) + "\n")
+    con.close()
+    return n
+
+
+def merge(
+    home: Path, numbers: list[int], schema: Path, max_gb: float = 6.0, shard_bytes: int = indexed_build.SHARD_BYTES
+) -> dict[str, Any]:
+    """Rewrite these batches as one. ``schema``: any file of the span table, for its columns.
+
+    The old directories stay for readers that opened an earlier catalog; ``sweep`` removes them."""
+    t0 = time.time()
+    chosen = [b for b in catalog(home)["batches"] if b["id"] in numbers]
+    if len(chosen) != len(set(numbers)):
+        raise ValueError("not all of these batches are in the store")
+    number = _next(home)
+    root, landing = home / "batches" / f"{number:05d}", home / f"landing-{number:05d}"
+    shutil.rmtree(landing, ignore_errors=True)
+    landing.mkdir(parents=True)
+    _one(_export, {"home": str(home), "batches": chosen, "out": str(landing), "schema": str(schema),
+                   "mem": max_gb * 0.6}, max_gb, "export")  # fmt: skip
+    indexed_build.run(root, landing, max_gb=max_gb, quiet=True, shard_bytes=shard_bytes)
+    shutil.rmtree(landing)
+    while True:
+        cat = catalog(home)
+        rest = [b for b in cat["batches"] if b["id"] not in numbers]
+        if len(rest) + len(chosen) != len(cat["batches"]):
+            raise Conflict("one of the merged batches was replaced meanwhile")
+        try:
+            version = publish(home, sorted([*rest, entry(home, number)], key=lambda b: b["id"]), cat["version"])
+            break
+        except Conflict:
+            continue
+    return {"merged": len(chosen), "into": number, "version": version, "bytes_before": sum(b["bytes"] for b in chosen),
+            "bytes_after": entry(home, number)["bytes"], "seconds": round(time.time() - t0, 2)}  # fmt: skip
+
+
+def sweep(home: Path) -> int:
+    """Delete batch directories that the catalog does not name. Only when no reader uses an older catalog."""
+    keep = {b["dir"] for b in catalog(home)["batches"]}
+    gone = [p for p in (home / "batches").iterdir() if f"batches/{p.name}" not in keep]
+    for p in gone:
+        shutil.rmtree(p)
+    return len(gone)
