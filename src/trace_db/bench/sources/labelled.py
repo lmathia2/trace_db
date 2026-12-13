@@ -1,4 +1,4 @@
-"""Agent runs whose failures people marked (TRAIL, Who&When; CodeTraceBench is in ``codetrace``).
+"""Agent runs whose failures people marked (TRAIL, Who&When; see also ``codetrace``, ``agentrx``).
 
 The runs join the pool like any other source. The marks never do: the run converters below drop
 every label field, and ``build_labels`` writes the marks to ``data/labels/`` (outside the pool and
@@ -20,7 +20,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from trace_db.bench.sources import codetrace
+from trace_db.bench.sources import agentrx, codetrace
 from trace_db.bench.sources.trajectories import CLIENT, INTERNAL, _dumps, _hex, unit_to_otlp
 from trace_db.otlp import attrs_from_mapping, attrs_index, canonicalize, from_any, iso_to_unix_nano, iter_spans
 
@@ -40,6 +40,8 @@ SOURCES = (
                    "who_and_when", ("*.parquet",)),
     LabelledSource(codetrace.REPO, "aa213b84ffb6690fc37ca15766d6ca174ec36d4d", "mit",
                    "codetrace", ("bench_artifacts/full/*.tar.zst",)),
+    LabelledSource(agentrx.REPO, "88e871fecb58b2d090449f37ec80b8865594e0b5", "cc-by-4.0 (gated)",
+                   "agentrx", (agentrx.TAU_RUNS,)),  # its other runs are Who&When's
 )  # fmt: skip
 
 # --------------------------------------------------------------------------- TRAIL runs
@@ -214,20 +216,26 @@ def build_labels(raw: Path, out: Path) -> dict[str, Any]:
     import pyarrow.parquet as pq
 
     rows: list[dict[str, Any]] = []
-    trail, ww, ct = SOURCES
+    trail, ww, ct, arx = SOURCES
     d = raw / trail.repo.replace("/", "__")
     for folder, marks in (("GAIA", "gaia"), ("SWE Bench", "swe_bench")):
         for p in sorted((d / folder).glob("*.json")):
             text = (d / f"processed_annotations_{marks}" / p.name).read_text()
             rows += [{"source": trail.repo, **x} for x in trail_labels(json.loads(p.read_text()), text)]
     d = raw / ww.repo.replace("/", "__")
+    crafted: dict[str, tuple[str, dict[str, Any]]] = {}
     for p in sorted(d.glob("*.parquet")):
         for i, row in enumerate(pq.read_table(p).to_pylist()):
             src = {"repo": ww.repo, "revision": ww.revision, "path": p.name, "unit": str(i)}
             rows.append({"source": ww.repo, **ww_label(row, src)})
+            if p.stem == "Hand-Crafted":
+                crafted[row["question_ID"]] = (rows[-1]["trace_id"], ww_run(row))
     d = raw / ct.repo.replace("/", "__")
     if (d / codetrace.TABLE).exists():
         rows += [{"source": ct.repo, **x} for x in codetrace.labels(d, ct.revision)]
+    d = raw / arx.repo.replace("/", "__")
+    if (d / agentrx.TAU_MARKS).exists():
+        rows += [{"source": arx.repo, **x} for x in agentrx.labels(d, arx.revision, crafted)]
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(".tmp")
     tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))

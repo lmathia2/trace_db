@@ -162,7 +162,7 @@ def _root(task: dict[str, Any]) -> Path:
 
 
 def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
-    from trace_db.bench.sources import codetrace, exgentic, hal, labelled, sessions, tracelab
+    from trace_db.bench.sources import agentrx, codetrace, exgentic, hal, labelled, sessions, tracelab
     from trace_db.bench.sources import trajectories as tj
     from trace_db.bench.sources.units import Part, iter_units
 
@@ -187,6 +187,8 @@ def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
                     units: Any = (("hal", i, x) for i, x in enumerate(hal.archive_units(root / stored, scratch)))
                 elif special == "tracelab":
                     units = (("tracelab", i, u) for i, u in tracelab.iter_sessions(root / stored))
+                elif task["repo"] == agentrx.REPO:
+                    units = (("agentrx", i, x) for i, x in enumerate(agentrx.rows(root / stored)))
                 elif runs:
                     units = codetrace.units(root, stored, runs)
                 else:
@@ -224,6 +226,10 @@ def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
                             doc = labelled.ww_to_otlp(run, source=src)
                             rt_ok = tj.otlp_to_unit(doc) == run
                             fmt, digest = "trajectory", _sha(text_bytes(tj._dumps(run)))
+                        elif kind == "agentrx":
+                            doc = agentrx.to_otlp(payload, source=src)
+                            rt_ok = agentrx.from_otlp(doc) == payload
+                            fmt, digest = "trajectory", _sha(text_bytes(tj._dumps(payload)))
                         elif task.get("root") == "labelled":
                             doc = labelled.trail_to_otlp(payload, source=src)
                             rt_ok = labelled.otlp_to_trail(doc) == payload
