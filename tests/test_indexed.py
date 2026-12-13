@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -162,3 +163,13 @@ def test_words_and_literals() -> None:
     assert needles(" code ") == [("code", False, False)]
     assert literals("exit code \\d+") == ["exit code "]
     assert literals("a|b") == []
+
+
+def test_python_and_duckdb_fold_every_character_alike() -> None:
+    chars = [chr(c) for c in range(1, 0x110000) if not 0xD800 <= c < 0xE000]
+    sql = f"SELECT string_agg(regexp_replace({indexed_build.FOLD_SQL}, '[^a-z0-9_]', '.', 'g'), '|' ORDER BY n) FROM x"
+    con = duckdb.connect()
+    con.execute("CREATE TABLE x AS SELECT unnest($1) AS t, unnest(range($2)) AS n", [chars, len(chars)])
+    theirs = con.execute(sql).fetchall()[0][0].split("|")
+    ours = ["".join(x if re.fullmatch("[a-z0-9_]", x) else "." for x in indexed_build.fold(c)) for c in chars]
+    assert [c for c, a, b in zip(chars, ours, theirs, strict=True) if a != b and (a.strip(".") or b.strip("."))] == []

@@ -326,9 +326,9 @@ class Place:
             return Path(self.root, name).exists()
         return request("HEAD", f"{self.root[4:]}/{name}", port=self.port)[0] == 200
 
-    def upload(self, directory: Path, name: str, suffixes: tuple[str, ...] = (".parquet", "built.json"),
+    def upload(self, directory: Path, name: str, files: list[Path],
                resume: bool = False) -> int:  # fmt: skip
-        """Copy the files of a finished batch under ``name``; ``resume`` skips files there with the same size."""
+        """Copy these files of a finished batch under ``name``; ``resume`` skips files there with the same size."""
         from concurrent.futures import ThreadPoolExecutor
 
         from pyarrow import fs
@@ -347,7 +347,6 @@ class Place:
                         b.write(data)
             return size
 
-        files = [f for f in sorted(directory.rglob("*")) if f.is_file() and f.name.endswith(suffixes)]
         with ThreadPoolExecutor(6) as ex:
             return sum(ex.map(one, files))
 

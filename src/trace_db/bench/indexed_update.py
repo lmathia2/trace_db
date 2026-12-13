@@ -68,6 +68,13 @@ def entry(home: Path, number: int, name: str = "") -> dict[str, Any]:
             "continued": continued.exists()}  # fmt: skip
 
 
+def batch_files(root: Path) -> list[Path]:
+    """What readers of a batch need; the rest of its directory is left over from building it."""
+    top = ("runs", "by_source", "terms", "rterms", "continued")
+    files = [root / "built.json", *(p for n in top if (p := root / f"{n}.parquet").exists())]
+    return files + [p for p in sorted((root / "shards").glob("*/*.parquet")) if p.name != "terms.parquet"]
+
+
 def _next(home: Path) -> int:
     return max([int(p.name) for p in (home / "batches").glob("[0-9]*")], default=-1) + 1
 
@@ -154,7 +161,7 @@ def append(home: Path | str, landing: Path, max_gb: float = 3.0, shard_bytes: in
     built = time.time()
     new = entry(local, number, name)
     if place.s3:
-        place.upload(root, name)
+        place.upload(root, name, batch_files(root))
         shutil.rmtree(root)
     copied = time.time()
     while True:  # another batch may have been published meanwhile; batches are independent, so just retry
