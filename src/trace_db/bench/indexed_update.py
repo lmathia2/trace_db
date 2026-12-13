@@ -17,9 +17,11 @@ import json
 import os
 import shutil
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -177,6 +179,20 @@ def append(home: Path | str, landing: Path, max_gb: float = 3.0, shard_bytes: in
             "seconds": round(time.time() - t0, 2), "bytes": new["bytes"]}  # fmt: skip
 
 
+def _portions(path: str, texts: pa.ChunkedArray, size: int = 128 << 20) -> Iterator[pa.Table]:
+    """The steps of a shard, in portions whose texts, written out for every step, have about ``size`` bytes."""
+    lengths = np.append(pc.binary_length(texts).to_numpy(), 0)  # the last one stands for "no text"
+    for batch in pq.ParquetFile(path).iter_batches(20_000):
+        t = pa.Table.from_batches([batch])
+        total = np.zeros(t.num_rows, np.int64)
+        for c in indexed_build.TEXT_COLS:
+            total += lengths[pc.fill_null(t.column(f"{c}_id"), len(lengths) - 1).to_numpy()]
+        part = np.cumsum(total) // size
+        ends = [0, *(np.flatnonzero(part[1:] != part[:-1]) + 1).tolist(), t.num_rows]
+        for lo, hi in zip(ends, ends[1:], strict=False):
+            yield t.slice(lo, hi - lo)
+
+
 def _export(a: dict[str, Any]) -> int:
     """Span rows of some batches, as a landing directory."""
     out = Path(a["out"])
@@ -202,8 +218,7 @@ def _export(a: dict[str, Any]) -> int:
             shard = f"{d}/shards/{s:05d}"
             texts = pq.read_table(f"{shard}/texts.parquet", columns=["t"]).column("t")  # row number = text number
             with pq.ParquetWriter(f"{out}/date=0000-00-00/part-{n:05d}.parquet", schema, compression="zstd") as w:
-                for batch in pq.ParquetFile(f"{shard}/steps.parquet").iter_batches(5000):
-                    t = pa.Table.from_batches([batch])
+                for t in _portions(f"{shard}/steps.parquet", texts):
                     in_pieces = pc.is_in(t.column("trace_id").cast(pa.string()), many)
                     if pc.any(in_pieces).as_py():
                         pieces.append(rows(t.filter(in_pieces), texts))
