@@ -19,6 +19,7 @@ from trace_db.bench.adapters.base import Mode
 from trace_db.bench.adapters.parquet_indexed import IndexedConn
 
 LOW = (1 << 32) - 1
+BATCH = 256
 
 
 def quote(s: str) -> str:
@@ -108,7 +109,8 @@ class LanceConn(IndexedConn):
             where = "false"
         elif (some := self._some(shards, "tk", 32)) != "true":
             where += f" AND {some}"
-        got = self.text_of.scanner(columns=["tk"], filter=where).to_table()["tk"]
+        # small batches: some texts have megabytes, and Lance reads a batch on every thread
+        got = self.text_of.scanner(columns=["tk"], filter=where, batch_size=BATCH).to_table()["tk"]
         found = pa.table(
             {"shard": pc.shift_right(got, 32).cast(pa.int32()), "text": pc.bit_wise_and(got, LOW).cast(pa.int32())}
         )
@@ -138,7 +140,7 @@ class LanceIndexed(parquet_pool.ParquetPool):
         import duckdb
         import lance
 
-        return {"duckdb": duckdb.__version__, "lance": lance.__version__, "pyarrow": pa.__version__,
+        return {"duckdb": duckdb.__version__, "lance": lance.__version__, "pyarrow": pa.__version__, "batch": BATCH,
                 "env": {k: v for k, v in os.environ.items() if re.match("LANCE_", k)}}  # fmt: skip
 
     def connect(self, tier: str, mode: Mode, threads: int = parquet_pool.THREADS,
