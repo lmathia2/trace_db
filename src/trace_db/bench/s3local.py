@@ -18,7 +18,9 @@ import hmac
 import http.client
 import json
 import os
+import signal
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -185,6 +187,7 @@ def serve(directory: Path, delay_ms: float) -> None:
            f"-dir={directory}/data", f"-ip={HOST}", f"-ip.bind={HOST}", "-filer", "-s3", f"-s3.port={PORT}",
            f"-s3.config={directory}/s3.json", "-master.volumeSizeLimitMB=8000", "-volume.max=200"]  # fmt: skip
     env = {"PATH": "/usr/bin:/bin", "HOME": str(directory), "GOMEMLIMIT": "1500MiB"}
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # so that the server is stopped as well
     with open(directory / "server.log", "w") as log:
         server = subprocess.Popen(cmd, stdout=log, stderr=log, env=env)
         try:
@@ -207,6 +210,7 @@ def serve(directory: Path, delay_ms: float) -> None:
                 server.wait(15)
             except subprocess.TimeoutExpired:
                 server.kill()
+                server.wait()
 
 
 # ------------------------------------------------------------------------ places
@@ -263,7 +267,7 @@ class Place:
             prepare(con, self.port)
 
     def open(self, path: str) -> Any:
-        return self._fs.open_input_file(path[5:]) if self._fs is not None else open(path, "rb")  # noqa: SIM115
+        return self._fs.open_input_file(path[5:]) if self._fs and path.startswith("s3:") else open(path, "rb")  # noqa: SIM115
 
     def fetch(self, path: str, span: str) -> bytes:
         """Bytes of an object, e.g. ``0-99`` or ``-100`` for the last hundred, on a connection of this thread."""

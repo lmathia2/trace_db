@@ -47,6 +47,7 @@ from trace_db.bench.semconv import score_outcome
 EXGENTIC = "Exgentic/traces-v2"
 POSTING_SHARE = 0.2  # a word held by more than this share of a shard's texts is not worth reading postings for
 S3_REQUESTS = 64
+KINDS = ("runs", "steps", "texts", "long", "terms", "postings")  # what may be kept on this machine
 GAP_BYTES = 256 << 10  # unwanted bytes worth reading to save a request
 FOOTER_BYTES = 256 << 10
 
@@ -68,7 +69,7 @@ class Texts:
             if path in self.files:
                 self.files.move_to_end(path)
                 return self.files[path]
-        if self.place.s3:
+        if path.startswith("s3:"):
             tail = self.place.fetch(path, f"-{FOOTER_BYTES}")
             size = int.from_bytes(tail[-8:-4], "little") + 8
             if size > len(tail):
@@ -108,7 +109,7 @@ class Texts:
 
     def read(self, path: str, groups: list[int]) -> pa.Table:
         md = self.meta(path)
-        if self.requests is None:
+        if self.requests is None or not path.startswith("s3:"):
             with open(path, "rb") as fh:
                 return pq.ParquetFile(fh, metadata=md).read_row_groups(groups, use_threads=False)
         spans: list[list[int]] = []
@@ -122,7 +123,8 @@ class Texts:
                 spans.append([lo, hi])
         got = self.requests.map(lambda s: (s[0], self.place.fetch(path, f"{s[0]}-{s[1] - 1}")), spans)
         src = pa.PythonFile(s3local.Ranges(list(got)), "r")
-        return pq.ParquetFile(src, metadata=md).read_row_groups(groups, use_threads=False)
+        # no read-ahead: it would merge ranges that were fetched one by one
+        return pq.ParquetFile(src, metadata=md, pre_buffer=False).read_row_groups(groups, use_threads=False)
 
 
 def needles(phrase: str) -> list[tuple[str, bool, bool]]:
@@ -150,7 +152,8 @@ def literals(pattern: str) -> list[str]:
 
 
 class IndexedConn(parquet_pool.PoolConn):
-    def __init__(self, root: Path | str, mode: Mode, threads: int, memory_gb: float, port: int | None = None) -> None:
+    def __init__(self, root: Path | str, mode: Mode, threads: int, memory_gb: float, port: int | None = None,
+                 cache: Path | None = None) -> None:  # fmt: skip
         import duckdb
 
         place = s3local.Place(root, port)
@@ -161,18 +164,29 @@ class IndexedConn(parquet_pool.PoolConn):
         if self.counted and mode == "accounting":
             s3local.counts(reset=True)
         self.con = duckdb.connect(
-            config={"threads": S3_REQUESTS if place.s3 else threads, "memory_limit": f"{memory_gb}GB", **s3local.DUCK}
+            config={
+                "threads": S3_REQUESTS if place.s3 and not cache else threads,
+                "memory_limit": f"{memory_gb}GB",
+                **s3local.DUCK,
+            }
         )
         place.prepare(self.con)
         self.con.execute("SET preserve_insertion_order = false")
         self.con.execute("SET enable_progress_bar = false")
         self.con.execute(f"SET temp_directory = '{Path(tempfile.gettempdir()) / f'trace_db.{os.getpid()}.tmp'}'")
         cat = json.loads(place.get("catalog.json")[0] or b"{}")
-        self.shards: list[str] = [f"{root}/{b['dir']}/shards/{s:05d}" for b in cat["batches"] for s in b["shards"]]
+        # files of a published batch never change, so a copy on this machine (``indexed_update.sync``) is as good
+        self.home = {k: str(cache) if cache else root for k in KINDS}
+        if cache:
+            for k in KINDS:
+                missing = [b["dir"] for b in cat["batches"] if not (cache / b["dir"] / f".has-{k}").exists()]
+                if missing:
+                    self.home[k] = root
+        self.shards: list[str] = [f"{b['dir']}/shards/{s:05d}" for b in cat["batches"] for s in b["shards"]]
         self.base = [0]  # number of the first shard of every batch
         for b in cat["batches"]:
             self.base.append(self.base[-1] + len(b["shards"]))
-        dirs = [f"{root}/{b['dir']}" for b in cat["batches"]]
+        dirs = [f"{self.home['runs']}/{b['dir']}" for b in cat["batches"]]
         self.place, self.texts = place, Texts(place)
         # on S3 the threads mostly wait for requests
         self.pool = ThreadPoolExecutor(16 if place.s3 else threads)
@@ -201,7 +215,7 @@ class IndexedConn(parquet_pool.PoolConn):
         self.con.execute(f"CREATE VIEW rterms AS {parts}")
         self.con.execute("CREATE TABLE shard_of (filename VARCHAR, shard INTEGER)")
         self.con.execute("INSERT INTO shard_of SELECT unnest($1), unnest(range($2))",
-                         [[f"{s}/steps.parquet" for s in self.shards], len(self.shards)])  # fmt: skip
+                         [[f"{self.home['steps']}/{s}/steps.parquet" for s in self.shards], len(self.shards)])  # fmt: skip
         self.con.execute(f"CREATE VIEW spans AS SELECT * FROM {self.files('steps')}")
 
     def io(self) -> dict[str, int] | None:
@@ -223,7 +237,10 @@ class IndexedConn(parquet_pool.PoolConn):
 
     def files(self, name: str, shards: list[int] | None = None, options: str = "") -> str:
         some = self.shards if shards is None else [self.shards[i] for i in shards]
-        return f"read_parquet({[f'{s}/{name}.parquet' for s in some]}{options})"
+        return f"read_parquet({[f'{self.home[name]}/{s}/{name}.parquet' for s in some]}{options})"
+
+    def path(self, name: str, shard: int) -> str:
+        return f"{self.home[name]}/{self.shards[shard]}/{name}.parquet"
 
     # ------------------------------------------------------------------- one run
 
@@ -249,7 +266,7 @@ class IndexedConn(parquet_pool.PoolConn):
                     keep = pc.is_in(t.column("span_id"), pa.array(p["ids"], t.schema.field("span_id").type))
                     ids = t.filter(keep).column("record_id").drop_null().unique()
                 if len(ids):
-                    path = f"{self.shards[shard]}/texts.parquet"
+                    path = self.path("texts", shard)
                     got = self.texts.read(path, self.texts.groups(path, ids.cast(pa.int32())))
                     got = got.filter(pc.is_in(got.column("text"), ids.cast(pa.int32())))
                     texts.append(got.append_column("shard", pa.array([shard] * got.num_rows, pa.int32())))
@@ -283,7 +300,8 @@ class IndexedConn(parquet_pool.PoolConn):
         if after and (not before or len(shards) < len(self.shards) // 2):  # the word lists of these shards
             where = "contains(term, $1)" if before else "term >= $1 AND term < $1 || chr(127)"  # words are ASCII
             sql = f"""SELECT o.shard, term, texts FROM {self.files("terms", shards, ", filename = true")} f
-                      JOIN shard_of o ON o.filename = replace(f.filename, '/terms.', '/steps.')
+                      JOIN shard_of o ON o.filename = '{self.home["steps"]}' || replace(substr(f.filename, {len(self.home["terms"]) + 1}),
+                                                                                       '/terms.', '/steps.')
                       WHERE {where} AND term <> '{LONG}'"""
             return self.con.execute(sql, [w]).fetchall()
         # the list of all shards, which is sorted by the words spelled backwards
@@ -296,7 +314,7 @@ class IndexedConn(parquet_pool.PoolConn):
     def _long(self, shard: int, word: tuple[str, bool, bool]) -> pa.Array:
         """Texts of the shard with a word of more than ``MAX_TERM`` letters that ``word`` may be part of."""
         w, before, after = word
-        with self.place.open(f"{self.shards[shard]}/long.parquet") as fh:
+        with self.place.open(self.path("long", shard)) as fh:
             t = pq.read_table(fh, use_threads=False)
         if not t.num_rows:
             return pa.array([], pa.int32())
@@ -339,11 +357,11 @@ class IndexedConn(parquet_pool.PoolConn):
         return best
 
     def _searched(self, shard: int) -> int:
-        return max(1, int(self.texts.first(f"{self.shards[shard]}/texts.parquet")[-1]))
+        return max(1, int(self.texts.first(self.path("texts", shard))[-1]))
 
     def _postings(self, shard: int, words: list[tuple[int, list[str], Any]]) -> pa.Array:
         """Texts that hold every word: (texts, the terms it may be part of, the word if it may be in a long one)."""
-        path = f"{self.shards[shard]}/postings.parquet"
+        path = self.path("postings", shard)
         out: pa.Array | None = None
         for n, terms, word in sorted(words, key=lambda x: x[0]):
             # checking the few texts left is cheaper than this list
@@ -374,7 +392,7 @@ class IndexedConn(parquet_pool.PoolConn):
 
         def check(job: tuple[int, list[int], pa.Array | None]) -> pa.Table:
             s, groups, ids = job
-            t = self.texts.read(f"{self.shards[s]}/texts.parquet", groups)
+            t = self.texts.read(self.path("texts", s), groups)
             if ids is not None:
                 t = t.filter(pc.is_in(t.column("text"), ids))
             m = (pc.match_substring(t.column("t"), phrase) if phrase is not None
@@ -388,7 +406,7 @@ class IndexedConn(parquet_pool.PoolConn):
             ids = cand[s]
             if ids is not None and not len(ids):
                 continue
-            path = f"{self.shards[s]}/texts.parquet"
+            path = self.path("texts", s)
             groups = list(range(len(self.texts.first(path)) - 1)) if ids is None else self.texts.groups(path, ids)
             self.looked_at += len(groups)
             jobs += [(s, groups[i : i + 32], ids) for i in range(0, len(groups), 32)]

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import time
 from pathlib import Path
@@ -266,3 +267,42 @@ def sweep(home: Path) -> int:
     for p in gone:
         shutil.rmtree(p)
     return len(gone)
+
+
+KIND_FILES = {"runs": ("runs.parquet", "by_source.parquet", "rterms.parquet", "continued.parquet", "built.json")}
+
+
+def sync(home: Path | str, cache: Path, kinds: tuple[str, ...]) -> dict[str, Any]:
+    """Copy what ``cache`` lacks of these kinds of files from a store on S3, batch by batch, and drop batches that
+    are no longer in the catalog. Readers use a copy only once all files of its kind are there."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    place, cat, t0 = Place(home), catalog(home), time.time()
+
+    def fetch(name: str) -> int:
+        to = cache / name
+        to.parent.mkdir(parents=True, exist_ok=True)
+        with place.open(f"{place.root}/{name}") as src, open(f"{to}.part", "wb") as out:
+            while data := src.read(8 << 20):
+                out.write(data)
+        os.replace(f"{to}.part", to)
+        return to.stat().st_size
+
+    size = 0
+    for b in cat["batches"]:
+        for k in kinds:
+            mark = cache / b["dir"] / f".has-{k}"
+            if mark.exists():
+                continue
+            names = [f"{b['dir']}/shards/{s:05d}/{k}.parquet" for s in b["shards"]]
+            if k in KIND_FILES:
+                optional = () if b["continued"] else ("continued.parquet",)
+                names = [f"{b['dir']}/{n}" for n in KIND_FILES[k] if n not in optional]
+            with ThreadPoolExecutor(16) as ex:
+                size += sum(ex.map(fetch, names))
+            mark.touch()
+    keep = {b["dir"] for b in cat["batches"]}
+    for p in (cache / "batches").glob("*"):
+        if f"batches/{p.name}" not in keep:
+            shutil.rmtree(p)
+    return {"bytes": size, "seconds": round(time.time() - t0, 2), "version": cat["version"]}
