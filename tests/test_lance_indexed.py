@@ -18,6 +18,8 @@ pytestmark = pytest.mark.engines
 def test_ranges() -> None:
     assert ranges([5, 1, 2, 3, 9]) == [(1, 3), (5, 5), (9, 9)]
     assert ranges([]) == []
+    assert ranges([1, 2, 4, 20, 22, 90], 3) == [(1, 4), (20, 22), (90, 90)]
+    assert ranges([7, 9], 1) == [(7, 9)]
 
 
 def test_ngram_index_is_exact(tmp_path: Path) -> None:

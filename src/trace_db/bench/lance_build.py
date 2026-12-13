@@ -34,6 +34,7 @@ INDEXES = {
         "gen_ai_operation_name": "BITMAP",
         "gen_ai_request_model": "BITMAP",
         "gen_ai_tool_name": "BITMAP",
+        "gen_ai_usage_input_tokens": "BTREE",
     },
     "texts": {"tk": "BTREE", "t": "NGRAM"},
 }

@@ -26,14 +26,18 @@ def quote(s: str) -> str:
     return "'" + s.replace("'", "''") + "'"
 
 
-def ranges(numbers: list[int]) -> list[tuple[int, int]]:
-    """Runs of neighbouring numbers, as (first, last)."""
+def ranges(numbers: list[int], most: int = 1 << 30) -> list[tuple[int, int]]:
+    """Runs of neighbouring numbers, as (first, last); the closest ones are joined until there are at most ``most``."""
     out: list[tuple[int, int]] = []
     for n in sorted(numbers):
         if out and out[-1][1] == n - 1:
             out[-1] = (out[-1][0], n)
         else:
             out.append((n, n))
+    if len(out) > most:
+        gaps = sorted(range(1, len(out)), key=lambda i: out[i - 1][1] - out[i][0])[: most - 1]  # the widest
+        cuts = [0, *sorted(gaps), len(out)]
+        out = [(out[i][0], out[j - 1][1]) for i, j in zip(cuts, cuts[1:], strict=False)]
     return out
 
 
@@ -66,15 +70,11 @@ class LanceConn(IndexedConn):
     def close(self) -> None:
         self.con.close()
 
-    def _some(self, shards: list[int] | None, column: str = "shard", shift: int = 0) -> str:
+    def _some(self, shards: list[int] | None) -> str:
+        # a flat list: Lance walks through nested conditions recursively and runs out of stack on hundreds of them
         if shards is None or len(shards) == len(self.shards):
             return "true"
-        pad = LOW if shift else 0
-        return (
-            "("
-            + " OR ".join(f"{column} BETWEEN {a << shift} AND {(b << shift) | pad}" for a, b in ranges(shards))
-            + ")"
-        )
+        return f"shard IN ({', '.join(map(str, shards)) or 'NULL'})"
 
     def files(self, name: str, shards: list[int] | None = None, options: str = "") -> str:
         assert name == "steps" and not options
@@ -107,13 +107,16 @@ class LanceConn(IndexedConn):
             where = f"regexp_like(t, {quote(('(?i)' if ignore_case else '') + (regex or ''))})"
         if shards is not None and not shards:
             where = "false"
-        elif (some := self._some(shards, "tk", 32)) != "true":
-            where += f" AND {some}"
+        elif shards is not None and len(shards) < len(self.shards):
+            some = ranges(shards, 16)
+            where += " AND (" + " OR ".join(f"tk BETWEEN {a << 32} AND {b << 32 | LOW}" for a, b in some) + ")"
         # small batches: some texts have megabytes, and Lance reads a batch on every thread
         got = self.text_of.scanner(columns=["tk"], filter=where, batch_size=BATCH).to_table()["tk"]
         found = pa.table(
             {"shard": pc.shift_right(got, 32).cast(pa.int32()), "text": pc.bit_wise_and(got, LOW).cast(pa.int32())}
         )
+        if shards is not None:  # the ranges may take in others
+            found = found.filter(pc.is_in(found["shard"], pa.array(shards, pa.int32())))
         self.con.register("found", found)
         self.con.execute(f"CREATE OR REPLACE TEMP TABLE {name} AS SELECT shard, text FROM found")
         self.con.unregister("found")
