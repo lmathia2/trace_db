@@ -6,6 +6,7 @@ workload's strata; one source is 74% of the runs) and weighted back to the popul
 Views of one run:
   stored    its OTLP spans in log order, as the store returns them
   logged    the same with every model input written out in full at its call, as Exgentic and HAL log it
+            (inputs are rebuilt from the log; ``input_check`` compares them with the providers' token counts)
   last      input and output of the last model call
   outline   one line per span: ids, names, status, and at most ``CAP`` characters of text
 
@@ -186,6 +187,7 @@ def view(doc: dict[str, Any]) -> dict[str, Any]:
             deltas[sid] = (str(from_any(a[BASE])), int(from_any(a[KEEP])), json.loads(str(from_any(a[ADD]))))
     refs, growth = References(deltas, size), Growth()
     calls: list[tuple[int, int]] = []
+    reported: list[tuple[int, int]] = []  # (bytes of the input, input tokens the provider counted)
     logged_extra = pos = outline = 0
     seen_model = False
     gold: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -202,17 +204,19 @@ def view(doc: dict[str, Any]) -> dict[str, Any]:
         result = promoted_value(a, "gen_ai.tool.call.result") or ""
         output = promoted_value(a, "gen_ai.output.messages") or ""
         body = result or output or (record if role is not None else "")
-        line = {"id": sid[:8], "name": s.get("name", ""), "status": int(failed), "t": t // 1_000_000,
-                "text": body[:CAP]}  # fmt: skip
-        here = (outline, outline + _n(dumps(line)))
-        outline = here[1] + 1
         outcome: Any = None
         if "trace_db.outcome" in a:
             outcome = str(from_any(a["trace_db.outcome"]))
         elif not s.get("parentSpanId"):
             outcome = score_outcome(s.get("events"))
-        if outcome is not None and outcome != "":
-            gold["outcome"].append(_item(outcome if isinstance(outcome, str) else "", True, text, pos, sid, here))
+        line = {"id": sid[:8], "name": s.get("name", ""), "status": int(failed), "t": t // 1_000_000,
+                "text": body[:CAP]}  # fmt: skip
+        if outcome:
+            line["outcome"] = outcome
+        here = (outline, outline + _n(dumps(line)))
+        outline = here[1] + 1
+        if outcome:
+            gold["outcome"].append(_item(outcome if isinstance(outcome, str) else "", False, text, pos, sid, here))
         if op == "chat":
             if failed:
                 gold["failed_calls"].append(_item("", False, text, pos, sid, here))
@@ -231,6 +235,9 @@ def view(doc: dict[str, Any]) -> dict[str, Any]:
                     final = _item(said, len(said) > CAP, text, pos, sid, here)
             if call:
                 calls.append(call)
+                used = promoted_value(a, "gen_ai.usage.input_tokens")
+                if isinstance(used, int) and used > 0:
+                    reported.append((call[0], used))
             steps.append({"kind": "model call", "name": promoted_value(a, "gen_ai.request.model"), "failed": failed,
                           "input": call[0] if call else 0, "repeated": call[1] if call else 0,
                           "output": _n(output)})  # fmt: skip
@@ -272,7 +279,7 @@ def view(doc: dict[str, Any]) -> dict[str, Any]:
                         break
             kept.append((q, g["stored"], iv, g["outline"]))
     return {"stored": pos, "logged": pos + logged_extra, "last": last, "outline": outline, "calls": calls,
-            "gold": kept, "spans": len(spans), "steps": steps}  # fmt: skip
+            "gold": kept, "spans": len(spans), "steps": steps, "reported": reported}  # fmt: skip
 
 
 def survives(v: dict[str, Any], cut: str, budget: float) -> dict[str, tuple[int, int]]:
@@ -408,10 +415,19 @@ def median(groups: dict[str, list[float]], weight: dict[str, float], draws: int 
 
 
 def example(rows: list[dict[str, Any]], bpt: float) -> dict[str, Any] | None:
-    """A small typical run for the paper, sizes only: the median by size among the qualifying ones."""
-    ok = [r for r in rows if r["stratum"] == "exgentic" and 6 <= len(r["calls"]) <= 12
-          and any(s["kind"] == "tool call" for s in r["steps"])
-          and any(s["kind"] == "model call" and s["failed"] for s in r["steps"])]  # fmt: skip
+    """A small typical run for the paper, sizes only: 6 to 12 model calls that only ever extend their input, a
+    tool call, and a failed call sent again unchanged. The median by size among those."""
+
+    def typical(r: dict[str, Any]) -> bool:
+        ms = [x for x in r.get("steps", []) if x["kind"] == "model call"]
+        size = [x["input"] for x in ms]
+        retried = any(
+            x["failed"] and y["input"] == x["input"] == y["repeated"] for x, y in zip(ms, ms[1:], strict=False)
+        )
+        return (6 <= len(ms) <= 12 and len(r["steps"]) > len(ms) and all(size)
+                and size == sorted(size) and retried)  # fmt: skip
+
+    ok = [r for r in rows if typical(r)]
     if not ok:
         return None
     ok.sort(key=lambda r: (r["stored"], r["trace_id"]))
@@ -468,12 +484,21 @@ def summarize(rows: list[dict[str, Any]], runs: dict[str, int]) -> dict[str, Any
                     q: {"items": ratio(g, weight),
                         "runs_complete": ratio({s: [(a == b, 1) for a, b in v] for s, v in g.items()}, weight)}
                     for q, g in got.items() if any(g.values())}  # fmt: skip
+    check = {}
+    for s, v in by.items():
+        x = [n / bpt[s] / t for r in v for n, t in r["reported"]]
+        if x:
+            check[s] = {"calls": len(x), **{f"p{q}": round(wquantile(x, [1.0] * len(x), q / 100), 3)
+                                            for q in (10, 25, 50, 75, 90)},
+                        "total": round(sum(n / bpt[s] for r in v for n, _t in r["reported"])
+                                       / sum(t for r in v for _n, t in r["reported"]), 3)}  # fmt: skip
     cdf = {}
     for name in VIEWS:
         xs = np.array([r[name] / bpt[s] for s in by for r in by[s] if r[name]])
         ws = np.array([weight[s] for s in by for r in by[s] if r[name]])
         cdf[name] = [{"q": q / 50, "tokens": round(wquantile(xs, ws, q / 50))} for q in range(1, 50)] if len(xs) else []
     return {"bytes_per_token": bpt, "tokens": tokens, "fit": fit, "coverage": coverage, "resent": resent, "cdf": cdf,
+            "input_check": check,
             "sampled": {s: len(v) for s, v in by.items()},
             "example": example(rows, bpt.get("exgentic", 4.0))}  # fmt: skip
 
