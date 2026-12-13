@@ -93,6 +93,7 @@ def main(argv: list[str] | None = None) -> None:
     wp.add_argument("--max-gb", type=float, default=16.0, help="hard memory limit for all processes")
     rb = sub.add_parser("run-pool", help="benchmark the loaded full-pool store -> runs/v3-full/<adapter>/<stamp>/")
     rb.add_argument("--adapter", default="parquet_pool")
+    rb.add_argument("--store", help="directory of another build of the store, e.g. from build-layout")
     rb.add_argument("--repeats", type=int, default=3)
     rb.add_argument("--trials", type=int, default=5)
     rb.add_argument("--max-gb", type=float, default=16.0, help="hard memory limit for all processes")
@@ -216,7 +217,8 @@ def main(argv: list[str] | None = None) -> None:
         if args.rescore:
             print(pool_bench.rescore(Path(args.rescore)))
             return
-        print(pool_bench.run(args.adapter, repeats=args.repeats, trials=args.trials, max_gb=args.max_gb))
+        store = Path(args.store) if args.store else None
+        print(pool_bench.run(args.adapter, store, repeats=args.repeats, trials=args.trials, max_gb=args.max_gb))
     elif args.cmd == "failure-search":
         from trace_db.bench import failure_search
 

@@ -9,8 +9,8 @@ words, matched as substrings without case. It is defined so that SQL gives the s
 Ranking 770M steps once per question in SQL would take days, so one pass scores every step for every
 question and counts the steps that score above each gold step. That gives its exact rank at any depth.
 
-Only TRAIL and Who&When runs are labelled, so a higher-ranked step of another run can be a true match that
-nobody marked. Whole-pool recall is therefore a lower bound.
+Only a few hundred runs (TRAIL, Who&When, AgentRx) are labelled, so a higher-ranked step of another run can
+be a true match that nobody marked. Whole-pool recall is therefore a lower bound.
 """
 
 from __future__ import annotations
