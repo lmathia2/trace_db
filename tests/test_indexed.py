@@ -137,7 +137,14 @@ def test_batches_repeats_pieces_and_merging(plain: Path, tmp_path: Path) -> None
     assert up.append(tmp_path, first)["continued"] == 0
     again = up.append(tmp_path, first)
     assert again["new"] == 0 and again["version"] == 2  # nothing new, nothing published
-    last = up.append(tmp_path, _landing(plain, tmp_path / "in2", f"{h} = 2 OR trace_id = '{cut}'"))
+    third = _landing(plain, tmp_path / "in2", f"{h} = 2 OR trace_id = '{cut}'")
+    part = third / "date=d" / "part-00000.parquet"  # a second file in which no row lacks a name of the service
+    duckdb.execute(
+        f"COPY (SELECT * FROM '{part}' WHERE gen_ai_operation_name IS NOT NULL) TO '{third}/date=d/part-00001.parquet'"
+    )
+    duckdb.execute(f"COPY (SELECT * FROM '{part}' WHERE gen_ai_operation_name IS NULL) TO '{part}.x' (FORMAT parquet)")
+    shutil.move(f"{part}.x", part)
+    last = up.append(tmp_path, third)
     assert last["continued"] == 1
 
     assert reader.con.execute("SELECT count(*) FROM runs").fetchall() == before  # an open reader keeps its version

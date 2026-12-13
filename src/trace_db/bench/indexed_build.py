@@ -137,7 +137,9 @@ def _scatter(a: dict[str, Any]) -> list[tuple[int, int, int]]:
 
     out = Path(a["out"])
     src = pq.read_table(a["file"], partitioning=None)
-    src = _large(src).combine_chunks()
+    # one schema for all files: a writer may mark columns without gaps as "not null", or order them differently
+    fixed = pa.schema([f.with_nullable(True) for f in parquet_pool.SCHEMA_POOL])
+    src = _large(src.select(fixed.names).cast(fixed)).combine_chunks()
     con = _con(1.0, 2, out.with_suffix(".spill"))
     ids = pa.table({"trace_id": src.column("trace_id").unique().cast(pa.string())})
     con.register("ids", ids)
