@@ -81,6 +81,16 @@ def _hal_io(record: str) -> tuple[list[Any], str]:
     return (msgs if isinstance(msgs, list) else []), dumps(out) if out else ""
 
 
+def _counted(a: dict[str, Any]) -> int:
+    """Input tokens the provider counted. Only Codex, Exgentic and HAL include cached tokens in the first number."""
+    keys = ["input_tokens"]
+    harness = from_any(a["trace_db.harness"]) if "trace_db.harness" in a else None
+    if harness not in (None, "codex", "hal"):
+        keys += ["cache_read_input_tokens", "cache_creation_input_tokens"]
+    got = [from_any(a[f"gen_ai.usage.{k}"]) for k in keys if f"gen_ai.usage.{k}" in a]
+    return sum(int(x) for x in got if isinstance(x, int))
+
+
 class Growth:
     """Repeated input of calls that log their messages: the longest prefix already sent in the run."""
 
@@ -235,8 +245,8 @@ def view(doc: dict[str, Any]) -> dict[str, Any]:
                     final = _item(said, len(said) > CAP, text, pos, sid, here)
             if call:
                 calls.append(call)
-                used = promoted_value(a, "gen_ai.usage.input_tokens")
-                if isinstance(used, int) and used > 0:
+                used = _counted(a)
+                if used > 0:
                     reported.append((call[0], used))
             steps.append({"kind": "model call", "name": promoted_value(a, "gen_ai.request.model"), "failed": failed,
                           "input": call[0] if call else 0, "repeated": call[1] if call else 0,
