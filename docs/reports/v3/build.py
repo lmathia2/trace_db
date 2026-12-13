@@ -110,6 +110,8 @@ def repeat(s: str, n: int) -> Rows | None:
 
 RUN = {s: [x for x in (FIRST[s], repeat(s, 2), repeat(s, 3)) if x] for s in FIRST}
 THREE = all(len(v) == 3 for v in RUN.values())
+if not THREE:  # never mix one, two and three runs in one table
+    RUN = {s: v[:1] for s, v in RUN.items()}
 # one time per query: the median over the finished runs; right only if right in all of them
 E2: dict[str, Rows] = {
     s: {k: (all(x[k][0] for x in v), st.median(x[k][1] for x in v)) for k in v[0]} for s, v in RUN.items()
@@ -267,20 +269,28 @@ def t_misses() -> str:
     )
 
 
+def served(e: str, mix: str, w: int, f: Any) -> float:
+    """The middle of three repetitions of a figure of the several-users test."""
+    return st.median(f(x) for x in serve if (x["engine"], x["mix"], x["workers"]) == (e, mix, w))
+
+
+SYSTEMS = {"plain": "Plain Parquet", "indexed": "Indexed Parquet", "lance": "LanceDB"}
+
+
 def t_serve() -> str:
     out = ""
-    for mix, label in (("lookups", "look-ups only"), ("with_scans", "with broad searches")):
-        for e, n in (("plain", "Plain Parquet"), ("indexed", "Indexed Parquet"), ("lance", "LanceDB")):
-            if e == "plain" and mix == "with_scans":
+    for e, n in SYSTEMS.items():
+        for i, w in enumerate((1, 4, 8)):
+            rate, mid, p95 = (served(e, "lookups", w, lambda x, k=k: x[k]) for k in ("qps", "p50", "p95"))
+            out += f"<tr><td>{'' if i else n}</td><td>{w}</td><td>{rate:.0f}</td>"
+            out += f"<td>{mid:,.0f} ms</td><td>{p95:,.0f} ms</td>"
+            if e == "plain":
+                out += "<td>–</td><td>–</td></tr>"
                 continue
-            cells = []
-            for w in (1, 4, 8):
-                got = [x for x in serve if (x["engine"], x["mix"], x["workers"]) == (e, mix, w)]
-                if len(got) < 3:
-                    cells.append(todo("to come"))
-                else:
-                    cells.append(f"{st.median(x['qps'] for x in got):.1f} / {st.median(x['p95'] for x in got):,.0f}")
-            out += f'<tr><td>{n}</td><td class="l">{label}</td>' + "".join(f"<td>{c}</td>" for c in cells) + "</tr>"
+            opened, text = (
+                served(e, "with_scans", w, lambda x, c=c: x["by"][c][0]) for c in ("Q1_trace_open", "Q4_text_search")
+            )
+            out += f"<td>{opened:,.0f} ms</td><td>{text / 1e3:.0f} s</td></tr>"
     return out
 
 
