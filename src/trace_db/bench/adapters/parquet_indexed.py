@@ -30,7 +30,17 @@ import pyarrow.parquet as pq
 from trace_db.bench import s3local
 from trace_db.bench.adapters import parquet_pool, parquet_spans, pool_search
 from trace_db.bench.adapters.base import Mode
-from trace_db.bench.indexed_build import LONG, MAX_TERM, PAYLOAD, SEARCHED, TEXT_COLS, WORD, fold, store_dir
+from trace_db.bench.indexed_build import (
+    LONG,
+    MAX_TERM,
+    PAYLOAD,
+    SEARCHED,
+    TEXT_COLS,
+    WORD,
+    fold,
+    gram_hashes,
+    store_dir,
+)
 from trace_db.bench.semconv import score_outcome
 
 EXGENTIC = "Exgentic/traces-v2"
@@ -150,7 +160,7 @@ class IndexedConn(parquet_pool.PoolConn):
         for b in cat["batches"]:
             self.base.append(self.base[-1] + len(b["shards"]))
         dirs = [f"{root}/{b['dir']}" for b in cat["batches"]]
-        self.texts = Texts(place)
+        self.place, self.texts = place, Texts(place)
         # on S3 the threads mostly wait for requests
         self.pool = ThreadPoolExecutor(16 if place.s3 else threads)
         # shard numbers count through all batches
@@ -251,20 +261,37 @@ class IndexedConn(parquet_pool.PoolConn):
     def _terms(self, word: tuple[str, bool, bool], shards: list[int]) -> list[tuple[int, str, int]]:
         """(shard, term, texts) of every indexed word that ``word`` may be part of."""
         w, before, after = word
+        if len(w) > MAX_TERM:  # only fingerprints can tell
+            return []
         src = self.files("terms", shards, ", filename = true")
         if not before and not after:
             where = "term = $1"
         elif not before:
             where = "term >= $1 AND term < $1 || chr(127)"  # words are ASCII
         else:
-            where = "contains(term, $1)" if after else "suffix(term, $1)"
-        if len(w) > MAX_TERM:
-            where = f"term = '{LONG}' AND $1 <> ''"
-        elif before or after:
-            where = f"({where}) OR term = '{LONG}'"
+            where = f"{'contains' if after else 'suffix'}(term, $1) AND term <> '{LONG}'"
         pos = {f"{self.shards[s]}/terms.parquet": s for s in shards}
         got = self.con.execute(f"SELECT filename, term, texts FROM {src} WHERE {where}", [w]).fetchall()
         return [(pos[f], t, n) for f, t, n in got]
+
+    def _long(self, shard: int, word: tuple[str, bool, bool]) -> pa.Array:
+        """Texts of the shard with a word of more than ``MAX_TERM`` letters that ``word`` may be part of."""
+        w, before, after = word
+        with self.place.open(f"{self.shards[shard]}/long.parquet") as fh:
+            t = pq.read_table(fh, use_threads=False)
+        if not t.num_rows:
+            return pa.array([], pa.int32())
+        t = t.combine_chunks()
+        col = t.column("bits").chunk(0)
+        _, offsets, data = col.buffers()
+        at = np.frombuffer(offsets, np.int64)[col.offset : col.offset + len(col) + 1]
+        bits = np.frombuffer(data, np.uint8)
+        size = ((at[1:] - at[:-1]) * 8).astype(np.uint64)
+        keep = np.arange(len(size))
+        for h in np.unique(gram_hashes((("" if before else "^") + w + ("" if after else "$")).encode())):
+            bit = ((h * size[keep]) >> np.uint64(32)).astype(np.int64)
+            keep = keep[(bits[at[keep] + (bit >> 3)] >> (bit & 7).astype(np.uint8)) & 1 == 1]
+        return t.column("text").chunk(0).take(pa.array(keep))
 
     def candidates(self, phrase: str, shards: list[int]) -> dict[int, pa.Array | None]:
         """Shard -> numbers of the texts that may contain ``phrase``; None means all of them."""
@@ -278,39 +305,47 @@ class IndexedConn(parquet_pool.PoolConn):
         for group in ([inner] if inner else []) + [[w] for w in edge]:
             if not left:
                 break
-            use: dict[int, list[list[str]]] = defaultdict(list)
+            use: dict[int, list[tuple[int, list[str], Any]]] = defaultdict(list)
             for w in group:
+                may_be_long = w[1] or w[2] or len(w[0]) > MAX_TERM
                 found: dict[int, list[tuple[str, int]]] = defaultdict(list)
                 for s, t, n in self._terms(w, left):
                     found[s].append((t, n))
                 for s in left:
-                    if not found[s]:
+                    n = sum(n for _t, n in found[s])
+                    if not n and not may_be_long:
                         best[s] = pa.array([], pa.int32())
-                    elif sum(n for _t, n in found[s]) <= POSTING_SHARE * size[s]:
-                        use[s].append([t for t, _n in found[s]])
-            jobs = {s: ts for s, ts in use.items() if (b := best[s]) is None or len(b)}
+                    elif n <= POSTING_SHARE * size[s]:
+                        use[s].append((n, [t for t, _n in found[s]], w if may_be_long else None))
+            jobs = {s: x for s, x in use.items() if (b := best[s]) is None or len(b)}
             for s, ids in zip(jobs, self.pool.map(lambda kv: self._postings(*kv), jobs.items()), strict=True):
                 old = best[s]
                 best[s] = ids if old is None else old.filter(pc.is_in(old, ids))
             # a small set is cheaper to read than to narrow further
-            left = [s for s in left if (b := best[s]) is None or len(b) > 2000]
+            left = [s for s in left if (b := best[s]) is None or len(b) > 200]
         return best
 
     def _searched(self, shard: int) -> int:
         return max(1, int(self.texts.first(f"{self.shards[shard]}/texts.parquet")[-1]))
 
-    def _postings(self, shard: int, groups: list[list[str]]) -> pa.Array:
-        """Texts that hold, for every group, at least one of its terms."""
+    def _postings(self, shard: int, words: list[tuple[int, list[str], Any]]) -> pa.Array:
+        """Texts that hold every word: (texts, the terms it may be part of, the word if it may be in a long one)."""
         con = self.con.cursor()
         src = self.files("postings", [shard])
         out: pa.Array | None = None
-        for terms in sorted(groups, key=len):
-            lo, hi = min(terms), max(terms)
-            sql = (f"SELECT DISTINCT text FROM {src} WHERE term BETWEEN $lo AND $hi AND term IN (SELECT unnest($ts))"
-                   if len(terms) > 1 else f"SELECT text FROM {src} WHERE term = $lo AND $hi <> '' AND len($ts) > 0")  # fmt: skip
-            ids = (
-                con.sql(sql, params={"lo": lo, "hi": hi, "ts": terms}).to_arrow_table().column("text").combine_chunks()
-            )
+        for n, terms, word in sorted(words, key=lambda x: x[0]):
+            if out is not None and n > 50 * len(out):  # checking the few texts left is cheaper than this list
+                break
+            parts = []
+            if terms:
+                lo, hi = min(terms), max(terms)
+                sql = (f"SELECT DISTINCT text FROM {src} WHERE term BETWEEN $lo AND $hi AND term IN (SELECT unnest($ts))"
+                       if len(terms) > 1 else f"SELECT text FROM {src} WHERE term = $lo AND $hi <> '' AND len($ts) > 0")  # fmt: skip
+                t = con.sql(sql, params={"lo": lo, "hi": hi, "ts": terms}).to_arrow_table()
+                parts += t.column("text").chunks
+            if word is not None:
+                parts.append(self._long(shard, word))
+            ids = pa.chunked_array(parts, pa.int32()).combine_chunks()
             out = ids if out is None else out.filter(pc.is_in(out, ids))
         con.close()
         assert out is not None
@@ -465,7 +500,31 @@ class IndexedConn(parquet_pool.PoolConn):
         if variant in ("trace_calls", "top_traces"):
             sql = pool_search.SQL[variant]
             return [list(r) for r in self.con.execute(sql, {k: v for k, v in p.items() if k != "variant"}).fetchall()]
+        if variant == "error_above":
+            return self._error_above()
         return super().run(q)
+
+    def _error_above(self) -> list[list[Any]]:
+        """The span table's query on the runs that have both kinds of error, a portion of them at a time."""
+        runs = self.con.execute("""
+            WITH e AS (SELECT trace_id FROM spans WHERE status_code = 2 GROUP BY 1
+                       HAVING bool_or(gen_ai_operation_name IS NOT DISTINCT FROM 'chat')
+                          AND bool_or(gen_ai_operation_name IS DISTINCT FROM 'chat'))
+            SELECT trace_id, list(shard), sum(n_rows)::BIGINT FROM runs SEMI JOIN e USING (trace_id)
+            GROUP BY 1 ORDER BY min(shard), 1""").fetchall()
+        out: list[list[Any]] = []
+        while runs:
+            part: list[Any] = []
+            rows = 0
+            while runs and (not part or rows + runs[0][2] <= 8_000_000):
+                part.append(runs.pop(0))
+                rows += part[-1][2]
+            self.con.register("part_runs", pa.table({"trace_id": [r[0] for r in part]}))
+            shards = sorted({s for r in part for s in r[1]})
+            src = f"(SELECT * FROM {self.files('steps', shards)} SEMI JOIN part_runs USING (trace_id)) AS spans"
+            sql = re.sub(r"\bFROM spans\b", lambda _m, src=src: f"FROM {src}", pool_search.SQL["error_above"])  # type: ignore[misc]
+            out += [list(r) for r in self.con.execute(sql).fetchall()]
+        return out
 
     def _search_run(self, variant: str, p: dict[str, Any]) -> list[list[Any]]:
         if variant != "tool_result":

@@ -295,6 +295,7 @@ def _build(a: dict[str, Any]) -> dict[str, Any]:
     con.execute(f"""COPY (SELECT term, text FROM w ORDER BY term, text) TO '{tmp}/postings.parquet'
                     (FORMAT parquet, COMPRESSION zstd, PARQUET_VERSION v2, ROW_GROUP_SIZE {POSTING_ROWS})""")
     con.execute("DROP TABLE w")
+    long_words(tmp)
 
     # 5. the shard must hold exactly the rows it was given
     con.execute(f"CREATE TEMP TABLE m AS SELECT text, md5_number(t) AS h FROM {src}")
@@ -311,6 +312,51 @@ def _build(a: dict[str, Any]) -> dict[str, Any]:
     return {"shard": a["shard"], "rows": before[0], "texts": n_texts, "searched": n_searched,
             "raw": raw, "given": {k: v[1] for k, v in sizes.items()}, "postings": post, "bytes": size,
             "seconds": round(time.time() - t0, 1)}  # fmt: skip
+
+
+def gram_hashes(data: bytes) -> Any:
+    """A hash for every four bytes in a row."""
+    import numpy as np
+
+    b = np.frombuffer(data, np.uint8).astype(np.uint32)
+    if len(b) < 4:
+        return np.empty(0, np.uint64)
+    x = b[:-3] | b[1:-2] << 8 | b[2:-1] << 16 | b[3:] << 24
+    return (x * np.uint32(2654435761)).astype(np.uint64)
+
+
+def long_words(shard: Path) -> int:
+    """``long.parquet``: for every searchable text with words of more than ``MAX_TERM`` letters (mostly encoded
+    images), a fingerprint of those words: one bit per hash of four letters in a row, half of the bits set. The
+    ends of a word count as letters. A search skips the texts whose fingerprint lacks letters of the search word."""
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    post = pq.read_table(shard / "postings.parquet", columns=["text"], filters=[("term", "=", LONG)])
+    ids = post.column("text").combine_chunks()
+    pattern, out, done = re.compile(rf"[a-z0-9_]{{{MAX_TERM + 1},}}"), [], []
+    f = pq.ParquetFile(shard / "texts.parquet")
+    ends = np.cumsum([f.metadata.row_group(i).num_rows for i in range(f.metadata.num_row_groups)])
+    groups = np.unique(np.searchsorted(ends, ids.to_numpy(), side="right")).tolist()
+    for i in range(0, len(groups), 32):
+        t = f.read_row_groups(groups[i : i + 32], use_threads=False)
+        t = t.filter(pc.is_in(t.column("text"), ids))
+        for n, x in zip(t.column("text").to_pylist(), t.column("t").to_pylist(), strict=True):
+            h = np.unique(gram_hashes(("^" + "$^".join(pattern.findall(fold(x))) + "$").encode()))
+            size = max(8, int(len(h) * 1.44 / 8) + 1)
+            bits = np.zeros(size * 8, np.uint8)
+            bits[(h * np.uint64(size * 8)) >> np.uint64(32)] = 1
+            out.append(np.packbits(bits, bitorder="little").tobytes())
+            done.append(n)
+    if len(done) != len(ids):
+        raise RuntimeError(f"{shard}: {len(ids)} texts with long words, found {len(done)}")
+    t = pa.table({"text": pa.array(done, pa.int32()), "bits": pa.array(out, pa.large_binary())})
+    tmp = shard / "long.parquet.tmp"
+    pq.write_table(t, tmp, compression="none", use_dictionary=False, write_statistics=False)
+    os.replace(tmp, shard / "long.parquet")
+    return (shard / "long.parquet").stat().st_size
 
 
 def _runs(a: dict[str, Any]) -> int:
