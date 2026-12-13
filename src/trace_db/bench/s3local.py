@@ -105,17 +105,31 @@ class Proxy:
         """Client to server, one request at a time: headers, then the body they announce."""
         while head := await r.readuntil(b"\r\n\r\n"):
             verb = head.split(b" ", 1)[0].decode()
-            size = 0
+            size, chunked = 0, False
             for line in head.split(b"\r\n")[1:]:
                 k, _, v = line.partition(b":")
                 if k.lower() == b"content-length":
                     size = int(v)
+                chunked |= k.lower() == b"transfer-encoding" and b"chunked" in v.lower()
             self.n["requests"] += 1
             kind = {"GET": "gets", "HEAD": "heads", "PUT": "puts"}.get(verb)
             if kind:
                 self.n[kind] += 1
             await asyncio.sleep(self.delay_ms / 1000)
             w.write(head)
+            while chunked:  # every chunk: its size in hex, the bytes; the last is empty, then trailers
+                line = await r.readuntil(b"\r\n")
+                n = int(line.split(b";")[0], 16)
+                w.write(line)
+                if n:
+                    w.write(await r.readexactly(n + 2))
+                    self.n["bytes_in"] += n
+                    await w.drain()
+                    continue
+                while (line := await r.readuntil(b"\r\n")) != b"\r\n":
+                    w.write(line)
+                w.write(line)
+                break
             while size:
                 data = await r.read(min(size, 1 << 20))
                 if not data:

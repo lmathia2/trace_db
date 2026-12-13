@@ -64,7 +64,7 @@ def entry(home: Path, number: int, name: str = "") -> dict[str, Any]:
     root = home / name
     built = json.loads((root / "built.json").read_text())
     continued = root / "continued.parquet"
-    return {"id": number, "dir": name, "shards": sorted(int(p.name) for p in (root / "shards").iterdir()),
+    return {"id": number, "dir": name, "shards": sorted(int(p.name) for p in (root / "shards").iterdir() if p.is_dir()),
             "runs": built["runs"], "bytes": sum(built["bytes"].values()) + built["runs_bytes"],
             "continued": continued.exists()}  # fmt: skip
 
@@ -263,7 +263,7 @@ def merge(
 def sweep(home: Path) -> int:
     """Delete batch directories that the catalog does not name. Only when no reader uses an older catalog."""
     keep = {b["dir"] for b in catalog(home)["batches"]}
-    gone = [p for p in (home / "batches").iterdir() if f"batches/{p.name}" not in keep]
+    gone = [p for p in (home / "batches").iterdir() if p.is_dir() and f"batches/{p.name}" not in keep]
     for p in gone:
         shutil.rmtree(p)
     return len(gone)
@@ -303,6 +303,6 @@ def sync(home: Path | str, cache: Path, kinds: tuple[str, ...]) -> dict[str, Any
             mark.touch()
     keep = {b["dir"] for b in cat["batches"]}
     for p in (cache / "batches").glob("*"):
-        if f"batches/{p.name}" not in keep:
+        if p.is_dir() and f"batches/{p.name}" not in keep:
             shutil.rmtree(p)
     return {"bytes": size, "seconds": round(time.time() - t0, 2), "version": cat["version"]}
