@@ -153,7 +153,7 @@ def test_publish_refuses_a_stale_version_and_an_unfinished_batch(plain: Path, tm
     with pytest.raises(up.Conflict):
         up.publish(tmp_path, done, 0)
     with pytest.raises(RuntimeError, match="lacks shard"):
-        up.publish(tmp_path, [{**done[0], "shards": [99]}], 1)
+        up.publish(tmp_path, [{**done[0], "dir": "batches/00001", "shards": [99]}], 1)
     assert up.catalog(tmp_path)["version"] == 1
 
 

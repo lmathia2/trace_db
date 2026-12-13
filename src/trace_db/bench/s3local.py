@@ -1,0 +1,365 @@
+"""S3 without the internet: a SeaweedFS server on this machine, and a proxy that delays and counts requests.
+
+The server runs in a macOS sandbox that only allows loopback connections, with credentials that exist only here;
+the host's cloud credentials are never looked up. The proxy stands between a reader and the server, waits a fixed
+time before it passes a request on, and counts requests and bytes. The delay is an assumption, not a measurement
+of S3; results are reported together with it.
+
+    python -m trace_db.bench.s3local serve DIR [--delay-ms 30]
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import datetime
+import hashlib
+import hmac
+import http.client
+import json
+import os
+import subprocess
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+from trace_db.bench import paths
+
+HOST, PORT, PROXY = "127.0.0.1", 8333, 8334
+KEY, SECRET, REGION, BUCKET = "local-bench", "local-bench-secret", "us-east-1", "traces"
+BUNDLE = paths.MAIN / "bundle"
+SANDBOX = """(version 1)
+(allow default)
+(deny network-outbound)
+(allow network-outbound (remote ip "localhost:*"))
+(allow network-outbound (remote unix-socket))
+"""
+
+
+def request(method: str, path: str, body: bytes = b"", headers: dict[str, str] | None = None,
+            port: int = PORT, con: http.client.HTTPConnection | None = None,
+            ) -> tuple[int, bytes, dict[str, str]]:  # fmt: skip
+    """One signed S3 request (AWS signature version 4); (status, body, headers in lower case).
+
+    ``con``: an open connection to use, which is left open."""
+    now = datetime.datetime.now(datetime.UTC)
+    day, stamp = f"{now:%Y%m%d}", f"{now:%Y%m%dT%H%M%SZ}"
+    url, _, query = path.partition("?")
+    url = urllib.parse.quote(url)
+    digest = hashlib.sha256(body).hexdigest()
+    signed = {"host": f"{HOST}:{port}", "x-amz-content-sha256": digest, "x-amz-date": stamp}
+    names = ";".join(signed)
+    canonical = "\n".join([method, url, query, *(f"{k}:{v}" for k, v in signed.items()), "", names, digest])
+    scope = f"{day}/{REGION}/s3/aws4_request"
+    text = "\n".join(["AWS4-HMAC-SHA256", stamp, scope, hashlib.sha256(canonical.encode()).hexdigest()])
+    key = f"AWS4{SECRET}".encode()
+    for part in (day, REGION, "s3", "aws4_request"):
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    sig = hmac.new(key, text.encode(), hashlib.sha256).hexdigest()
+    auth = f"AWS4-HMAC-SHA256 Credential={KEY}/{scope}, SignedHeaders={names}, Signature={sig}"
+    mine = con or http.client.HTTPConnection(HOST, port, timeout=60)
+    try:
+        mine.request(method, url + (f"?{query}" if query else ""), body or None,
+                    {**signed, "Authorization": auth, "Content-Length": str(len(body)), **(headers or {})})  # fmt: skip
+        r = mine.getresponse()
+        return r.status, r.read(), {k.lower(): v for k, v in r.getheaders()}
+    finally:
+        if con is None:
+            mine.close()
+
+
+def filesystem(port: int = PORT) -> Any:
+    from pyarrow import fs
+
+    return fs.S3FileSystem(access_key=KEY, secret_key=SECRET, endpoint_override=f"{HOST}:{port}", scheme="http",
+                           region=REGION)  # fmt: skip
+
+
+def prepare(con: Any, port: int = PORT) -> None:
+    """Let a DuckDB connection (opened with ``DUCK``) read ``s3://``. Files never change, so what was read once
+    need not be checked again."""
+    con.execute(f"LOAD '{BUNDLE / 'duckdb' / 'httpfs.duckdb_extension'}'")
+    con.execute(f"""CREATE OR REPLACE SECRET local_s3 (TYPE s3, KEY_ID '{KEY}', SECRET '{SECRET}', REGION '{REGION}',
+                    ENDPOINT '{HOST}:{port}', URL_STYLE 'path', USE_SSL false)""")
+    con.execute("SET enable_http_metadata_cache = true")
+    con.execute("SET parquet_metadata_cache = true")
+    con.execute("SET validate_external_file_cache = 'NO_VALIDATION'")
+
+
+DUCK = {"autoinstall_known_extensions": "false", "autoload_known_extensions": "false"}
+
+
+# ------------------------------------------------------------------------ proxy
+
+
+class Proxy:
+    def __init__(self, target: int, delay_ms: float) -> None:
+        self.target, self.delay_ms = target, delay_ms
+        self.n = {"requests": 0, "gets": 0, "heads": 0, "puts": 0, "bytes_out": 0, "bytes_in": 0}
+
+    async def _up(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        """Client to server, one request at a time: headers, then the body they announce."""
+        while head := await r.readuntil(b"\r\n\r\n"):
+            verb = head.split(b" ", 1)[0].decode()
+            size = 0
+            for line in head.split(b"\r\n")[1:]:
+                k, _, v = line.partition(b":")
+                if k.lower() == b"content-length":
+                    size = int(v)
+            self.n["requests"] += 1
+            kind = {"GET": "gets", "HEAD": "heads", "PUT": "puts"}.get(verb)
+            if kind:
+                self.n[kind] += 1
+            await asyncio.sleep(self.delay_ms / 1000)
+            w.write(head)
+            while size:
+                data = await r.read(min(size, 1 << 20))
+                if not data:
+                    return
+                size -= len(data)
+                self.n["bytes_in"] += len(data)
+                w.write(data)
+                await w.drain()
+            await w.drain()
+
+    async def _down(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        while data := await r.read(1 << 20):
+            self.n["bytes_out"] += len(data)
+            w.write(data)
+            await w.drain()
+
+    async def handle(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        try:
+            ur, uw = await asyncio.open_connection(HOST, self.target, limit=1 << 22)
+        except OSError:
+            w.close()
+            return
+        tasks = [asyncio.create_task(self._up(r, uw)), asyncio.create_task(self._down(ur, w))]
+        _done, rest = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for t in rest:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for x in (w, uw):
+            x.close()
+
+    async def control(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        """One line of JSON sets the delay or resets the counts; answers with the counts until then."""
+        ask = json.loads(await r.readline())
+        w.write((json.dumps({**self.n, "delay_ms": self.delay_ms}) + "\n").encode())
+        if ask.get("reset"):
+            self.n = dict.fromkeys(self.n, 0)
+        self.delay_ms = float(ask.get("delay_ms", self.delay_ms))
+        await w.drain()
+        w.close()
+
+    async def serve(self, port: int) -> None:
+        a = await asyncio.start_server(self.handle, HOST, port, limit=1 << 22)
+        b = await asyncio.start_server(self.control, HOST, port + 1)
+        await asyncio.gather(a.serve_forever(), b.serve_forever())
+
+
+def counts(reset: bool = False, delay_ms: float | None = None, port: int = PROXY) -> dict[str, Any]:
+    import socket
+
+    ask: dict[str, Any] = {"reset": reset, **({} if delay_ms is None else {"delay_ms": delay_ms})}
+    with socket.create_connection((HOST, port + 1), timeout=10) as s:
+        s.sendall((json.dumps(ask) + "\n").encode())
+        out: dict[str, Any] = json.loads(s.makefile().readline())
+    return out
+
+
+# ------------------------------------------------------------------------ server
+
+
+def serve(directory: Path, delay_ms: float) -> None:
+    """Run the server and the proxy until this process is stopped."""
+    directory = directory.resolve()
+    (directory / "data").mkdir(parents=True, exist_ok=True)
+    (directory / "offline.sb").write_text(SANDBOX)
+    actions = ["Admin", "Read", "Write", "List", "Tagging"]
+    who = {"name": "bench", "credentials": [{"accessKey": KEY, "secretKey": SECRET}], "actions": actions}
+    (directory / "s3.json").write_text(json.dumps({"identities": [who]}))
+    cmd = ["sandbox-exec", "-f", str(directory / "offline.sb"), str(BUNDLE / "seaweedfs" / "weed"), "server",
+           f"-dir={directory}/data", f"-ip={HOST}", f"-ip.bind={HOST}", "-filer", "-s3", f"-s3.port={PORT}",
+           f"-s3.config={directory}/s3.json", "-master.volumeSizeLimitMB=8000", "-volume.max=200"]  # fmt: skip
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(directory), "GOMEMLIMIT": "1500MiB"}
+    with open(directory / "server.log", "w") as log:
+        server = subprocess.Popen(cmd, stdout=log, stderr=log, env=env)
+        try:
+            for _ in range(120):
+                try:
+                    if request("PUT", f"/{BUCKET}")[0] in (200, 409):
+                        break
+                except OSError:
+                    pass
+                if server.poll() is not None:
+                    raise SystemExit(f"server stopped; see {directory / 'server.log'}")
+                time.sleep(0.5)
+            else:
+                raise SystemExit("server did not answer")
+            print(f"ready: s3 on {PORT}, delayed by {delay_ms} ms on {PROXY}", flush=True)
+            asyncio.run(Proxy(PORT, delay_ms).serve(PROXY))
+        finally:
+            server.terminate()
+            try:
+                server.wait(15)
+            except subprocess.TimeoutExpired:
+                server.kill()
+
+
+# ------------------------------------------------------------------------ places
+
+
+class Ranges:
+    """A file of which only some byte ranges were fetched."""
+
+    def __init__(self, parts: list[tuple[int, bytes]]) -> None:
+        self.parts, self.pos, self.closed = parts, 0, False
+
+    def read(self, n: int = -1) -> bytes:
+        for start, data in self.parts:
+            if start <= self.pos and self.pos + n <= start + len(data):
+                at = self.pos - start
+                self.pos += n
+                return data[at : at + n]
+        raise OSError(f"bytes {self.pos}+{n} were not fetched")
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        # the footer was read already, so the end only has to lie behind every range
+        self.pos = offset + (0, self.pos, 1 << 40)[whence]
+        return self.pos
+
+    def tell(self) -> int:
+        return self.pos
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class Place:
+    """Where a store lives: a directory, or ``s3://bucket/prefix`` on the server above."""
+
+    def __init__(self, root: str | Path, port: int | None = None) -> None:
+        text = str(root)
+        self.s3 = text.startswith("s3:/")
+        self.root = "s3://" + text[3:].lstrip("/") if self.s3 else text
+        self.port = port or int(os.environ.get("TRACE_DB_S3_PORT", PORT))
+        self._fs = filesystem(self.port) if self.s3 else None
+        self._local = threading.local()
+
+    def prepare(self, con: Any) -> None:
+        if self.s3:
+            prepare(con, self.port)
+
+    def open(self, path: str) -> Any:
+        return self._fs.open_input_file(path[5:]) if self._fs is not None else open(path, "rb")  # noqa: SIM115
+
+    def fetch(self, path: str, span: str) -> bytes:
+        """Bytes of an object, e.g. ``0-99`` or ``-100`` for the last hundred, on a connection of this thread."""
+        for again in (False, True):
+            con = getattr(self._local, "con", None)
+            if con is None:
+                con = self._local.con = http.client.HTTPConnection(HOST, self.port, timeout=60)
+            try:
+                status, data, _ = request("GET", path[4:], headers={"Range": f"bytes={span}"}, port=self.port, con=con)
+                break
+            except (OSError, http.client.HTTPException):  # an idle connection was closed
+                con.close()
+                self._local.con = None
+                if again:
+                    raise
+        if status not in (200, 206):
+            raise OSError(f"GET {path} {span}: {status}")
+        return data
+
+    def get(self, name: str) -> tuple[bytes | None, str]:
+        """(content, version) of a small object; (None, "") if there is none."""
+        if not self.s3:
+            p = Path(self.root, name)
+            data = p.read_bytes() if p.exists() else None
+            return data, "" if data is None else hashlib.md5(data).hexdigest()
+        status, body, head = request("GET", f"{self.root[4:]}/{name}", port=self.port)
+        if status == 404:
+            return None, ""
+        if status != 200:
+            raise OSError(f"GET {name}: {status}")
+        return body, head["etag"]
+
+    def swap(self, name: str, data: bytes, version: str) -> bool:
+        """Replace the object only if it still is ``version`` ("": only if it does not exist)."""
+        if not self.s3:
+            import fcntl
+
+            Path(self.root).mkdir(parents=True, exist_ok=True)
+            with open(Path(self.root, f"{name}.lock"), "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if self.get(name)[1] != version:
+                    return False
+                tmp = Path(self.root, f"{name}.tmp")
+                with open(tmp, "wb") as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, Path(self.root, name))
+            return True
+        rule = {"If-Match": version} if version else {"If-None-Match": "*"}
+        status, _body, _head = request("PUT", f"{self.root[4:]}/{name}", data, rule, self.port)
+        if status in (409, 412):
+            return False
+        if status != 200:
+            raise OSError(f"PUT {name}: {status}")
+        return True
+
+    def exists(self, name: str) -> bool:
+        if not self.s3:
+            return Path(self.root, name).exists()
+        return request("HEAD", f"{self.root[4:]}/{name}", port=self.port)[0] == 200
+
+    def upload(self, directory: Path, name: str, suffixes: tuple[str, ...] = (".parquet", "built.json"),
+               resume: bool = False) -> int:  # fmt: skip
+        """Copy the files of a finished batch under ``name``; ``resume`` skips files there with the same size."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        from pyarrow import fs
+
+        store = self._fs
+        assert store is not None
+        base = f"{self.root[5:]}/{name}"
+        found = store.get_file_info(fs.FileSelector(base, allow_not_found=True, recursive=True))
+        have = {i.path: i.size for i in found}
+
+        def one(f: Path) -> int:
+            to, size = f"{base}/{f.relative_to(directory)}", f.stat().st_size
+            if not resume or have.get(to) != size:
+                with open(f, "rb") as a, store.open_output_stream(to) as b:
+                    while data := a.read(8 << 20):
+                        b.write(data)
+            return size
+
+        files = [f for f in sorted(directory.rglob("*")) if f.is_file() and f.name.endswith(suffixes)]
+        with ThreadPoolExecutor(6) as ex:
+            return sum(ex.map(one, files))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["serve"])
+    ap.add_argument("directory", type=Path)
+    ap.add_argument("--delay-ms", type=float, default=30.0)
+    a = ap.parse_args()
+    serve(a.directory, a.delay_ms)
+
+
+if __name__ == "__main__":
+    main()

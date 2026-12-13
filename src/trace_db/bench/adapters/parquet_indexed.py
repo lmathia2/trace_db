@@ -13,17 +13,21 @@ changes after it was published. How queries use it:
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
 import threading
 from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+from trace_db.bench import s3local
 from trace_db.bench.adapters import parquet_pool, parquet_spans, pool_search
 from trace_db.bench.adapters.base import Mode
 from trace_db.bench.indexed_build import LONG, MAX_TERM, PAYLOAD, SEARCHED, TEXT_COLS, WORD, fold, store_dir
@@ -31,44 +35,71 @@ from trace_db.bench.semconv import score_outcome
 
 EXGENTIC = "Exgentic/traces-v2"
 POSTING_SHARE = 0.2  # a word held by more than this share of a shard's texts is not worth reading postings for
+S3_REQUESTS = 64
+GAP_BYTES = 256 << 10  # unwanted bytes worth reading to save a request
+FOOTER_BYTES = 256 << 10
 
 
 class Texts:
-    """Reads texts of a shard by number: only the row groups that hold them."""
+    """Reads texts of a shard by number: only the row groups that hold them.
 
-    def __init__(self, open_file: Any, keep: int = 2000) -> None:
-        self.open_file = open_file
-        self.files: OrderedDict[str, tuple[Any, list[int]]] = OrderedDict()
-        self.keep = keep
+    On S3 the wanted ranges are fetched side by side, and neighbours with one request."""
+
+    def __init__(self, place: s3local.Place, keep: int = 250) -> None:
+        self.place, self.keep = place, keep  # parsed footers take about 1.5 MB each
+        self.files: OrderedDict[str, Any] = OrderedDict()
+        self.firsts: dict[str, Any] = {}
         self.lock = threading.Lock()
+        self.requests = ThreadPoolExecutor(S3_REQUESTS) if place.s3 else None
 
-    def meta(self, path: str) -> tuple[Any, list[int]]:
-        """(footer, first text number of every row group)."""
+    def meta(self, path: str) -> Any:
         with self.lock:
             if path in self.files:
                 self.files.move_to_end(path)
                 return self.files[path]
-        md = pq.read_metadata(self.open_file(path))
-        first, pos = [], 0
-        for i in range(md.num_row_groups):
-            first.append(pos)
-            pos += md.row_group(i).num_rows
+        if self.place.s3:
+            tail = self.place.fetch(path, f"-{FOOTER_BYTES}")
+            size = int.from_bytes(tail[-8:-4], "little") + 8
+            if size > len(tail):
+                tail = self.place.fetch(path, f"-{size}")
+            md = pq.read_metadata(pa.BufferReader(tail))
+        else:
+            with open(path, "rb") as fh:
+                md = pq.read_metadata(fh)
         with self.lock:
-            self.files[path] = (md, [*first, pos])
+            self.files[path] = md
             while len(self.files) > self.keep:
                 self.files.popitem(last=False)
-        return self.files[path]
+        return md
+
+    def first(self, path: str) -> Any:
+        """First text number of every row group, and the number of texts."""
+        if path not in self.firsts:
+            md = self.meta(path)
+            rows = [md.row_group(i).num_rows for i in range(md.num_row_groups)]
+            self.firsts[path] = np.cumsum([0, *rows])
+        return self.firsts[path]
 
     def groups(self, path: str, ids: pa.Array) -> list[int]:
-        import numpy as np
-
-        _md, first = self.meta(path)
-        return [int(x) for x in np.unique(np.searchsorted(np.asarray(first), ids.to_numpy(), side="right") - 1)]
+        return [int(x) for x in np.unique(np.searchsorted(self.first(path), ids.to_numpy(), side="right") - 1)]
 
     def read(self, path: str, groups: list[int]) -> pa.Table:
-        md, _first = self.meta(path)
-        with self.open_file(path) as fh:
-            return pq.ParquetFile(fh, metadata=md).read_row_groups(groups, use_threads=False)
+        md = self.meta(path)
+        if self.requests is None:
+            with open(path, "rb") as fh:
+                return pq.ParquetFile(fh, metadata=md).read_row_groups(groups, use_threads=False)
+        spans: list[list[int]] = []
+        for g in groups:
+            cols = [md.row_group(g).column(i) for i in range(md.num_columns)]
+            lo = min(c.dictionary_page_offset or c.data_page_offset for c in cols)
+            hi = lo + sum(c.total_compressed_size for c in cols)
+            if spans and lo - spans[-1][1] < GAP_BYTES and hi - spans[-1][0] < 64 * GAP_BYTES:
+                spans[-1][1] = hi
+            else:
+                spans.append([lo, hi])
+        got = self.requests.map(lambda s: (s[0], self.place.fetch(path, f"{s[0]}-{s[1] - 1}")), spans)
+        src = pa.PythonFile(s3local.Ranges(list(got)), "r")
+        return pq.ParquetFile(src, metadata=md).read_row_groups(groups, use_threads=False)
 
 
 def needles(phrase: str) -> list[tuple[str, bool, bool]]:
@@ -96,22 +127,29 @@ def literals(pattern: str) -> list[str]:
 
 
 class IndexedConn(parquet_pool.PoolConn):
-    def __init__(self, root: Path, mode: Mode, threads: int, memory_gb: float) -> None:
+    def __init__(self, root: Path | str, mode: Mode, threads: int, memory_gb: float, port: int | None = None) -> None:
         import duckdb
 
+        place = s3local.Place(root, port)
+        root = place.root
+
         self.mode, self.threads, self.answer, self.fs = mode, threads, None, None
-        self.con = duckdb.connect(config={"threads": threads, "memory_limit": f"{memory_gb}GB"})
+        self.con = duckdb.connect(
+            config={"threads": S3_REQUESTS if place.s3 else threads, "memory_limit": f"{memory_gb}GB", **s3local.DUCK}
+        )
+        place.prepare(self.con)
         self.con.execute("SET preserve_insertion_order = false")
         self.con.execute("SET enable_progress_bar = false")
-        self.con.execute(f"SET temp_directory = '{root / '.duckdb.tmp'}'")
-        cat = json.loads((root / "catalog.json").read_text())
+        self.con.execute(f"SET temp_directory = '{Path(tempfile.gettempdir()) / f'trace_db.{os.getpid()}.tmp'}'")
+        cat = json.loads(place.get("catalog.json")[0] or b"{}")
         self.shards: list[str] = [f"{root}/{b['dir']}/shards/{s:05d}" for b in cat["batches"] for s in b["shards"]]
         self.base = [0]  # number of the first shard of every batch
         for b in cat["batches"]:
             self.base.append(self.base[-1] + len(b["shards"]))
         dirs = [f"{root}/{b['dir']}" for b in cat["batches"]]
-        self.texts = Texts(lambda p: open(p, "rb"))  # noqa: SIM115
-        self.pool = ThreadPoolExecutor(threads)
+        self.texts = Texts(place)
+        # on S3 the threads mostly wait for requests
+        self.pool = ThreadPoolExecutor(16 if place.s3 else threads)
         # shard numbers count through all batches
         for view, name in (("runs", "runs"), ("traces", "by_source")):
             parts = " UNION ALL ".join(
@@ -220,7 +258,7 @@ class IndexedConn(parquet_pool.PoolConn):
 
     def candidates(self, phrase: str, shards: list[int]) -> dict[int, pa.Array | None]:
         """Shard -> numbers of the texts that may contain ``phrase``; None means all of them."""
-        size = {s: self._searched(s) for s in shards}
+        size = dict(zip(shards, self.pool.map(self._searched, shards), strict=True))
         ws = needles(phrase)
         # inner words are looked up exactly; a word at the edge costs a scan of the terms, so it is used last
         inner = sorted({w for w in ws if not w[1] and not w[2]}, key=lambda w: -len(w[0]))
@@ -249,7 +287,7 @@ class IndexedConn(parquet_pool.PoolConn):
         return best
 
     def _searched(self, shard: int) -> int:
-        return max(1, self.texts.meta(f"{self.shards[shard]}/texts.parquet")[1][-1])
+        return max(1, int(self.texts.first(f"{self.shards[shard]}/texts.parquet")[-1]))
 
     def _postings(self, shard: int, groups: list[list[str]]) -> pa.Array:
         """Texts that hold, for every group, at least one of its terms."""
@@ -293,7 +331,7 @@ class IndexedConn(parquet_pool.PoolConn):
             if ids is not None and not len(ids):
                 continue
             path = f"{self.shards[s]}/texts.parquet"
-            groups = list(range(len(self.texts.meta(path)[1]) - 1)) if ids is None else self.texts.groups(path, ids)
+            groups = list(range(len(self.texts.first(path)) - 1)) if ids is None else self.texts.groups(path, ids)
             self.looked_at += len(groups)
             jobs += [(s, groups[i : i + 32], ids) for i in range(0, len(groups), 32)]
         empty = pa.table({"shard": pa.array([], pa.int32()), "text": pa.array([], pa.int32())})
@@ -301,6 +339,7 @@ class IndexedConn(parquet_pool.PoolConn):
         self.con.register("found", found)
         self.con.execute(f"CREATE OR REPLACE TEMP TABLE {name} AS SELECT DISTINCT shard, text FROM found")
         self.con.unregister("found")
+        pa.default_memory_pool().release_unused()
 
     def _steps(self, shards: list[int] | None = None, name: str = "") -> str:
         """Steps with their shard; only the shards that ``name`` has hits in."""
@@ -457,7 +496,8 @@ class ParquetIndexed(parquet_pool.ParquetPool):
 
     def connect(self, tier: str, mode: Mode, threads: int = parquet_pool.THREADS,
                 memory_gb: float = parquet_pool.MEMORY_GB) -> IndexedConn:  # fmt: skip
-        return IndexedConn(self.store(tier).resolve(), mode, threads, memory_gb)
+        root = self.store(tier)
+        return IndexedConn(root if str(root).startswith("s3:") else root.resolve(), mode, threads, memory_gb)
 
 
 __all__ = ["PAYLOAD", "SEARCHED", "IndexedConn", "ParquetIndexed", "score_outcome"]
