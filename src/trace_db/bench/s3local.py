@@ -76,8 +76,14 @@ def request(method: str, path: str, body: bytes = b"", headers: dict[str, str] |
 def filesystem(port: int = PORT) -> Any:
     from pyarrow import fs
 
-    return fs.S3FileSystem(background_writes=False, access_key=KEY, secret_key=SECRET, endpoint_override=f"{HOST}:{port}", scheme="http",
-                           region=REGION)  # fmt: skip
+    return fs.S3FileSystem(
+        access_key=KEY,
+        secret_key=SECRET,
+        endpoint_override=f"{HOST}:{port}",
+        scheme="http",
+        region=REGION,
+        background_writes=False,  # else a copy queues data in memory
+    )
 
 
 def prepare(con: Any, port: int = PORT) -> None:
