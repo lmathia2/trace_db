@@ -95,6 +95,8 @@ def test_benchmark_run_reports_wrong_answers(built: tuple[Path, Path, Path], tmp
     sc = bench("good")
     assert sc["valid"] and sc["gates"]["io_determinism"]["status"] == "pass"
     assert sc["queries"]["Q1_trace_open"]["by"]["session"]["bytes_read"]["p50"] > 0
+    for c in ("Q1_trace_open", "Q2_call_input", "Q7_reconstruct"):
+        assert sc["queries"][c]["all"]["read_per_answer"]["p50"] > 1 and sc["queries"][c]["all"]["prefetch"]
     (run,) = (tmp_path / "good").iterdir()
     pool_bench.rescore(run, wdir / "queries.json")
     assert json.loads((run / "scorecard.json").read_text())["queries"] == sc["queries"]
@@ -102,7 +104,64 @@ def test_benchmark_run_reports_wrong_answers(built: tuple[Path, Path, Path], tmp
     d["queries"][0]["expected"]["digest"] = "0" * 64
     (wdir / "queries.json").write_text(json.dumps(d))
     sc = bench("bad")
-    assert not sc["valid"] and sc["gates"]["parity"]["wrong"] == 2 * 3  # every mode of both repetitions
+    assert not sc["valid"] and sc["gates"]["parity"]["wrong"] == 2 * 3 + 1  # every mode, one of them once
+
+
+def test_layout_sweep_predicts_the_real_store_when_every_file_is_sampled(
+    built: tuple[Path, Path, Path], tmp_path: Path
+) -> None:
+    from trace_db.bench import pool_layout
+
+    _src, store, wdir = built
+    grid = [pool_layout.BASE, (1, 0, 1)]
+    out = pool_layout.sweep(store, wdir / "queries.json", tmp_path / "out", n_files=99, per=2, grid=grid, workers=1,
+                            min_free_gb=0, full_file=20_000, trials=1)  # fmt: skip
+    sc = json.loads((out / "scorecard.json").read_text())
+    base, other = sc["layouts"]
+    assert not base["wrong"] and not other["wrong"] and not sc["check"]["wrong"] and not sc["routed"]["wrong"]
+    assert 0.95 < base["footprint_ratio"] < 1.05
+    assert sc["check"]["largest_error_bytes"] < 0.02
+    for c, v in sc["check"]["measured"].items():
+        assert base["p50"][c]["read_calls"] == pytest.approx(v["read_calls"], rel=0.1)
+    assert sc["routed"]["p50"]["Q1_trace_open"]["files_opened"] <= 6  # two files, each opened up to three times
+    assert sc["chosen"] in {x["layout"] for x in sc["layouts"]}
+    full = pool_layout.build((1, 0, 1), store, workers=1, min_free_gb=0)
+    assert pool_bench._fidelity(full)["status"] == "pass"
+    assert pool_layout.build((1, 0, 1), store, workers=1, min_free_gb=0) == full  # nothing left to do
+
+
+def test_layout_rule_respects_its_guardrails() -> None:
+    from trace_db.bench import pool_layout as pl
+
+    def row(layout: str, size: float, nbytes: int, calls: int, wrong: list[str]) -> dict[str, Any]:
+        return {"layout": layout, "footprint_ratio": size, "bytes_geomean": nbytes, "calls_geomean": calls,
+                "wrong": wrong}  # fmt: skip
+
+    base = row(pl.name(pl.BASE), 1.0, 100, 100, [])
+    rows = [base, row("a", 1.3, 1, 100, []), row("b", 1.0, 2, 111, []), row("c", 1.0, 3, 100, ["q"]),
+            row("d", 1.2, 90, 110, [])]  # fmt: skip
+    best = pl.choose(rows)
+    assert best and best["layout"] == "d"
+
+
+def test_serving_checks_answers_and_leaves_the_store_alone(built: tuple[Path, Path, Path], tmp_path: Path) -> None:
+    from trace_db.bench import pool_serving
+
+    src, store, wdir = built
+    before = {p: p.stat().st_size for p in store.rglob("*") if p.is_file()}
+    out = pool_serving.run(store, src, wdir / "queries.json", tmp_path / "out", ops=20, scan_ops=20, levels=(1, 2),
+                           min_free_gb=0, memory_gb=1.0, threads=(2,), lead_s=0.2)  # fmt: skip
+    sc = json.loads((out / "scorecard.json").read_text())
+    levels = [*sc["lookups"][0]["levels"], *sc["with_scans"]["levels"]]
+    assert [x["workers"] for x in levels] == [1, 2, 1] and not any(x["wrong"] for x in levels)
+    assert {k: v["n"] for k, v in levels[2]["by_class"].items()} == {
+        "Q1_trace_open": 14, "Q3_filter": 3, "Q4_text_search": 2, "Q6_cohort": 1}  # fmt: skip
+    ap = sc["append"]
+    assert ap["runs"] == 11 and len(ap["batches"]) == 2 and ap["not_visible"] == 0
+    assert not ap["appended_wrong"] and not ap["point_queries"]["wrong"]
+    assert ap["files_after"] == ap["files_before"] + sum(b["files"] for b in ap["batches"])
+    assert ap["open_after"]["files_opened"] > ap["open_before"]["files_opened"]
+    assert {p: p.stat().st_size for p in store.rglob("*") if p.is_file()} == before
 
 
 def test_summary_uses_the_middle_of_unlike_queries_and_reports_io_spread() -> None:

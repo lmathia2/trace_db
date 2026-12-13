@@ -100,6 +100,15 @@ def main(argv: list[str] | None = None) -> None:
     fs = sub.add_parser("failure-search", help="rank all steps for each human failure description")
     fs.add_argument("--workers", type=int, default=8)
     fs.add_argument("--max-gb", type=float, default=16.0, help="hard memory limit for all processes")
+    for cmd, text in (("pool-storage", "full store: duplicate messages and generic compression"),
+                      ("pool-context", "full store: run sizes in tokens, what fits, which evidence survives"),
+                      ("pool-layout", "full store: 16 Parquet layouts from a sample of files, and a lookup table"),
+                      ("pool-serving", "full store: concurrent queries, and appends to a clone")):  # fmt: skip
+        px = sub.add_parser(cmd, help=text)
+        px.add_argument("--max-gb", type=float, default=14.0, help="hard memory limit for all processes")
+    pb = sub.add_parser("build-layout", help="the whole store in another Parquet layout (checked, resumable)")
+    pb.add_argument("layout", help="row group MiB, page index 0/1, bloom filters 0/1, e.g. 128,0,1")
+    pb.add_argument("--max-gb", type=float, default=14.0)
     ms = sub.add_parser("meaning-search", help="failure search by meaning on a random sample (needs the embed extra)")
     ms.add_argument("--base", required=True, metavar="RUN_DIR", help="finished failure-search run to compare with")
     ms.add_argument("--files", required=True, help="JSON list of the store files that run searched")
@@ -212,6 +221,27 @@ def main(argv: list[str] | None = None) -> None:
         from trace_db.bench import failure_search
 
         print(failure_search.run(workers=args.workers, max_gb=args.max_gb))
+    elif args.cmd == "pool-storage":
+        from trace_db.bench import pool_storage
+
+        print(pool_storage.run(max_gb=args.max_gb))
+    elif args.cmd == "pool-context":
+        from trace_db.bench import pool_context
+
+        print(pool_context.run(max_gb=args.max_gb))
+    elif args.cmd == "pool-layout":
+        from trace_db.bench import pool_layout
+
+        print(pool_layout.sweep(max_gb=args.max_gb))
+    elif args.cmd == "build-layout":
+        from trace_db.bench import pool_layout
+
+        rg, pi, bloom = (int(x) for x in args.layout.split(","))
+        print(pool_layout.build((rg, pi, bloom), max_gb=args.max_gb))
+    elif args.cmd == "pool-serving":
+        from trace_db.bench import pool_serving
+
+        print(pool_serving.run(max_gb=args.max_gb))
     elif args.cmd == "meaning-search":
         import json
         from pathlib import Path

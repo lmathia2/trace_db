@@ -435,6 +435,7 @@ class PoolConn(b1.DuckConn):
 
     def __init__(self, files: list[str], traces: str, mode: Mode, threads: int, memory_gb: float = MEMORY_GB):
         super().__init__(files, mode, threads)
+        self.answer: bytes | None = None  # full text of the last Q2 or Q7 answer, which return its digest
         self.con.execute(f"SET memory_limit = '{memory_gb}GB'")
         self.con.execute(f"SET threads = {threads}")  # the caller chooses, also for accounting
         self.con.execute("SET preserve_insertion_order = false")
@@ -444,6 +445,15 @@ class PoolConn(b1.DuckConn):
         self.con.execute(f"CREATE VIEW traces AS SELECT * FROM read_parquet('{src}')")
         if self.fs:
             self.fs.reset()
+
+    def cursor(self) -> PoolConn:
+        c = object.__new__(PoolConn)
+        c.mode, c.fs, c.con, c.answer = self.mode, self.fs, self.con.cursor(), None
+        return c
+
+    def _text(self, parts: list[str]) -> Any:
+        self.answer = "".join(parts).encode()
+        return input_digest(parts)
 
     def _sql(self, name: str, params: dict[str, Any]) -> list[tuple[Any, ...]]:
         sql = SQL_POOL[name]
@@ -465,11 +475,11 @@ class PoolConn(b1.DuckConn):
             deltas = {k: (r[4], r[5], json.loads(r[6])) for k, r in calls.items() if r[6] is not None}
             ids = expand_call(deltas, p["span_id"])
             records = dict(self._sql("Q2_records", {**p, "ids": sorted(set(ids))}))
-            return input_digest(records[i] for i in ids)
+            return self._text([records[i] for i in ids])
         ((messages, record),) = self._sql("Q2_logged", p)
         if messages:
-            return input_digest([messages])
-        return input_digest([record]) if c[7] == "observed" else None
+            return self._text([messages])
+        return self._text([record]) if c[7] == "observed" else None
 
     def _retries(self, p: dict[str, Any]) -> dict[str, Any]:
         calls = self._sql("Q2_calls", p)
@@ -491,6 +501,7 @@ class PoolConn(b1.DuckConn):
 
     def run(self, q: dict[str, Any]) -> Any:
         c, p = q["class"], q["params"]
+        self.answer = None
         if c in SEARCH_CLASSES:
             return pool_search.run(self, q)
         if c == "Q2_call_input":
@@ -506,6 +517,7 @@ class PoolConn(b1.DuckConn):
         if c == "Q7_reconstruct":
             rows = self.con.sql(SQL_POOL[c], params=p).to_arrow_table().to_pylist()
             data = canonical_bytes(b1.rows_to_doc(rows, COLS_POOL)) if rows else b""
+            self.answer = data
             return {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)} if rows else None
         return [list(r) for r in self._sql(c, p)]
 

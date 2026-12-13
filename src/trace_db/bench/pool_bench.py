@@ -9,6 +9,8 @@ repetition is a fresh process under the memory limit that checks every answer ag
   warm         one connection: one unmeasured pass, then ``trials`` timed ones. Text search and
                cohorts read tens of GB, so they get ``SCAN_TRIALS`` timed runs, no extra pass, and
                their I/O is counted in the first repetition only.
+  prefetch     as accounting, with the engine's own read-ahead on: what a store that reads this way would
+               transfer. It varies from run to run. First repetition only, without the scans.
   fresh        a new connection per query; the OS page cache is not dropped, so this is not cold.
 
 Point queries are reported per stratum: one source is 74% of the pool.
@@ -50,6 +52,14 @@ def _heavy(q: dict[str, Any]) -> bool:
     return q["class"] in HEAVY or bool(q.get("heavy"))
 
 
+def _answer_zstd(conn: Any, raw: Any) -> int:
+    """Compressed size of the answer: the least a store that keeps zstd could read. 0 if it is empty."""
+    import zstandard
+
+    data = conn.answer if conn.answer is not None else json.dumps(raw, default=str).encode() if raw else b""
+    return len(zstandard.ZstdCompressor(level=3).compress(data)) if data else 0
+
+
 def _rep(a: dict[str, Any]) -> dict[str, Any]:
     """One repetition; returns the raw samples and the mismatches."""
     from trace_db.bench.adapters import get_adapter
@@ -73,9 +83,18 @@ def _rep(a: dict[str, Any]) -> dict[str, Any]:
                 continue
             n = 1 if q["class"] in POINT else threads
             conn = adapter.connect(a["tier"], "accounting", n, mem)
-            check(q, conn.run(q), "accounting")
-            samples.append({"qid": q["qid"], "mode": "accounting", **(conn.io() or {})})
+            raw = conn.run(q)
+            check(q, raw, "accounting")
+            samples.append({"qid": q["qid"], "mode": "accounting", **(conn.io() or {}),
+                            "answer_zstd": _answer_zstd(conn, raw)})  # fmt: skip
             conn.close()
+    if a["rep"] == 0:
+        for q in queries:
+            if not _heavy(q):
+                conn = adapter.connect(a["tier"], "accounting_prefetch", 1 if q["class"] in POINT else threads, mem)
+                check(q, conn.run(q), "prefetch")
+                samples.append({"qid": q["qid"], "mode": "prefetch", **(conn.io() or {})})
+                conn.close()
     conn = adapter.connect(a["tier"], "warm", threads, mem)
     light = [q for q in queries if not _heavy(q)]
     for q in light:
@@ -129,10 +148,15 @@ def summarize(queries: list[dict[str, Any]], reps: list[dict[str, Any]]) -> tupl
     Also returns the queries whose I/O counts differ between repetitions."""
     ms: dict[tuple[str, str, int], list[float]] = defaultdict(list)
     io: dict[str, list[dict[str, int]]] = defaultdict(list)
+    ahead: dict[str, dict[str, int]] = {}
+    answer: dict[str, int] = {}
     for i, r in enumerate(reps):
         for s in r["samples"]:
             if s["mode"] == "accounting":
                 io[s["qid"]].append({k: s[k] for k in ("bytes_read", "read_calls", "files_opened")})
+                answer[s["qid"]] = s.get("answer_zstd", 0)
+            elif s["mode"] == "prefetch":
+                ahead[s["qid"]] = s
             else:
                 ms[(s["qid"], s["mode"], i)].append(s["ms"])
 
@@ -155,6 +179,12 @@ def summarize(queries: list[dict[str, Any]], reps: list[dict[str, Any]]) -> tupl
                 out[k] = _mid([runner._median([float(x[k]) for x in p]) for p in passes], 0)
         if repeated := [_spread(p) for p in passes if len(p) > 1]:
             out["io_spread"] = {"p50": round(runner._median(repeated), 4), "max": round(max(repeated), 4)}
+        if got := [ahead[q["qid"]] for q in qs if q["qid"] in ahead]:
+            out["prefetch"] = {k: _mid([float(x[k]) for x in got], 0) for k in ("bytes_read", "read_calls")}
+        sized = [q["qid"] for q in qs if answer.get(q["qid"])]
+        if sized:
+            out["answer_zstd"] = _mid([float(answer[k]) for k in sized], 0)
+            out["read_per_answer"] = _mid([io[k][0]["bytes_read"] / answer[k] for k in sized], 1)
         out["result_bytes"] = _mid([float(q["expected"]["result_bytes"]) for q in qs], 0)
         out["result_rows"] = _mid([float(q["expected"]["size"]) for q in qs], 0)
         return out
