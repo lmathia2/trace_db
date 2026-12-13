@@ -36,3 +36,17 @@ sources. Rows of the two aisa-group repos that are training data, and TraceLab, 
 Rules fixed now: layout rule = fewest geometric-mean bytes over Q1, Q2, Q5, Q7 at full size, footprint at most 1.25x
 B1, **and** read calls at most 1.1x B1 (the first paper's rule lacked that cap). Serving target p95 <= 50 ms.
 Differences between layouts count from 0.5% for exact counts; for times, two standard errors.
+
+## Added after the first full benchmark: a latency target
+
+Set by the project owner on 2026-12-12, with the earlier benchmark's results known: querying should take seconds.
+We read that as **every query under 5 s, warm**. In that benchmark (20261212T214649Z, before CodeTraceBench and
+AgentRx) 559 of 587 queries met it. The 28 that did not:
+
+- 15 read the text of many or all runs (Q4, the needles of Q8, Q16, and the text conditions of Q10 and Q13): 35 to 166 s;
+- 9 look up all runs of one task (Q15): 13 s, reading 10 GB because no column holds the task id;
+- 3 count over all runs (Q6): 12 to 15 s;
+- 1 follows parent links over all spans (Q12): 9 s.
+
+The baseline report states this share. Candidates that answer it are separate experiments: a text index for the
+first group, a typed task column for the second, a table of per-run facts for the third.
