@@ -198,6 +198,7 @@ def view(doc: dict[str, Any]) -> dict[str, Any]:
     refs, growth = References(deltas, size), Growth()
     calls: list[tuple[int, int]] = []
     reported: list[tuple[int, int]] = []  # (bytes of the input, input tokens the provider counted)
+    counts: list[int] = []  # the same counts for every call, 0 if there is none
     logged_extra = pos = outline = 0
     seen_model = False
     gold: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -246,6 +247,7 @@ def view(doc: dict[str, Any]) -> dict[str, Any]:
             if call:
                 calls.append(call)
                 used = _counted(a)
+                counts.append(used)
                 if used > 0:
                     reported.append((call[0], used))
             steps.append({"kind": "model call", "name": promoted_value(a, "gen_ai.request.model"), "failed": failed,
@@ -289,7 +291,21 @@ def view(doc: dict[str, Any]) -> dict[str, Any]:
                         break
             kept.append((q, g["stored"], iv, g["outline"]))
     return {"stored": pos, "logged": pos + logged_extra, "last": last, "outline": outline, "calls": calls,
-            "gold": kept, "spans": len(spans), "steps": steps, "reported": reported}  # fmt: skip
+            "gold": kept, "spans": len(spans), "steps": steps, "reported": reported, "counts": counts}  # fmt: skip
+
+
+def limit_inputs(r: dict[str, Any], bpt: float) -> dict[str, Any]:
+    """A rebuilt input holds all the log says came before the call. Some harnesses drop old context without
+    logging it, so an input is at most what the provider counted, with the newest content kept. Calls without a
+    count stay as rebuilt: an upper bound."""
+    calls = []
+    for (total, repeated), used in zip(r["calls"], r["counts"], strict=True):
+        kept = min(total, round(used * bpt)) if used else total
+        calls.append((kept, max(0, kept - (total - repeated))))
+    if not calls:
+        return r
+    cut = [a[0] - b[0] for a, b in zip(r["calls"], calls, strict=True)]
+    return {**r, "calls": calls, "logged": r["logged"] - sum(cut), "last_dropped": min(cut[-1], r["last"])}
 
 
 def survives(v: dict[str, Any], cut: str, budget: float) -> dict[str, tuple[int, int]]:
@@ -297,6 +313,8 @@ def survives(v: dict[str, Any], cut: str, budget: float) -> dict[str, tuple[int,
     name, end = cut.split("_")
     total = v[name]
     lo, hi = (0.0, budget) if end == "head" else (max(0.0, total - budget), float(total))
+    if name == "last":
+        lo = max(lo, v.get("last_dropped", 0))
     out: dict[str, list[int]] = defaultdict(lambda: [0, 0])
     for q, stored, last, outline in v["gold"]:
         iv = {"stored": stored, "last": last, "outline": outline}[name]
@@ -458,10 +476,15 @@ def summarize(rows: list[dict[str, Any]], runs: dict[str, int]) -> dict[str, Any
     for s, v in by.items():
         x = [r["tokenized_bytes"] / r["tokens"] for r in v if r.get("tokens")]
         bpt[s] = wquantile(x, [1.0] * len(x), 0.5) if x else 4.0
+    if "session" in by:  # the only rebuilt inputs whose counts are known to include cached tokens
+        by["session"] = [limit_inputs(r, bpt["session"]) for r in by["session"]]
     scopes: dict[str, list[str]] = {"all": list(by), **{s: [s] for s in by}}
 
     def pick(scope: str, f: Callable[[dict[str, Any], float], Any]) -> dict[str, list[Any]]:
         return {s: [x for r in by[s] if (x := f(r, bpt[s])) is not None] for s in scopes[scope]}
+
+    def size(r: dict[str, Any], view: str) -> int:
+        return int(r[view]) - (r.get("last_dropped", 0) if view == "last" else 0)
 
     def sent(r: dict[str, Any], _b: float) -> tuple[int, int] | None:
         total = sum(c[0] for c in r["calls"])
@@ -476,9 +499,12 @@ def summarize(rows: list[dict[str, Any]], runs: dict[str, int]) -> dict[str, Any
     coverage: dict[str, Any] = {}
     resent: dict[str, Any] = {}
     for sc in scopes:
-        tokens[sc] = {v: median(pick(sc, lambda r, b, v=v: r[v] / b if r[v] else None), weight) for v in VIEWS}  # type: ignore[misc]
-        fit[sc] = {v: {k: ratio(pick(sc, lambda r, b, v=v, n=n: (r[v] <= n * b, 1) if r[v] else None), weight)  # type: ignore[misc]
-                       for k, n in BUDGETS.items()} for v in VIEWS}  # fmt: skip
+        tokens[sc], fit[sc] = {}, {}
+        for view in VIEWS:
+            sizes = {s: [x / bpt[s] for r in by[s] if (x := size(r, view))] for s in scopes[sc]}
+            tokens[sc][view] = median(sizes, weight)
+            fit[sc][view] = {k: ratio({s: [(x <= n, 1) for x in xs] for s, xs in sizes.items()}, weight)
+                          for k, n in BUDGETS.items()}  # fmt: skip
         resent[sc] = {"share_of_input_bytes": ratio(pick(sc, sent), weight),
                       "median_run": median(pick(sc, one), weight),
                       "logged_vs_stored": ratio(pick(sc, lambda r, _: (r["logged"], r["stored"])), weight)}  # fmt: skip
@@ -494,18 +520,23 @@ def summarize(rows: list[dict[str, Any]], runs: dict[str, int]) -> dict[str, Any
                     q: {"items": ratio(g, weight),
                         "runs_complete": ratio({s: [(a == b, 1) for a, b in v] for s, v in g.items()}, weight)}
                     for q, g in got.items() if any(g.values())}  # fmt: skip
-    check = {}
+    check: dict[str, dict[str, Any]] = {}  # the inputs as rebuilt, before any limit
     for s, v in by.items():
         x = [n / bpt[s] / t for r in v for n, t in r["reported"]]
         if x:
             check[s] = {"calls": len(x), **{f"p{q}": round(wquantile(x, [1.0] * len(x), q / 100), 3)
                                             for q in (10, 25, 50, 75, 90)},
                         "total": round(sum(n / bpt[s] for r in v for n, _t in r["reported"])
-                                       / sum(t for r in v for _n, t in r["reported"]), 3)}  # fmt: skip
+                                       / sum(t for r in v for _n, t in r["reported"]), 3),
+                        "calls_without_count": sum(not u for r in v for u in r["counts"]),
+                        "runs_over_5x": sum(wquantile([n / bpt[s] / t for n, t in r["reported"]],
+                                                      [1.0] * len(r["reported"]), 0.5) > 5
+                                            for r in v if r["reported"]),
+                        "runs": sum(bool(r["reported"]) for r in v)}  # fmt: skip
     cdf = {}
     for name in VIEWS:
-        xs = np.array([r[name] / bpt[s] for s in by for r in by[s] if r[name]])
-        ws = np.array([weight[s] for s in by for r in by[s] if r[name]])
+        xs = np.array([size(r, name) / bpt[s] for s in by for r in by[s] if size(r, name)])
+        ws = np.array([weight[s] for s in by for r in by[s] if size(r, name)])
         cdf[name] = [{"q": q / 50, "tokens": round(wquantile(xs, ws, q / 50))} for q in range(1, 50)] if len(xs) else []
     return {"bytes_per_token": bpt, "tokens": tokens, "fit": fit, "coverage": coverage, "resent": resent, "cdf": cdf,
             "input_check": check,

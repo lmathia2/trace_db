@@ -136,3 +136,17 @@ def test_context_run_is_weighted_and_reproducible(built: tuple[Path, Path], tmp_
     assert sc["fit"]["all"]["stored"]["1m"]["value"] == 1.0
     assert sc["coverage"]["all"]["stored_head"]["1m"]["tool_errors"]["items"]["value"] == 1.0
     assert "tool_errors" in sc["questions"] and "failed_calls" not in sc["coverage"]["all"]["stored_head"]["8k"]
+
+
+def test_rebuilt_inputs_are_limited_to_the_provider_count() -> None:
+    from trace_db.bench.pool_context import limit_inputs, survives
+
+    r = {"calls": [(100, 0), (1000, 900)], "counts": [0, 40], "logged": 1500, "stored": 400, "last": 1010,
+         "gold": [("final_answer", (0, 1), (1000, 1010), None), ("tool_errors", (0, 1), (800, 850), None)]}  # fmt: skip
+    out = limit_inputs(r, 10.0)  # 40 tokens are 400 bytes: the 100 new ones and 300 sent before
+    assert out["calls"] == [(100, 0), (400, 300)]
+    assert out["logged"] == 900 and out["last_dropped"] == 600
+    assert survives(out, "last_tail", 1e9)["tool_errors"] == (1, 1)
+    assert limit_inputs({**r, "counts": [0, 10]}, 10.0)["calls"][1] == (100, 0)
+    dropped = limit_inputs({**r, "counts": [0, 15]}, 10.0)
+    assert survives(dropped, "last_tail", 1e9) == {"final_answer": (1, 1), "tool_errors": (0, 1)}

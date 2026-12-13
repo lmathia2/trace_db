@@ -49,8 +49,17 @@ def _con(mem: float, tmp: Path, threads: int = 4) -> Any:
 
 
 def _map(a: dict[str, Any]) -> None:
+    import duckdb
+
+    try:
+        _map_with(a, 2)
+    except duckdb.OutOfMemoryException:  # a few files hold very long message lists
+        _map_with(a, 1)
+
+
+def _map_with(a: dict[str, Any], threads: int) -> None:
     out = Path(a["out"])
-    con = _con(a["mem"], out.with_suffix(".spill"))
+    con = _con(a["mem"], out.with_suffix(".spill"), threads)
     tmp = out.with_suffix(".tmp")
     con.execute(f"""
         COPY (WITH u AS (SELECT trace_id, hash(u) AS h, strlen(u) AS len FROM ({units_sql(a["file"])})),
@@ -182,8 +191,8 @@ def run(store: Path | None = None, pool: Path | None = None, out_root: Path | No
                 print(f"{what} [{n}/{len(jobs)}] largest job {max(peaks) / GB:.1f} GB", flush=True)
             yield r.value
 
-    todo = [guarded.Job(f["name"], {**f, "out": str(wdir / "maps" / f"{f['no']:05d}.parquet"), "mem": 1.5},
-                        int((0.3 + min(1.7, 12 * ident[f["name"]] / GB)) * GB))
+    todo = [guarded.Job(f["name"], {**f, "out": str(wdir / "maps" / f"{f['no']:05d}.parquet"), "mem": 3.0},
+                        int((0.5 + min(2.5, 12 * ident[f["name"]] / GB)) * GB))
             for f in files if not (wdir / "maps" / f"{f['no']:05d}.parquet").exists()]  # fmt: skip
     list(each(_map, todo, "map"))
     tot: dict[str, list[float]] = defaultdict(lambda: [0.0] * 5)
