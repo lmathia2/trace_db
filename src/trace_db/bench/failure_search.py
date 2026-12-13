@@ -271,7 +271,7 @@ def run(store: Path | None = None, labels: Path | None = None, out_root: Path | 
     from trace_db.bench.adapters import parquet_pool
 
     store = store or parquet_pool.store_dir()
-    labels = labels or paths.DATA / "labels" / "failures.jsonl"
+    labels = labels or paths.SHARED / "labels" / "failures.jsonl"
     files = sorted(str(p) for p in store.glob("date=*/*.parquet"))
     limits = guarded.Limits(budget=int(max_gb * GB), min_free=int(min_free_gb * GB), workers=workers)
     peaks = [0]
