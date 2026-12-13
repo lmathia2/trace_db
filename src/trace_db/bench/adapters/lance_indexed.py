@@ -14,12 +14,13 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from trace_db.bench import paths, s3local
-from trace_db.bench.adapters import parquet_pool
+from trace_db.bench.adapters import parquet_pool, pool_search
 from trace_db.bench.adapters.base import Mode
 from trace_db.bench.adapters.parquet_indexed import IndexedConn
 
 LOW = (1 << 32) - 1
 BATCH = 256
+INDEX_CACHE, META_CACHE = 2 << 30, 1 << 30  # Lance keeps 6 GB of indexes by default
 
 
 def quote(s: str) -> str:
@@ -55,7 +56,10 @@ class LanceConn(IndexedConn):
         built = json.loads((root / "built.json").read_text())
         self.table = {t: f"'{root}/{t}.lance'" for t in ("runs", "by_source", "steps", "texts")}
         self.shards = [str(i) for i in range(built["shards"])]
-        self.steps_of, self.text_of = lance.dataset(f"{root}/steps.lance"), lance.dataset(f"{root}/texts.lance")
+        # one session: the limits hold for both tables together
+        session = lance.Session(index_cache_size_bytes=INDEX_CACHE, metadata_cache_size_bytes=META_CACHE)  # type: ignore[attr-defined]
+        self.steps_of = lance.dataset(f"{root}/steps.lance", session=session)
+        self.text_of = lance.dataset(f"{root}/texts.lance", session=session)
         self.con.execute(f"CREATE VIEW runs AS SELECT *, source AS repo FROM {self.table['runs']}")
         self.con.execute(f"CREATE VIEW traces AS SELECT *, source AS repo FROM {self.table['by_source']}")
         self.con.execute(f"CREATE VIEW spans AS SELECT * EXCLUDE (shard, rk) FROM {self.table['steps']}")
@@ -98,6 +102,20 @@ class LanceConn(IndexedConn):
         keys = ", ".join(str(shard << 32 | i) for i in ids.to_pylist())
         t = self.text_of.scanner(columns=["tk", "t"], filter=f"tk IN ({keys})").to_table()
         return pa.table({"text": pc.bit_wise_and(t["tk"], LOW).cast(pa.int32()), "t": t["t"].cast(pa.large_string())})
+
+    def run(self, q: dict[str, Any]) -> Any:
+        if q["params"].get("variant") != "top_calls":
+            return super().run(q)
+        # from the largest values down: "IS NOT NULL" would make the index list nearly every row
+        p = {k: v for k, v in q["params"].items() if k != "variant"}
+        have = "gen_ai_usage_input_tokens IS NOT NULL"
+        for least in (1 << 20, 1 << 18, 1 << 16, 1 << 14):
+            sql = pool_search.SQL["top_calls"].replace(have, f"gen_ai_usage_input_tokens >= {least}")
+            got = self.con.execute(sql, p).fetchall()
+            if len(got) == p["k"]:
+                return [list(r) for r in got]
+        sql = pool_search.SQL["top_calls"].replace(have, "coalesce(gen_ai_usage_input_tokens, -1) >= 0")
+        return [list(r) for r in self.con.execute(sql, p).fetchall()]
 
     def hits(self, name: str, phrase: str | None, *, regex: str | None = None, ignore_case: bool = False,
              shards: list[int] | None = None) -> None:  # fmt: skip
@@ -143,8 +161,16 @@ class LanceIndexed(parquet_pool.ParquetPool):
         import duckdb
         import lance
 
-        return {"duckdb": duckdb.__version__, "lance": lance.__version__, "pyarrow": pa.__version__, "batch": BATCH,
-                "env": {k: v for k, v in os.environ.items() if re.match("LANCE_", k)}}  # fmt: skip
+        env = {k: v for k, v in os.environ.items() if re.match("LANCE_", k)}
+        return {
+            "duckdb": duckdb.__version__,
+            "lance": lance.__version__,
+            "pyarrow": pa.__version__,
+            "batch": BATCH,
+            "index_cache": INDEX_CACHE,
+            "metadata_cache": META_CACHE,
+            "env": env,
+        }
 
     def connect(self, tier: str, mode: Mode, threads: int = parquet_pool.THREADS,
                 memory_gb: float = parquet_pool.MEMORY_GB) -> LanceConn:  # fmt: skip
