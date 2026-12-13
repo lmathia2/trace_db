@@ -23,21 +23,47 @@ from trace_db.bench.memory import GB
 from trace_db.bench.pool import POOL
 
 PARTS = 64
+PIECE = 16 << 20
 BLOCK = 1 << 20  # messages are compressed in blocks of this size, like Parquet pages
 WHOLE = ("gen_ai_system_instructions", "gen_ai_tool_definitions", "gen_ai_tool_call_arguments",
          "gen_ai_tool_call_result")  # fmt: skip
 LISTS = ("gen_ai_input_messages", "gen_ai_output_messages")
 
 
-def units_sql(path: str) -> str:
-    """(trace_id, text) of every unit of content in one file."""
-    one = "SELECT trace_id, record AS u FROM t WHERE record <> ''"
-    whole = [f"SELECT trace_id, {c} AS u FROM t WHERE {c} <> ''" for c in WHOLE]
-    lists = [f"""SELECT trace_id, unnest(CASE WHEN json_valid({c}) AND json_type({c}) = 'ARRAY'
-                 THEN json_extract({c}, '$[*]')::VARCHAR[] ELSE [{c}] END) AS u FROM t WHERE {c} <> ''"""
-             for c in LISTS]  # fmt: skip
-    cols = ", ".join(("trace_id", "record", *WHOLE, *LISTS))
-    return f"WITH t AS (SELECT {cols} FROM read_parquet('{path}')) " + " UNION ALL ".join([one, *whole, *lists])
+def add_units(con: Any, path: str, table: str, columns: str) -> None:
+    """Fill ``table`` with ``columns`` of (trace_id, u) for every unit of content in one file.
+
+    Message lists repeat the conversation at every call, so a few rows can expand to gigabytes: they are
+    expanded in pieces of at most ``PIECE`` bytes of JSON."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    src = f"read_parquet('{path}')"
+    whole = " UNION ALL ".join(f"SELECT trace_id, {c} AS u FROM {src} WHERE {c} <> ''" for c in ("record", *WHOLE))
+    con.execute(f"CREATE TEMP TABLE {table} AS SELECT {columns} FROM ({whole})")
+    f = pq.ParquetFile(path)
+    for c in LISTS:
+        i = f.schema_arrow.get_field_index(c)
+        for g in range(f.num_row_groups):
+            st = f.metadata.row_group(g).column(i).statistics
+            if st is not None and st.null_count == f.metadata.row_group(g).num_rows:
+                continue
+            for batch in f.iter_batches(64, row_groups=[g], columns=["trace_id", c]):
+                ids, texts = batch.column(0).cast(pa.string()).to_pylist(), batch.column(1).to_pylist()
+                rows: list[tuple[str, str]] = []
+                size = 0
+                for k, (t, u) in enumerate(zip(ids, texts, strict=True)):
+                    if u:
+                        rows.append((t, u))
+                        size += len(u)
+                    if rows and (size >= PIECE or k == len(ids) - 1):
+                        piece = pa.table({"trace_id": [r[0] for r in rows], "c": [r[1] for r in rows]})
+                        con.register("piece", piece)
+                        con.execute(f"""INSERT INTO {table} SELECT {columns} FROM (
+                            SELECT trace_id, unnest(CASE WHEN json_valid(c) AND json_type(c) = 'ARRAY'
+                                   THEN json_extract(c, '$[*]')::VARCHAR[] ELSE [c] END) AS u FROM piece)""")
+                        con.unregister("piece")
+                        rows, size = [], 0
 
 
 def _con(mem: float, tmp: Path, threads: int = 4) -> Any:
@@ -49,21 +75,12 @@ def _con(mem: float, tmp: Path, threads: int = 4) -> Any:
 
 
 def _map(a: dict[str, Any]) -> None:
-    import duckdb
-
-    try:
-        _map_with(a, 2)
-    except duckdb.OutOfMemoryException:  # a few files hold very long message lists
-        _map_with(a, 1)
-
-
-def _map_with(a: dict[str, Any], threads: int) -> None:
     out = Path(a["out"])
-    con = _con(a["mem"], out.with_suffix(".spill"), threads)
+    con = _con(a["mem"], out.with_suffix(".spill"), a["threads"])
+    add_units(con, a["file"], "u", "trace_id, hash(u) AS h, strlen(u) AS len")
     tmp = out.with_suffix(".tmp")
     con.execute(f"""
-        COPY (WITH u AS (SELECT trace_id, hash(u) AS h, strlen(u) AS len FROM ({units_sql(a["file"])})),
-                   r AS (SELECT trace_id, h, len, count(*) AS n FROM u GROUP BY ALL)
+        COPY (WITH r AS (SELECT trace_id, h, len, count(*) AS n FROM u GROUP BY ALL)
               SELECT h % {PARTS} AS part, h, len, coalesce(t.repo, '{workload_pool.EXGENTIC}') AS repo,
                      {a["no"]} AS file, sum(n)::BIGINT AS n, count(*) AS runs
               FROM r LEFT JOIN (SELECT trace_id, repo FROM read_parquet('{a["traces"]}')
@@ -129,7 +146,7 @@ def _floor(a: dict[str, Any]) -> dict[str, Any]:
                         OR rowid IN (SELECT min(rowid) FROM units WHERE (hash(u), strlen(u)) IN
                                      (SELECT (h, len) FROM first WHERE first = {a["no"]}) GROUP BY u)""")):  # fmt: skip
         if key == "messages":
-            con.execute(f"CREATE TEMP TABLE units AS {units_sql(a['file'])}")
+            add_units(con, a["file"], "units", "u")
             con.execute(f"""CREATE TEMP TABLE first AS SELECT h, len, first FROM read_parquet('{a["firsts"]}/*.parquet')
                             WHERE h IN (SELECT hash(u) FROM units)""")
         cur = con.execute(f"SELECT u FROM units WHERE {where} ORDER BY rowid")
@@ -191,8 +208,8 @@ def run(store: Path | None = None, pool: Path | None = None, out_root: Path | No
                 print(f"{what} [{n}/{len(jobs)}] largest job {max(peaks) / GB:.1f} GB", flush=True)
             yield r.value
 
-    todo = [guarded.Job(f["name"], {**f, "out": str(wdir / "maps" / f"{f['no']:05d}.parquet"), "mem": 3.0},
-                        int((0.5 + min(2.5, 12 * ident[f["name"]] / GB)) * GB))
+    todo = [guarded.Job(f["name"], {**f, "out": str(wdir / "maps" / f"{f['no']:05d}.parquet"), "mem": 3.0,
+                                     "threads": 1}, int((0.4 + min(1.8, 4 * ident[f["name"]] / GB)) * GB))
             for f in files if not (wdir / "maps" / f"{f['no']:05d}.parquet").exists()]  # fmt: skip
     list(each(_map, todo, "map"))
     tot: dict[str, list[float]] = defaultdict(lambda: [0.0] * 5)
@@ -207,7 +224,7 @@ def run(store: Path | None = None, pool: Path | None = None, out_root: Path | No
     everything = {k: sum(v[k] for v in by.values()) for k in keys}
     picked = random.Random(f"{seed}:floors").sample(files, min(sample, len(files)))
     fj = [guarded.Job(f["name"], {**f, "pool": str(pool), "firsts": str(wdir / "firsts"), "z19_bytes": z19_mb << 20,
-                                  "mem": 2.0, "tmp": str(wdir / f"spill-{f['no']}")}, int(3.4 * GB))
+                                  "mem": 3.0, "tmp": str(wdir / f"spill-{f['no']}")}, int(3.8 * GB))
           for f in picked]  # fmt: skip
     floors = sorted(each(_floor, fj, "floor"), key=lambda x: str(x["file"]))
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
