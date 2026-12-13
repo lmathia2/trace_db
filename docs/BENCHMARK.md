@@ -217,13 +217,19 @@ Load of 2026-12-11 (Mac16,9, M4 Max, 64 GB; pyarrow 26.0.1; commits 9ed2687 and 
 770,323,149 spans, 1,722 files, 176.3 GB against 223.7 GB of OTLP+zstd frames (0.79x). 86 minutes, peak 12.13 GB
 for all processes, no swap. `record` is 154 GB of it.
 
-Labelled runs (`bench/sources/labelled.py`, `codetrace.py`) are in the same store as everything else, added on
-2026-12-12: TRAIL (148 runs), Who&When (184) and CodeTraceBench (2,986 of 3,316; the rest have no agent log). Total:
-16,644,601 traces, 770,788,177 spans, 1,751 files. Their human failure labels are **not** in the store: the converters
-refuse label fields, and `trace-bench labels` writes them to `data/labels/failures.jsonl`, by trace and span id. Marks
-that cannot be tied to a step keep a `problem` and are not scored. For CodeTraceBench only marks that quote their step
-count (10,688 of 19,040, in 1,048 runs): its step numbers alone are not reliable. TRAIL's terms forbid resharing it
-publicly, so neither the runs nor the labels may leave the machine.
+Labelled runs (`bench/sources/labelled.py`, `codetrace.py`, `agentrx.py`) are in the same store as everything else,
+added on 2026-12-12: TRAIL (148 runs), Who&When (184), CodeTraceBench (2,986 of 3,316; the rest have no agent log) and
+AgentRx (29). Total: 16,644,630 traces, 770,789,773 spans, 1,752 files. Their human failure labels are **not** in the
+store: the converters refuse label fields, and `trace-bench labels` writes them to `data/labels/failures.jsonl`, by
+trace and span id. Marks that cannot be tied to a step keep a `problem` and are not scored.
+
+- CodeTraceBench: only marks that quote their step count (10,688 of 19,040, in 1,048 runs), because its step numbers
+  alone are not reliable.
+- AgentRx: 334 marks in 73 runs, 331 usable, 315 of them with a description (147 distinct). Its 58 Magentic-One runs
+  are step for step the hand-crafted runs of Who&When, so they were not loaded twice: their 295 marks point at the
+  Who&When runs. Only its 29 tau-bench retail runs are new.
+- TRAIL's terms forbid resharing it publicly, so neither the runs nor the labels may leave the machine. AgentRx is
+  CC BY 4.0 (attribution), behind a form on Hugging Face.
 
 #### Queries on the full pool (`trace-bench workload-pool`, `trace-bench run-pool`)
 
@@ -242,12 +248,14 @@ Expected answers come from plain Python over the pool, never from the store.
   I/O of those classes as a median over passes, with `io_spread` as the noise level.
 - `run-pool --rescore RUN_DIR` recomputes the statistics of a finished run from its saved samples.
 - The reference run `20261212T214649Z_corpus-v3` was made before CodeTraceBench was added (16,641,615 traces). Its
-  workload is kept in the run directory as `queries.json`. All 587 queries were checked again after the addition.
+  workload is kept in the run directory as `queries.json`. All 587 queries were checked again after that addition,
+  but not yet after AgentRx was added.
 
 #### Failure search (`trace-bench failure-search`)
 
 Question: a person's description of a failure. Answer: the step they marked. 832 distinct descriptions from TRAIL and
-Who&When (CodeTraceBench marks steps but does not describe the failures). Two scopes: the whole pool, and the run
+Who&When in the run `20261213T021741Z_corpus-v3`; AgentRx adds 147 to later runs. CodeTraceBench marks steps but does
+not describe the failures. Two scopes: the whole pool, and the run
 known to have failed. Reported: recall@10, recall@20, MRR, and inside a run also what random order would give.
 
 - The ranker is the lexical baseline: BM25 over each step's text with the 8 rarest words of the description, as
