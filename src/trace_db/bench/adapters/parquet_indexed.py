@@ -134,6 +134,9 @@ class IndexedConn(parquet_pool.PoolConn):
         root = place.root
 
         self.mode, self.threads, self.answer, self.fs = mode, threads, None, None
+        self.counted = place.s3 and place.port == s3local.PROXY
+        if self.counted and mode == "accounting":
+            s3local.counts(reset=True)
         self.con = duckdb.connect(
             config={"threads": S3_REQUESTS if place.s3 else threads, "memory_limit": f"{memory_gb}GB", **s3local.DUCK}
         )
@@ -174,6 +177,13 @@ class IndexedConn(parquet_pool.PoolConn):
         self.con.execute("INSERT INTO shard_of SELECT unnest($1), unnest(range($2))",
                          [[f"{s}/steps.parquet" for s in self.shards], len(self.shards)])  # fmt: skip
         self.con.execute(f"CREATE VIEW spans AS SELECT * FROM {self.files('steps')}")
+
+    def io(self) -> dict[str, int] | None:
+        """Requests and bytes since this connection was opened. Counted at the proxy, so for one reader at a time."""
+        if not self.counted:
+            return None
+        n = s3local.counts()
+        return {"bytes_read": n["bytes_out"], "read_calls": n["requests"], "files_opened": n["heads"]}
 
     def cursor(self) -> IndexedConn:
         c = object.__new__(IndexedConn)
@@ -493,6 +503,53 @@ class ParquetIndexed(parquet_pool.ParquetPool):
 
     def store(self, tier: str) -> Path:
         return self.root or store_dir()
+
+    def _place(self, tier: str) -> tuple[s3local.Place, dict[str, Any]]:
+        place = s3local.Place(self.store(tier))
+        return place, json.loads(place.get("catalog.json")[0] or b'{"batches": []}')
+
+    @property
+    def counts_io(self) -> bool:
+        place = s3local.Place(self.store(parquet_pool.TIER))
+        return place.s3 and place.port == s3local.PROXY
+
+    def _built(self, tier: str) -> list[dict[str, Any]]:
+        place, cat = self._place(tier)
+        return [json.loads(place.get(f"{b['dir']}/built.json")[0] or b"{}") for b in cat["batches"]]
+
+    def footprint(self, tier: str) -> dict[str, Any]:
+        parts: dict[str, int] = defaultdict(int)
+        for b in self._built(tier):
+            parts["runs"] += b["runs_bytes"]
+            for k, n in b["bytes"].items():
+                parts[k] += n
+        return {"total_bytes": sum(parts.values()), "by_column": dict(parts)}
+
+    def fidelity(self, tier: str) -> dict[str, Any]:
+        """Every shard was read back and compared with the span table before it was kept; check they all exist."""
+        place, cat = self._place(tier)
+        built = self._built(tier)
+        names = [f"{b['dir']}/shards/{s:05d}/postings.parquet" for b in cat["batches"] for s in b["shards"]]
+        with ThreadPoolExecutor(16) as ex:
+            lost = [n for n, ok in zip(names, ex.map(place.exists, names), strict=True) if not ok]
+        pool = [json.loads(x) for x in (parquet_pool.store_dir() / "files.jsonl").read_text().splitlines()]
+        return {"status": "fail" if lost or not names else "pass", "files": 4 * len(names), "lost": lost[:10],
+                "traces": sum(b["runs"] for b in built), "spans": sum(b["rows"] for b in built),
+                "pool_bytes": sum(f["pool_bytes"] for f in {f["file"]: f for f in pool}.values()),
+                "note": "the rows of each shard have the digest of the rows they were made from"}  # fmt: skip
+
+    def settings(self) -> dict[str, Any]:
+        import duckdb
+
+        place, cat = self._place(parquet_pool.TIER)
+        out: dict[str, Any] = {"duckdb": duckdb.__version__, "pyarrow": pa.__version__, "place": place.root.split("/")[0],
+                               "batches": len(cat["batches"]), "shards": sum(len(b["shards"]) for b in cat["batches"]),
+                               "posting_share": POSTING_SHARE}  # fmt: skip
+        if place.s3:
+            out |= {"requests_at_once": S3_REQUESTS, "gap_bytes": GAP_BYTES}
+            if place.port == s3local.PROXY:
+                out["delay_ms"] = s3local.counts()["delay_ms"]
+        return out
 
     def connect(self, tier: str, mode: Mode, threads: int = parquet_pool.THREADS,
                 memory_gb: float = parquet_pool.MEMORY_GB) -> IndexedConn:  # fmt: skip

@@ -82,13 +82,15 @@ def _rep(a: dict[str, Any]) -> dict[str, Any]:
             if _heavy(q) and a["rep"]:  # their I/O is counted once
                 continue
             n = 1 if q["class"] in POINT else threads
+            t0 = time.perf_counter()
             conn = adapter.connect(a["tier"], "accounting", n, mem)
             raw = conn.run(q)
             check(q, raw, "accounting")
-            samples.append({"qid": q["qid"], "mode": "accounting", **(conn.io() or {}),
+            samples.append({"qid": q["qid"], "mode": "accounting",
+                            "ms": (time.perf_counter() - t0) * 1e3, **(conn.io() or {}),
                             "answer_zstd": _answer_zstd(conn, raw)})  # fmt: skip
             conn.close()
-    if a["rep"] == 0:
+    if a["rep"] == 0 and a["prefetch"]:
         for q in queries:
             if not _heavy(q):
                 conn = adapter.connect(a["tier"], "accounting_prefetch", 1 if q["class"] in POINT else threads, mem)
@@ -207,7 +209,7 @@ def run(adapter: str = "parquet_pool", store: Path | None = None, queries: Path 
     store = ad.store(tier)
     qfile = queries or workload_pool.workload_dir() / "queries.json"
     threads, memory_gb = threads or parquet_pool.THREADS, memory_gb or parquet_pool.MEMORY_GB
-    fidelity = _fidelity(store)
+    fidelity = ad.fidelity(tier) if hasattr(ad, "fidelity") else _fidelity(store)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     out = (out_root or paths.RUNS / tier / adapter) / f"{stamp}_{paths.EXPERIMENT}"
     out.mkdir(parents=True)
@@ -217,7 +219,8 @@ def run(adapter: str = "parquet_pool", store: Path | None = None, queries: Path 
     peaks = []
     for i in range(repeats):
         payload = {"adapter": adapter, "store": str(store), "tier": tier, "queries": str(qfile), "threads": threads,
-                   "memory_gb": memory_gb, "trials": trials, "accounting": i < 2, "rep": i}  # fmt: skip
+                   "memory_gb": memory_gb, "trials": trials, "accounting": i < 2 and getattr(ad, "counts_io", True),
+                   "prefetch": not hasattr(ad, "counts_io"), "rep": i}  # fmt: skip
         job = guarded.Job(f"rep-{i + 1:02d}", payload, int(min(memory_gb + 1.5, max_gb * 0.8) * GB))
         (r,) = guarded.run(_rep, [job], limits)
         if r.status != "ok":

@@ -97,6 +97,7 @@ def main(argv: list[str] | None = None) -> None:
     rb.add_argument("--repeats", type=int, default=3)
     rb.add_argument("--trials", type=int, default=5)
     rb.add_argument("--max-gb", type=float, default=16.0, help="hard memory limit for all processes")
+    rb.add_argument("--queries", help="another frozen query file")
     rb.add_argument("--rescore", metavar="RUN_DIR", help="only recompute the statistics of this finished run directory")
     fs = sub.add_parser("failure-search", help="rank all steps for each human failure description")
     fs.add_argument("--workers", type=int, default=8)
@@ -218,7 +219,8 @@ def main(argv: list[str] | None = None) -> None:
             print(pool_bench.rescore(Path(args.rescore)))
             return
         store = Path(args.store) if args.store else None
-        print(pool_bench.run(args.adapter, store, repeats=args.repeats, trials=args.trials, max_gb=args.max_gb))
+        qs = Path(args.queries) if args.queries else None
+        print(pool_bench.run(args.adapter, store, qs, repeats=args.repeats, trials=args.trials, max_gb=args.max_gb))
     elif args.cmd == "failure-search":
         from trace_db.bench import failure_search
 
