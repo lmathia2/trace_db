@@ -371,7 +371,8 @@ def run(root: Path | None = None, source: Path | None = None, sample: int = 0, s
     peaks = [0]
 
     def each(fn: Callable[[Any], Any], jobs: list[guarded.Job], what: str, workers: int) -> Iterator[Any]:
-        lim = guarded.Limits(budget=int(max_gb * GB), min_free=int(min_free_gb * GB), workers=workers)
+        # half the budget: shards are alike, so several may run at once
+        lim = guarded.Limits(budget=int(max_gb * GB), min_free=int(min_free_gb * GB), workers=workers, large=0.5)
         for k, r in enumerate(guarded.run(fn, jobs, lim), 1):
             if r.status != "ok":
                 raise RuntimeError(f"{what} {r.id} {r.status}, peak {r.peak / GB:.1f} GB: {r.value}")
@@ -417,7 +418,7 @@ def run(root: Path | None = None, source: Path | None = None, sample: int = 0, s
         jobs.append(guarded.Job(f"{s:05d}", {"shard": s, "pieces": [p[:2] for p in ps], "cut": str(cut), "mem": 2.5,
                                              "threads": 3, "index_parts": max(1, size // (256 << 20)),
                                              "out": str(root / "shards" / f"{s:05d}")},
-                                int(min(max_gb * 0.9, 0.5 + 2.2 * size / GB + min(1.0, 10 * size / GB)) * GB)))  # fmt: skip
+                                int(min(max_gb * 0.9, 0.5 + 2.2 * size / GB + min(0.6, 10 * size / GB)) * GB)))  # fmt: skip
     with log.open("a") as f:
         for v in each(_build, jobs, "shard", 5):
             f.write(json.dumps(v) + "\n")
