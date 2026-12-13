@@ -501,7 +501,7 @@ def summarize(rows: list[dict[str, Any]], runs: dict[str, int]) -> dict[str, Any
     for sc in scopes:
         tokens[sc], fit[sc] = {}, {}
         for view in VIEWS:
-            sizes = {s: [x / bpt[s] for r in by[s] if (x := size(r, view))] for s in scopes[sc]}
+            sizes = {s: [z / bpt[s] for r in by[s] if (z := size(r, view))] for s in scopes[sc]}
             tokens[sc][view] = median(sizes, weight)
             fit[sc][view] = {k: ratio({s: [(x <= n, 1) for x in xs] for s, xs in sizes.items()}, weight)
                           for k, n in BUDGETS.items()}  # fmt: skip
