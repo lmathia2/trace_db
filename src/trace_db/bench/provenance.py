@@ -22,6 +22,7 @@ SKIPS = {
     "no_calls": "runs hold no model call",
 }
 NOTES = {
+    "microsoft/AgentRx": "Gated. 58 of its 87 runs are copies of Who&When runs, so only the other 29 were loaded.",
     "PatronusAI/TRAIL": "Gated. Terms forbid resharing outside a gated or private repository on the HF hub.",
     "agent-evals/hal_traces": "Published encrypted (public key) to keep benchmark answers out of training data.",
 }

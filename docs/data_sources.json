@@ -4308,6 +4308,24 @@
    "why_empty": null
   },
   {
+   "source": "microsoft/AgentRx",
+   "url": "https://huggingface.co/datasets/microsoft/AgentRx",
+   "revision": "88e871fecb58b2d090449f37ec80b8865594e0b5",
+   "license": "cc-by-4.0 (gated)",
+   "group": "human-labelled failures",
+   "note": "Gated. 58 of its 87 runs are copies of Who&When runs, so only the other 29 were loaded.",
+   "files_read": 1,
+   "source_bytes": 831593,
+   "revision_checked": true,
+   "formats": [
+    "trajectory"
+   ],
+   "runs": 29,
+   "steps": 1596,
+   "trace_bytes": 1852295,
+   "why_empty": null
+  },
+  {
    "source": "trace-commons/agent-traces",
    "url": "https://huggingface.co/datasets/trace-commons/agent-traces",
    "revision": "112ebd4d03ce852b00e935d523107c3d0c9a65bf",
