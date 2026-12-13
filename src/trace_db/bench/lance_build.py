@@ -7,6 +7,7 @@ answers "which texts contain this phrase" exactly, because Lance checks its cand
 from __future__ import annotations
 
 import json
+import pickle
 import shutil
 import time
 from collections.abc import Iterator
@@ -36,6 +37,9 @@ INDEXES = {
     },
     "texts": {"tk": "BTREE", "t": "NGRAM"},
 }
+FILE_ROWS = 2_000_000
+FILE_TEXT = 2 << 30  # bytes of text, uncompressed
+PIECE_S = 900  # a piece of the text index that takes longer is stuck
 ZSTD = {"lance-encoding:compression": "zstd", "lance-encoding:compression-level": "3"}
 
 
@@ -85,9 +89,29 @@ def _write(a: dict[str, Any]) -> dict[str, Any]:
         for t in rows:
             yield from t.cast(schema).to_batches()
 
-    per_file = 2_000_000  # DuckDB's extension reads files side by side, but each with one thread
-    ds = lance.write_dataset(pa.RecordBatchReader.from_batches(schema, stream()), a["out"], mode="create",
-                             data_storage_version=VERSION, max_rows_per_file=per_file)  # fmt: skip
+    if a["table"] != "texts":
+        # DuckDB's extension reads files side by side, but each with one thread
+        ds = lance.write_dataset(pa.RecordBatchReader.from_batches(schema, stream()), a["out"], mode="create",
+                                 data_storage_version=VERSION, max_rows_per_file=FILE_ROWS)  # fmt: skip
+    else:  # files with about the same amount of text: the index is made from a few files at a time
+        batches, files, more = stream(), [], True
+
+        def one_file() -> Iterator[pa.RecordBatch]:
+            nonlocal more
+            n = size = 0
+            while n < 2 * FILE_ROWS and size < FILE_TEXT:
+                b = next(batches, None)
+                if b is None:
+                    more = False
+                    return
+                n, size = n + b.num_rows, size + b.nbytes
+                yield b
+
+        while more:
+            reader = pa.RecordBatchReader.from_batches(schema, one_file())
+            files += lance.fragment.write_fragments(reader, a["out"], schema=schema, data_storage_version=VERSION,
+                                                    max_rows_per_file=4 * FILE_ROWS)  # fmt: skip
+        ds = lance.LanceDataset.commit(a["out"], lance.LanceOperation.Overwrite(schema, files))
     return {"rows": ds.count_rows(), "seconds": round(time.time() - t0, 1)}
 
 
@@ -99,12 +123,42 @@ def _index(a: dict[str, Any]) -> dict[str, Any]:
     return {"seconds": round(time.time() - t0, 1)}
 
 
+def _segment(a: dict[str, Any]) -> dict[str, Any]:
+    """Index the texts of a few files, without publishing it yet."""
+    import os
+    import signal
+
+    import lance
+
+    t0 = time.time()
+    signal.alarm(PIECE_S)  # ends this process
+    os.environ["TMPDIR"] = a["tmp"]
+    ds = lance.dataset(a["out"])
+    x = ds.create_index_uncommitted(a["column"], a["kind"], name=a["name"], fragment_ids=a["fragments"])
+    tmp = Path(a["keep"]).with_suffix(".tmp")
+    tmp.write_bytes(pickle.dumps(x))
+    tmp.replace(a["keep"])
+    return {"seconds": round(time.time() - t0, 1)}
+
+
+def _publish(a: dict[str, Any]) -> dict[str, Any]:
+    import lance
+
+    t0 = time.time()
+    segments = [pickle.loads(Path(f).read_bytes()) for f in a["keep"]]
+    lance.dataset(a["out"]).commit_existing_index_segments(a["name"], a["column"], segments)
+    return {"seconds": round(time.time() - t0, 1)}
+
+
 def size(path: Path) -> int:
     return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
 
 
-def build(home: Path, out: Path, max_gb: float = 12.0) -> dict[str, Any]:
-    """Make the Lance tables from the published batches of an indexed store."""
+def build(home: Path, out: Path, max_gb: float = 12.0, files: int = 4) -> dict[str, Any]:
+    """Make the Lance tables from the published batches of an indexed store. The text index is made ``files`` data files
+    at a time: made in one go it needs memory in proportion to the texts."""
+    import lance
+
     cat = json.loads((home / "catalog.json").read_text())
     shards, batches, n = [], [], 0
     for b in cat["batches"]:
@@ -115,12 +169,51 @@ def build(home: Path, out: Path, max_gb: float = 12.0) -> dict[str, Any]:
         n += len(b["shards"])
     log: dict[str, Any] = {}
 
-    def step(name: str, fn: Any, a: dict[str, Any]) -> dict[str, Any]:
-        lim = guarded.Limits(budget=int(max_gb * GB), workers=1)
+    lim = guarded.Limits(budget=int(max_gb * GB), workers=1)
+
+    def attempt(name: str, fn: Any, a: dict[str, Any]) -> guarded.Result:
         (r,) = guarded.run(fn, [guarded.Job(name, a, int(max_gb * 0.9 * GB))], lim)
+        return r
+
+    def step(name: str, fn: Any, a: dict[str, Any]) -> dict[str, Any]:
+        r = attempt(name, fn, a)
         if r.status != "ok":
             raise RuntimeError(f"{name}: {r.status} {r.value}, peak {r.peak / GB:.1f} GB")
         return {**r.value, "peak_gb": round(r.peak / GB, 2)}
+
+    def pieces(ds: Path, a: dict[str, Any]) -> dict[str, Any]:
+        """Make an index some files at a time. Files that are too much together are split up."""
+        ids = [f.fragment_id for f in lance.dataset(str(ds)).get_fragments()]
+        home_of, tmp = out / "segments", out / "tmp"
+        home_of.mkdir(exist_ok=True)
+        todo = [ids[i : i + files] for i in range(0, len(ids), files)]
+        done: list[dict[str, Any]] = []
+        failed = 0
+        while todo:
+            part = todo.pop(0)
+            keep = home_of / f"{part[0]:05d}-{part[-1]:05d}.pkl"
+            told = keep.with_suffix(".json")
+            if not told.exists():
+                shutil.rmtree(tmp, ignore_errors=True)
+                tmp.mkdir()
+                before = {p.name for p in (ds / "_indices").glob("*")}
+                r = attempt(f"{ds.name} {part}", _segment, {**a, "fragments": part, "keep": str(keep), "tmp": str(tmp)})
+                shutil.rmtree(tmp, ignore_errors=True)
+                if r.status != "ok":
+                    failed += 1
+                    print(f"pieces {part}: {r.status} {r.value}, peak {r.peak / GB:.1f} GB", flush=True)
+                    for p in (ds / "_indices").glob("*"):  # what the stopped process left
+                        if p.name not in before:
+                            shutil.rmtree(p)
+                    if len(part) == 1:
+                        raise RuntimeError(f"file {part[0]} alone is too much")
+                    todo = [part[: len(part) // 2], part[len(part) // 2 :], *todo]
+                    continue
+                told.write_text(json.dumps({**r.value, "peak_gb": round(r.peak / GB, 2)}))
+            done.append({**json.loads(told.read_text()), "keep": str(keep)})
+        last = step("publish", _publish, {**a, "keep": [x["keep"] for x in done]})
+        return {"seconds": round(sum(x["seconds"] for x in [*done, last]), 1), "segments": len(done), "split": failed,
+                "peak_gb": max(x["peak_gb"] for x in done)}  # fmt: skip
 
     for table in TABLES:
         done = out / f"{table}.json"
@@ -142,7 +235,8 @@ def build(home: Path, out: Path, max_gb: float = 12.0) -> dict[str, Any]:
             if column in got["index"]:
                 continue
             before = size(ds)
-            x = step(f"{table}.{column}", _index, {"out": str(ds), "column": column, "kind": kind})
+            a = {"out": str(ds), "column": column, "kind": kind, "name": f"{column}_{kind.lower()}"}
+            x = pieces(ds, a) if kind == "NGRAM" else step(f"{table}.{column}", _index, a)
             got["index"][column] = {**x, "kind": kind, "bytes": size(ds) - before}
             made.write_text(json.dumps(got))
         done.write_text(json.dumps(got))
