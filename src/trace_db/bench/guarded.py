@@ -185,7 +185,9 @@ def run(target: Callable[[Any], Any], jobs: list[Job], limits: Limits | None = N
                 r.use = memory.footprint(r.proc.pid)
                 r.peak = max(r.peak, r.use)
             free, swap = memory.available(), memory.swap_used() - swap0
-            if running and (free < lim.min_free or swap > lim.max_swap_growth):
+            # macOS also moves idle memory to swap while plenty is available; that alone is no shortage
+            short = swap > lim.max_swap_growth and free < max(2 * lim.min_free, 16 * GB)
+            if running and (free < lim.min_free or short):
                 raise LowMemory(f"{free / GB:.1f} GB available, swap grew {swap / GB:.1f} GB")
             if running and memory.footprint(me) + sum(r.use for r in running) > lim.budget * lim.kill:
                 r = max(running, key=lambda r: (r.use - r.reserved, r.use))
