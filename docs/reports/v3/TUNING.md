@@ -23,3 +23,15 @@ Purpose: each system is measured at its best documented setup, under the same li
 Ruled out on a 1% sample, before these rules: LanceDB's FM index. It is exact, but takes 6 times the space of the
 three-letter index (about 450 GB at full size) and needs 142 s for the common word "Error" against 1.3 s.
 DuckDB's full-text extension finds whole words only and its docs describe no substring search, so it cannot answer these queries exactly.
+
+Ruled out at full size: LanceDB's word index. With a list of all 702 million distinct words, which is needed to find words
+inside longer ones, it takes 160 GB against 66 GB for the three-letter index. No query ran within the memory limit: every
+setup went over 13 GB within seconds. Lance 15.0.0 loads the full word dictionary of every part of the index when the
+index is opened (`TokenSet::load_fst` in `inverted/index/token_set.rs`), and these dictionaries take 31 GB here. Lance's
+default limit of 40 characters a word would leave an estimated 12 GB of dictionaries (by share of letters in a 1/64
+sample; not built) and would miss words inside longer ones, so the answers would not be exact.
+
+LanceDB's text compression and layout, on the 1% store: the strongest compression (zstd 9) saves 3% of space for three
+times the writing time, and no layout changed reading by 5% or more except leaving out zstd, which adds 30% to the size.
+
+Lance's index builds (n-gram) stopped making progress twice on the same piece; with a time limit and another try they finished.
