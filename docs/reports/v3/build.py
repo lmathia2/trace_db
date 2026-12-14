@@ -431,6 +431,24 @@ def found(x: dict[str, Any]) -> str:
     return pct({"value": v.get("mean", v.get("value")), "lo": v["lo"], "hi": v["hi"]})
 
 
+def where_key() -> dict[str, str]:
+    """Numbers the text about Table 7 quotes."""
+    names = ["wh_read", "wh_index", "wh_rest", "wh_rare_c", "wh_idx_t", "wh_idx_i", "wh_idx_s"]
+    names += ["wh_whole_q", "wh_whole"]
+    if not (Q / "where.json").exists():
+        return {n: todo("to come") for n in names}
+    rows = load(Q / "where.json")
+    total, index, search = (sum(x[k] for x in rows) for k in ("total_s", "index_s", "search_s"))
+    rare = max((x for x in rows if x["matches"] < 10), key=lambda x: x["candidates"])
+    slow = max((x for x in rows if x["total_s"] > 5), key=lambda x: x["index_s"] / x["total_s"])
+    whole_ = [x for x in rows if x["whole_shards"]]
+    text = next(q["params"]["phrase"] for q in work if q["qid"] == slow["qid"])
+    values = [f"{100 * v / total:.0f}%" for v in (search - index, index, total - search)]
+    values += [f"{rare['candidates']:,}", text, f"{slow['index_s']:.1f}", f"{slow['total_s']:.1f}"]
+    values += [" and ".join(x["qid"] for x in whole_), str(sum(x["whole_shards"] for x in whole_))]
+    return dict(zip(names, values, strict=True))
+
+
 def whole(x: Any) -> str:
     return f"{100 * (x if isinstance(x, float) else x['recall@10'].get('mean', x['recall@10'].get('value'))):.0f}%"
 
@@ -529,6 +547,7 @@ KEY: dict[str, Any] = {
     "f_in": found(inside),
     "f_chance": whole(inside["chance@10"]),
     **meaning_key(),
+    **where_key(),
     "t_classes": t_classes(),
     "t_groups": t_groups(),
     "t_context": t_context(),
