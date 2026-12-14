@@ -264,6 +264,7 @@ settings that tuning chose; the rules, what was tried and what was withdrawn are
   running: `python -m trace_db.bench.s3local serve DIR --delay-ms 30`. It needs no internet and uses its own credentials.
 - The numbers of the report come from `runs/v3-full/final/20261214_tuned`, made by the scripts this module was written
   from. `docs/reports/v3/build.py` builds the report from those files.
+  `docs/reports/v3/dash.py` writes the published form of the page and `docs/reports/v3/paper.md`.
 
 #### Failure search (`trace-bench failure-search`)
 

@@ -2,6 +2,7 @@
 
 python3 dash.py OUTDIR writes index.html, page.css, page.js, one JSON file per dataset, datasets.json with
 their titles, and preview.html, which runs the same files with a small stand-in for the host page.
+It also updates paper.md.
 """
 
 from __future__ import annotations
@@ -139,6 +140,44 @@ def page() -> str:
     )
 
 
+def markdown() -> str:
+    """The paper as Markdown, for reading in the repository; figures are represented by their captions."""
+    src = (HERE / "page.html").read_text()
+    s = src[src.index("<article>") : src.index("</article>")]
+    s = re.sub(r"\{\{(\w+)\}\}", lambda m: str(KEY[m[1]]), s)
+    s = re.sub(r'(?s)<div class="(?:key|sub)">.*?</div>|<svg.*?</svg>', "", s)
+
+    def table(m: re.Match[str]) -> str:
+        caption = re.search(r"(?s)<caption>(.*?)</caption>", m[0])
+        rows = []
+        for tr in re.findall(r"(?s)<tr.*?</tr>", m[0]):
+            cells: list[str] = []
+            for attrs, cell in re.findall(r"(?s)<t[dh]([^>]*)>(.*?)</t[dh]>", tr):
+                span = re.search(r'colspan="(\d+)"', attrs)
+                cells += [cell.replace("|", "\\|"), *[""] * (int(span[1]) - 1 if span else 0)]
+            rows.append(cells)
+        if 'rowspan="2"' in m[0]:  # two header rows become one
+            top, sub = rows[0], iter(rows.pop(1))
+            group = ""
+            for i, c in enumerate(top[1:], 1):
+                group = c or group
+                top[i] = f"{group}: {next(sub)}"
+        rows.insert(1, ["---"] * len(rows[0]))
+        assert caption and all(len(r) == len(rows[0]) for r in rows), caption
+        return f"\n\n{caption[1].strip()}\n\n" + "\n".join(f"| {' | '.join(r)} |" for r in rows) + "\n\n"
+
+    s = re.sub(r"(?s)<table.*?</table>", table, s)
+    s = re.sub(r"(?s)<ol.*?</ol>", lambda m: re.sub(r"<li>", "\n1. ", m[0]) + "\n\n", s)
+    for n in (1, 2, 3):
+        s = re.sub(rf"<h{n}>(.*?)</h{n}>", rf"\n\n{'#' * n} \1\n\n", s)
+    s = re.sub(r"</?em>", "*", s)
+    s = re.sub(r"</?b>", "**", s)
+    s = re.sub(r"<br>", ": ", s)
+    s = re.sub(r"</(p|figcaption|div)>", "\n\n", s)
+    s = html.unescape(re.sub(r"<[^>]+>", "", s))
+    return re.sub(r"\n{3,}", "\n\n", s).strip() + "\n"
+
+
 def main() -> None:
     out = Path(sys.argv[1])
     out.mkdir(parents=True, exist_ok=True)
@@ -152,6 +191,7 @@ def main() -> None:
     names |= {t: (title, f"The rows of Table {by_table.get(t, '?')}.") for t, title in TITLES.items()}
     for i, rows in data.items():
         (out / f"{i}.json").write_text(json.dumps(rows, ensure_ascii=False))
+    (HERE / "paper.md").write_text(markdown())
     (out / "datasets.json").write_text(json.dumps(names, indent=1))
     (out / "index.html").write_text(index)
     css, js = (HERE / "dash.css").read_text(), (HERE / "dash.js").read_text()
