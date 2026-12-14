@@ -291,9 +291,19 @@ def t_misses() -> str:
     )
 
 
+def served_key(x: dict[str, Any]) -> tuple[str, str, int]:
+    return x["engine"], x["mix"], x["workers"]
+
+
+# cases that went over the memory limit with the chosen settings, shown as run on the engine's defaults instead
+OUT_OF_MEMORY = {served_key(x) for x in lines(FINAL / "serve.jsonl") if x.get("status") == "too_big"}
+serve_default = [x for x in lines(Q / "serve.jsonl") if "qps" in x]
+
+
 def served(e: str, mix: str, w: int, f: Any) -> float:
     """The middle of three repetitions of a figure of the several-users test."""
-    return st.median(f(x) for x in serve if (x["engine"], x["mix"], x["workers"]) == (e, mix, w))
+    key = (e, mix, w)
+    return st.median(f(x) for x in (serve_default if key in OUT_OF_MEMORY else serve) if served_key(x) == key)
 
 
 SYSTEMS = {"plain": "Plain Parquet", "indexed": "Indexed Parquet", "lance": "LanceDB"}
@@ -312,7 +322,8 @@ def t_serve() -> str:
             opened, text = (
                 served(e, "with_scans", w, lambda x, c=c: x["by"][c][0]) for c in ("Q1_trace_open", "Q4_text_search")
             )
-            out += f"<td>{opened:,.0f} ms</td><td>{text / 1e3:.0f} s</td></tr>"
+            star = "*" if (e, "with_scans", w) in OUT_OF_MEMORY else ""
+            out += f"<td>{opened:,.0f} ms{star}</td><td>{text / 1e3:.0f} s{star}</td></tr>"
     return out
 
 
