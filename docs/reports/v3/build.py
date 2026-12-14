@@ -229,10 +229,12 @@ far, direct, local = s3log("q587-lance-s3.log"), s3log("q587-s3-direct.log"), se
 near = s3log("q587-s3-index.log")
 direct |= s3log("q587-s3-direct-text.log")
 remote = {k: v for k, v in seconds("q587-s3-direct-all.json").items() if v[0]} | {k: v[:2] for k, v in direct.items()}
-if (FINAL / "s3-copy.json").exists():  # the last file of the final runs
-    far, direct, near = s3log("s3-lance-*.log"), s3log("s3-indexed-*.log"), s3log("s3-near.log")
-    local, remote = final("s3-copy.json"), {k: v[:2] for k, v in direct.items()}
-pfar = s3log("s3-plain*.log")
+if (FINAL / "s3b-near.json").exists():
+    # s3b: repeated with the starting settings, because 256 reading threads went over the memory limit (TUNING.md)
+    far, direct, near = s3log("s3-lance-*.log"), s3log("s3b-indexed-*.log"), s3log("s3b-near.log")
+    local, remote = final("s3b-copy.json"), {k: v[:2] for k, v in direct.items()}
+# the classes in which a query ran out of memory were repeated with fewer threads
+pfar = s3log("s3-plain*.log") | s3log("s3b-plain-Q13.log") | s3log("s3b-plaintext.log") | s3log("s3b-plaintext3.log")
 whole_remote = len(remote) == len(work)
 whole_far = len(far) == len(work)
 s3fig = [
@@ -583,8 +585,7 @@ def t_chosen() -> str:
          ("plain s3", "plain s3"), ("plain s3", "plain s3 threads 32, metadata cache")),
         ("Indexed Parquet", "disk", "file summaries kept in memory",
          ("indexed", "indexed metadata cache"), ("indexed", "indexed metadata cache")),
-        ("", "S3", "256 threads for reading", ("indexed s3", "indexed s3 async 256"),
-         ("indexed s3", "indexed s3 async 256")),
+        ("", "S3", "starting point kept", ("indexed s3", "indexed s3"), ("indexed s3", "indexed s3")),
         ("LanceDB", "disk", "32 threads for reading", ("ngram", "ngram io 32"), ("ngram", "ngram io 32")),
         ("", "S3", "starting point kept", ("lance s3", "lance s3"), ("lance s3", "lance s3")),
     ]  # fmt: skip
