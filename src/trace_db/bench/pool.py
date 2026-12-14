@@ -164,9 +164,9 @@ def _write_blobs(pool: Path, blobs: dict[str, bytes]) -> None:
 
 
 def _root(task: dict[str, Any]) -> Path:
-    return {"url": RAW_URL, "labelled": RAW_LABELLED, "leaderboard": RAW_BOARD.parent}.get(task.get("root", ""), RAW_HF) / str(
-        task["dir"]
-    )
+    return {"url": RAW_URL, "labelled": RAW_LABELLED, "leaderboard": RAW_BOARD.parent}.get(
+        task.get("root", ""), RAW_HF
+    ) / str(task["dir"])
 
 
 def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
