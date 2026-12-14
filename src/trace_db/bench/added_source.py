@@ -66,7 +66,7 @@ def ask(system: str, store: Path, queries: list[dict[str, Any]], times: int) -> 
 
 
 def check(indexed: Path, plain: Path) -> dict[str, Any]:
-    qs = tuned._load(None)
+    qs = tuned._load(paths.SHARED / "workload" / workload_pool.TIER / "queries.json")
     got = ask("indexed", indexed, qs, 2)
     changed = [q for q in qs if got[q["qid"]]["digest"] != q["expected"]["digest"]]
     again = ask("plain", plain, changed, 1)

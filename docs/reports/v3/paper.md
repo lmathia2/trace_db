@@ -4,7 +4,7 @@ trace_db project · Technical report · December 2026
 
 ## Abstract
 
-A trace records every step an AI agent took: each call to a model, each tool it used, and all the text that passed between them. We ask whether storing and searching such traces needs a new kind of database. On 16.6 million runs from 532 public sources, we compare plain Parquet files, Parquet files with indexes, and LanceDB, using 587 queries whose answers are known in advance. All three systems answer every query correctly. They differ in speed, and almost entirely on text search: 15 of the 587 queries account for 68% to 84% of each system's total time. With a word index, 6 queries take more than five seconds, against 28 for plain files and 20 for LanceDB. The indexed files are only 3% larger than the plain ones, while LanceDB needs 1.75 times the space of the indexed files but is about twice as fast at look-ups. We conclude that agent traces need good indexes, not a new database engine. The harder open problem is the reader: no simple way of shortening a long trace keeps all the evidence a model needs, and searching with a person's description of a failure finds the failed step 8.5% (6.7–10.2) of the time. Search by meaning improves this only slightly.
+A trace records every step an AI agent took: each call to a model, each tool it used, and all the text that passed between them. We ask whether storing and searching such traces needs a new kind of database. On 16.6 million runs from 532 public sources, we compare plain Parquet files, Parquet files with indexes, and LanceDB, using 587 queries whose answers are known in advance. All three systems answer every query correctly. They differ in speed, and almost entirely on text search: 15 of the 587 queries account for 68% to 84% of each system's total time. With a word index, 6 queries take more than five seconds, against 28 for plain files and 20 for LanceDB. The indexed files are only 3% larger than the plain ones, while LanceDB needs 1.75 times the space of the indexed files but is about twice as fast at look-ups. We conclude that storing and searching finished traces takes good indexes, not a new database engine. The harder open problem is the reader: no simple way of shortening a long trace keeps all the evidence a model needs, and searching with a person's description of a failure finds the failed step 8.5% (6.7–10.2) of the time. Search by meaning improves this only slightly.
 
 ## 1 Introduction
 
@@ -20,7 +20,7 @@ One response is to build a database for this kind of data [1]. The alternative i
 
 1. Do the answers hold when files are on remote storage, when new data arrives every day, and when several people search at once? (Sections 4.3 and 4.4)
 
-1. Can a model make use of what is stored? (Sections 4.5 and 4.6)
+1. Can a model make use of what is stored, and what do repeated attempts show? (Sections 4.5 to 4.7)
 
 Figure 1: The dataset. (a) One source, SWE-ZERO, holds 74% of the runs and 61% of the bytes. (b) The share of runs no larger than a given number of tokens, if each message is kept once and if every call is logged in full. Dashed lines mark two common context limits.
 
@@ -152,6 +152,7 @@ Table 5: The experiments.
 | E4 Daily use | What do new data and several users cost? | New data visible within minutes; a 50 ms limit for several users missed | time to add a batch; queries per second |
 | E5 Use by a model | Does a run fit in a model's context, and what is lost if it is cut? | Most runs fit if each message is kept once, and most do not if every call is logged in full | tokens per run; evidence that survives |
 | E6 Finding failures | Can search find the step a person blamed? | Word search rarely works on the whole dataset; search by meaning helps a little | share found in the first ten results |
+| E7 Repeated attempts | How often does the same setup both pass and fail? | No expectation stated in advance | share of pairs of attempts that disagree; cost of adding a source |
 
 ## 4 Results
 
@@ -413,11 +414,31 @@ None of this makes search over the whole dataset work. From the sample we estima
 
 *Finding.* Word search suits people who can quote what they are looking for. Neither word search nor search by meaning reliably finds a failure from a description of the mistake. Leaving out repeated text and combining the two searches both help, but by a few percentage points.
 
+### 4.7 E7: Repeated attempts
+
+The data so far says little about why a run fails, because it rarely holds the same agent trying the same task again. The Harness Leaderboard [14] does. It gives each of 195 tasks from Terminal-Bench 2.1 and DeepSWE to 20 coding agents ("harnesses") with 6 models, up to three scored times each. We added its 93,599 scored attempts as one new batch after all other measurements, so the rest of this paper does not include them. A trace with at least one model call was published for 92,916 of them, and those are what we stored; the results below use all scored attempts. We took one file per attempt and left out logs and replaced attempts. The results of the attempts are kept in a separate file, like the notes of Section 2.1.
+
+Building and publishing the batch in the indexed store took 9 minutes and 16 GB. All 587 queries were then asked again of the enlarged store. The 577 answers that the new runs should not change stayed the same, and the 10 that changed match a separate calculation on the plain files. Seven queries took more than five seconds, against six before, and the slowest took 30 seconds instead of 24.
+
+Table 18: How often one attempt passes and the other fails, for two attempts at the same task. Brackets give 95% intervals over tasks.
+
+| The two attempts share | They differ in | Disagree |
+| --- | --- | --- |
+| Harness, model and effort | Nothing but chance | 25.0% (23.4–26.5) |
+| Model and effort | Harness | 28.0% (26.2–29.7) |
+| Harness | Model | 38.3% (36.0–40.6) |
+
+Chance explains most of what looks like a difference between harnesses. Two attempts with the same setup disagree 25% of the time, and changing the harness raises this only to 28%. Changing the model raises it to 38%. Comparing one run of each agent therefore says little. Of the 31,200 setups, 11,692 both passed and failed.
+
+The size of a run does not give the answer away. Within a setup, failed attempts make 96% as many model calls as passed ones at the median, and in 44% of setups the failed attempts are the longer ones. To find out why an attempt failed, its steps have to be compared with those of one that passed.
+
+*Finding.* Agents should be compared over repeated attempts. Setups that both pass and fail are also the right test for a store that should show where a run went wrong: the task, the agent and the length are nearly the same, and only the events differ.
+
 ## 5 Discussion
 
 ### 5.1 Which design for which use
 
-Table 18: What the measurements suggest.
+Table 19: What the measurements suggest.
 
 | If the main need is | Then use | Because |
 | --- | --- | --- |
@@ -425,23 +446,64 @@ Table 18: What the measurements suggest.
 | Look-ups for a service | LanceDB | Median look-up of 0.017 seconds, at 1.75 times the space. With eight users, four times as many look-ups per second as the indexed files. |
 | Searching text, counting and comparing runs | Indexed Parquet | Fewest slow queries, smallest searchable store, updates that appear all at once |
 
-### 5.2 Limitations
+### 5.2 Why others call for a new database
+
+TrajectoryDB [1] and SmithDB [13] both argue that traces need a database of their own, and our results seem to say the opposite. Most of the disagreement is about what counts as a new database and which questions it has to answer.
+
+*SmithDB is built from the same parts.* Its makers describe immutable files on object storage, a small catalog, large texts kept apart from the facts about each step, an inverted index, and a background job that merges small files. It runs on an existing query engine and an existing file format. Our indexed store has the same outline and was designed for the same data. We read this as support for our result: what makes traces fast to search is the layout and the index. What SmithDB adds is mostly the service around them, for steps that are still running, deletions, many customers at once and answers straight from object storage. Its makers report a median of 0.4 seconds for text search. That cannot be compared with our times, because neither the amount of data searched nor the test is published.
+
+*TrajectoryDB asks for more than we tested.* The paper is a vision. It measures how agents behave in one production system but has no working database to compare. Table 20 sets its requirements against our measurements. Those about structure, order and repeated text are covered by ordinary tables and by storing each message once. Two are not covered: questions that a model has to judge, such as "which steps make an unsupported claim", and keeping track of which evidence a judgement came from. An index does not answer these.
+
+Table 20: What a trace database is said to need, and what we found.
+
+| Need | Named by | Our result |
+| --- | --- | --- |
+| Open a run, a step or a role | both | Met: under a second |
+| Sequences of events, parent and child steps | both | Met on finished runs, with ordinary SQL |
+| Rebuild what a model saw | TrajectoryDB | Met; but few of our sources record how agents rewrite their context |
+| Repeated text | TrajectoryDB | Met: storing each message once removes 47% |
+| Text search | SmithDB | Met on disk for all but 6 queries; not met when everything is read from S3 |
+| New data | SmithDB | Met for hourly batches; steps still running were not tested |
+| Many users, deletions, separate customers | SmithDB | 50 ms limit missed with several users; the others not tested |
+| Questions a model must judge | TrajectoryDB | Not tested; search by meaning helped little (Section 4.6) |
+| Which evidence supports a judgement | TrajectoryDB | Not tested |
+
+*Some tools go the other way.* Atel [15] records the sessions of coding agents in one SQLite file per project, without a text index. It pairs the start and the result of every tool call into one action, so that a failed attempt can be set beside the one that worked. It is made for the history of one project and we have not measured it, but comparing actions rather than raw text is the idea behind our first next step (Section 5.4).
+
+*Why indexing was enough here.* Three properties of our setting make the problem easier. A finished trace never changes, so the hardest work of a database, coordinating changes, largely disappears. The repetition in traces is regular enough to remove in the data model, before any engine sees it. And the one slow question, text search, has had a standard answer for decades. The result should hold for finished traces on one machine. It may not hold for a live service with many customers, and our data cannot show that it does.
+
+### 5.3 Limitations
 
 We compare three systems that we set up ourselves and no existing trace product, so we cannot say how any of them would do against Grafana Tempo or Langfuse. We tuned all three by the same rules, but we designed the indexed store ourselves and know it best, and a LanceDB expert might still improve on our setup. The queries are ours rather than taken from the logs of real users, and the indexed store was tuned with them, so its results on new questions may be worse. We chose the five-second target knowing how plain files perform.
 
+The queries also ask only what our tables can answer. In a sample of 2.1 million runs, the name of the tool is in a column of its own for 0.8% and the result of a tool call for 0.06%. In the other runs, tool calls are part of the text of a message. Such text can be searched, but SQL cannot compare the actions of two runs.
+
 All times come from one fast laptop with recently used data in memory. The S3 delay is an assumed 30 ms per request, without limits on bandwidth. We have not tested what happens when a machine fails during an update, how to delete a person's data, or how to limit who may see which runs. A real service needs all three.
+
+### 5.4 Next steps
+
+Each step tests a part of the claim that this paper leaves open. All of them concern storage and retrieval, and none needs a model.
+
+Table 21: Next steps, in order.
+
+| Step | Test | What would count against our claim |
+| --- | --- | --- |
+| 1. Comparing runs | Take tool calls out of the text of messages. Store a short signature of each: the tool, its arguments and its result in a normal form, and whether it failed. Then ask in SQL where two attempts at a task first differ, and which steps are common in failed attempts and rare in passed ones. | The comparison takes more than five seconds, or needs an operation that SQL cannot express well |
+| 2. Text search from S3 | Store word positions, use fewer and larger index files, and join nearby reads into fewer requests. | Phrase searches still take more than five seconds without a local copy |
+| 3. A readable view | Keep the words of a run apart from the format they were recorded in, so that a whole run or a part of it can be returned as plain text. Compare its length, its space and the time to produce it. | The view loses content, or is no faster to read than one made when asked |
+| 4. Live traces | Steps that arrive in pieces, deletions, and many users at once. | Small batches and merging cannot keep up, or look-ups stay above 50 ms |
 
 ## 6 Related Work
 
 Monitoring systems for software services keep traces in tables with one row per step, as ClickHouse and Grafana Tempo do [10, 11]. Our plain store follows the same pattern. Its file format descends from work on storing nested records by column [12]. The inverted index we add is the standard structure behind text search engines [5].
 
-Lance [6] redesigns the file format so that single rows can be read quickly, which fits its fast look-ups here. TrajectoryDB [1] argues that agent runs need a database of their own. Tools for observing AI applications, such as Langfuse, Arize Phoenix and LangSmith, record the same kind of data, but we know of no published measurements of what it costs them to store and search it.
+Lance [6] redesigns the file format so that single rows can be read quickly, which fits its fast look-ups here. TrajectoryDB [1] and SmithDB [13] argue that agent runs need a database of their own (Section 5.2). Tools for observing AI applications, such as Langfuse, Arize Phoenix and LangSmith, record the same kind of data, but we know of no published measurements of what it costs them to store and search it.
 
 ## 7 Conclusion
 
 We asked whether agent traces need a new database. Our measurements on 16.6 million runs support five conclusions.
 
-1. **A new engine is not needed for these questions.** Parquet files, DuckDB and standard indexes answer 581 of 587 queries within five seconds, all of them correctly, in less than 16 GB of memory.
+1. **A new engine is not needed to store and search finished traces.** Parquet files, DuckDB and standard indexes answer 581 of 587 queries within five seconds, all of them correctly, in less than 16 GB of memory.
 
 1. **The index matters more than the engine.** The same files and the same engine go from 28 slow queries to 6 once indexes are added. Between the two indexed systems, the kind of text index separates them on text search: whole words leave less text to check than three-letter sequences do. The engine does matter for a service with many users, where LanceDB answers about four times as many look-ups per second.
 
@@ -451,11 +513,11 @@ We asked whether agent traces need a new database. Our measurements on 16.6 mill
 
 1. **The open problem is the reader.** No single way of shortening a long trace keeps all the evidence, and a description of a failure rarely leads to the failed step. Adding search by meaning helps by only a few percentage points.
 
-The last conclusion points to the next step: building short views of a run that combine its outline, its tool errors and its last call, and testing whether a model answers questions about the run correctly from them.
+These conclusions concern finished traces on one machine. For a live service with many customers the case for a new kind of database is still open. The next step is to store each step in a form that can be compared, so that a query can show where a failed attempt left the path of one that passed.
 
 ## Appendix: All settings tried
 
-Table 19: Total seconds for the test queries with each setting. Text is the sum over the five text searches for the two indexed systems, and over the first two or three phrases for plain files. Other is the sum over the look-ups and counts. "Out of memory" means more than 10 GB inside DuckDB or more than 13 GB for the whole process.
+Table 22: Total seconds for the test queries with each setting. Text is the sum over the five text searches for the two indexed systems, and over the first two or three phrases for plain files. Other is the sum over the look-ups and counts. "Out of memory" means more than 10 GB inside DuckDB or more than 13 GB for the whole process.
 
 | System and place | Setting | Text | Other | Peak memory |
 | --- | --- | --- | --- | --- |
@@ -534,5 +596,11 @@ On a 1% sample we also compared ways of compressing LanceDB's texts. The stronge
 1. Grafana Labs. Tempo Parquet backend. grafana.com/docs/tempo.
 
 1. S. Melnik et al. Dremel: interactive analysis of web-scale datasets. Proc. VLDB Endowment 3(1), 2010.
+
+1. A. Gola. We built SmithDB, the data layer for agent observability. LangChain, May 2026. langchain.com/blog/introducing-smithdb. Architecture: docs.langchain.com/langsmith/self-host-smithdb-architecture.
+
+1. J. Niklaus. Harness Leaderboard, release 0.1.17. huggingface.co/spaces/harness-hub/harness-leaderboard, December 2026.
+
+1. G. Helton. atel: project-local agent telemetry, stored in SQLite. github.com/grahamhelton/atel, December 2026.
 
 Datasets, all but one of them on huggingface.co: AlienKevin/SWE-ZERO-12M-trajectories, agent-evals/hal_traces, Exgentic/traces-v2, PatronusAI/TRAIL, Kevin355/Who_and_When, microsoft/AgentRx, and 526 others. The project's file DATA_SOURCES.md lists each one with its version and licence.

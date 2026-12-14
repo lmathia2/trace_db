@@ -585,6 +585,13 @@ Hugging Face datasets tagged `format:agent-traces`.
 | [visv-Bro/repro-row-stochastic-dsm-traces](https://huggingface.co/datasets/visv-Bro/repro-row-stochastic-dsm-traces) | `1fab2521c767` | not stated | 1 | 1,694 |
 | [wakeupmh/repro-when-to-trust-the-cheap-check-traces](https://huggingface.co/datasets/wakeupmh/repro-when-to-trust-the-cheap-check-traces) | `65d4138611d7` | not stated | 1 | 1,216 |
 
+## Added later, in a store of its own
+
+The [Harness Leaderboard](https://huggingface.co/spaces/harness-hub/harness-leaderboard) (release 0.1.17, Apache-2.0;
+`trials.csv.gz` sha256 `431d348ce593…`) has 93,599 scored attempts at 195 tasks. 92,964 have a trace and 92,916 of those hold a
+model call (17,119,969 steps). They are in `data/stores/leaderboard` and, together with the runs above, in `data/stores/v4`;
+the counts in this document do not include them. Verdicts are only in `data/labels/outcomes-leaderboard.jsonl`.
+
 ## Downloaded, but no runs loaded (20)
 
 | Source | Reason |
