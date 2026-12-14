@@ -74,3 +74,15 @@ def test_refuses_another_release_and_paths_outside(tmp_path: Path, monkeypatch: 
     (root / "trials.csv.gz").write_bytes(b"other")
     with pytest.raises(ValueError, match="pinned"):
         lb.trials(root)
+
+
+def test_disagreement_by_pairing() -> None:
+    from trace_db.bench import attempts
+
+    def two(harness: str, model: str, *verdicts: str) -> list[dict[str, str]]:
+        return [{**ROW, "harness": harness, "model": model, "verdict": v, "calls": "4"} for v in verdicts]
+
+    rows = two("a", "m", "pass", "fail") + two("b", "m", "pass", "pass") + two("a", "n", "fail", "fail")
+    (m,) = attempts.disagreements(rows).values()
+    assert m.tolist() == [[1, 3], [2, 4], [2, 4]]  # b/m against a/n shares neither harness nor model
+    assert {k: len(v) for k, v in attempts.ratios(rows, "calls").items()} == {("b", "t"): 1}

@@ -632,6 +632,21 @@ def meaning_key() -> dict[str, str]:
     return out | dict(zip(names, values, strict=True))
 
 
+def attempts_key() -> dict[str, Any]:
+    """Numbers of section 4.7."""
+    a, load_p = load(RUNS / "final" / "attempts.json"), RUNS / "final" / "leaderboard-load.json"
+    d, calls = a["disagree"], a["failed_to_passed"]["calls"]
+    out = {f"a_{k}": a[k] for k in ("tasks", "harnesses", "models")}
+    out |= {"a_n": f"{a['attempts']:,}", "a_setups": f"{a['setups']:,}", "a_mixed": f"{a['mixed']:,}"}
+    for k, name in (("same", "same_setup"), ("harness", "other_harness"), ("model", "other_model")):
+        out |= {f"a_{k}": pct(d[name]), f"a_{k}_v": f"{100 * d[name]['value']:.0f}%"}
+    out |= {"a_calls": f"{100 * calls['value']:.0f}%", "a_more": f"{100 * calls['failed_larger']:.0f}%"}
+    if not load_p.exists():
+        return out | {k: todo("to come") for k in ("a_add", "a_gb", "a_check")}
+    x = load(load_p)
+    return out | {"a_add": f"{x['minutes']:.0f} minutes", "a_gb": gb(x["bytes"]), "a_check": x["check"]}
+
+
 new = {k: st.mean(x["new"] for x in daily if x["step"] == k) for k in ("day", "hour")}
 took = {k: st.mean(x["seconds"] for x in daily if x["step"] == k) for k in ("day", "hour")}
 per_run = (took["day"] - took["hour"]) / (new["day"] - new["hour"])
@@ -707,6 +722,7 @@ KEY: dict[str, Any] = {
     "f_chance": whole(inside["chance@10"]),
     **meaning_key(),
     **where_key(),
+    **attempts_key(),
     "t_classes": t_classes(),
     "t_groups": t_groups(),
     "t_context": t_context(),
