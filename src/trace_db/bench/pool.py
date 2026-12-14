@@ -36,6 +36,8 @@ POOL = paths.SHARED / "corpus" / "v3-pool"
 RAW_HF = paths.SHARED / "raw" / "hf"
 RAW_URL = paths.SHARED / "raw" / "url"
 RAW_LABELLED = paths.SHARED / "raw" / "labelled"
+RAW_BOARD = paths.SHARED / "raw" / "leaderboard"
+BOARD_POOL = paths.SHARED / "corpus" / "leaderboard-pool"  # a pool of its own: the v3 pool stays as published
 TASK_BYTES = 256 * 1024 * 1024
 TASK_FILES = 2000
 SPLIT_BYTES = 2 * TASK_BYTES  # larger one-trajectory-per-line files convert in parallel parts
@@ -48,6 +50,10 @@ def _sha(b: bytes) -> str:
 
 def plan(pool: Path = POOL, only: str | None = None) -> list[dict[str, Any]]:
     """Deterministic task list over all fetched repos (files sorted; batched per repo)."""
+    if pool == BOARD_POOL:
+        from trace_db.bench.sources import leaderboard
+
+        return leaderboard.tasks(RAW_BOARD)
     from trace_db.bench.sources.units import is_data, one_trajectory_per_line, split_lines
 
     tasks: list[dict[str, Any]] = []
@@ -158,11 +164,13 @@ def _write_blobs(pool: Path, blobs: dict[str, bytes]) -> None:
 
 
 def _root(task: dict[str, Any]) -> Path:
-    return {"url": RAW_URL, "labelled": RAW_LABELLED}.get(task.get("root", ""), RAW_HF) / str(task["dir"])
+    return {"url": RAW_URL, "labelled": RAW_LABELLED, "leaderboard": RAW_BOARD}.get(task.get("root", ""), RAW_HF) / str(
+        task["dir"]
+    )
 
 
 def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
-    from trace_db.bench.sources import agentrx, codetrace, exgentic, hal, labelled, sessions, tracelab
+    from trace_db.bench.sources import agentrx, codetrace, exgentic, hal, labelled, leaderboard, sessions, tracelab
     from trace_db.bench.sources import trajectories as tj
     from trace_db.bench.sources.units import Part, iter_units
 
@@ -178,6 +186,7 @@ def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
     part = Part(**task["part"]) if "part" in task else None
     special = "tracelab" if task.get("root") == "url" else SPECIAL.get(task["repo"])
     runs = codetrace.table(root, list(codetrace.META)) if task["repo"] == codetrace.REPO else {}
+    board = {r["trial_path"]: r for r in leaderboard.trials(root)} if task.get("root") == "leaderboard" else {}
     with open(shard_tmp, "wb") as out:
         for stored, orig, size in task["files"]:
             cov: Counter[str] = Counter()
@@ -189,6 +198,8 @@ def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
                     units = (("tracelab", i, u) for i, u in tracelab.iter_sessions(root / stored))
                 elif task["repo"] == agentrx.REPO:
                     units = (("agentrx", i, x) for i, x in enumerate(agentrx.rows(root / stored)))
+                elif board:
+                    units = [("leaderboard", 0, json.loads((root / stored).read_text()))]
                 elif runs:
                     units = codetrace.units(root, stored, runs)
                 else:
@@ -219,6 +230,10 @@ def run_task(task: dict[str, Any], pool: Path = POOL) -> dict[str, int]:
                                 cov["no_steps"] += 1
                                 continue
                             doc = maybe
+                            rt_ok = tj.otlp_to_unit(doc) == payload
+                            fmt, digest = "trajectory", _sha(text_bytes(tj._dumps(payload)))
+                        elif kind == "leaderboard":
+                            doc = leaderboard.to_otlp(payload, board[orig.removesuffix("trajectory.json")])
                             rt_ok = tj.otlp_to_unit(doc) == payload
                             fmt, digest = "trajectory", _sha(text_bytes(tj._dumps(payload)))
                         elif task.get("root") == "labelled" and orig.endswith(".parquet"):
