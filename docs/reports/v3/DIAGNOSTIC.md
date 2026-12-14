@@ -3,6 +3,13 @@
 The 587 queries say how fast a system is, not why, and they only ask what the tables can already answer. This test
 explains the times and looks for what cannot be asked. No model calls. Written before any of it is run, except the pilots.
 
+## Order
+1. **Packing** (`PACKING.md`): raw spans compressed together, or each message once. First, because it decides the layout of the
+   files on which the rest is tested.
+2. D1, tool calls as columns, and the comparison of runs in `NEXT.md`.
+3. D3 and D4, reads and text search from S3, on the layout that won.
+4. D2, the readable view. 5. D5, order on disk.
+
 ## Parts
 
 **D1. What is in a column.** Share of runs whose tool, arguments, result, error, time and role are columns, not text inside
@@ -17,14 +24,14 @@ in the view or on a list of fields left out on purpose, and the original must be
 
 **D3. Where the time goes.** For each query class: requests, bytes, rounds (requests that must wait for an earlier answer),
 bytes read per byte used, and time split into waiting, reading and computing. Delay varied (0, 10, 30, 100 ms): the slope
-shows the rounds.
+shows the rounds. Bandwidth limited to 1 and 10 Gbit/s; the simulator has no limit today, which favours reading more.
 
 **D4. One change at a time, on S3.** Same files otherwise, same answers required:
 1. word positions, so that texts need not be fetched to check a phrase;
 2. fewer, larger index files (1,242 now; 64; 8), so that a search asks fewer places;
 3. a small top-level word list, kept in memory, that says which shards hold a word at all;
 4. all footers in one file, read once;
-5. reads joined at 256 KB, 1 MB and 4 MB gaps;
+5. larger blocks of text, from `PACKING.md`, and reads joined at 256 KB, 1 MB and 4 MB gaps;
 6. a disk cache of 1, 5 and 20 GB, filled by a realistic order of queries.
 Each is reported with its extra space and its extra build time.
 
