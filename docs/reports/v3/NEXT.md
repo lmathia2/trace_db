@@ -5,7 +5,8 @@ efficient to compare runs and to find where things went wrong, **without a model
 
 Question: can ordinary tables show where a failed attempt left the path of one that passed, within five seconds?
 
-- **Data:** the 11,692 setups of the Harness Leaderboard (same harness, model, effort and task) that both passed and failed.
+- **Data:** the 11,596 setups of the Harness Leaderboard (same harness, model, effort and task) with traces of both a passed and a
+  failed attempt (11,692 by score alone).
   Verdicts stay in `data/labels/` and are joined in at query time, never stored with the runs.
 - **Representation to test:** one narrow row per action: run, position, tool, arguments in a normal form (paths, numbers and
   identifiers replaced), hash of that form, hash of the result, failed or not. Results and arguments stay in the text table.

@@ -642,9 +642,14 @@ def attempts_key() -> dict[str, Any]:
         out |= {f"a_{k}": pct(d[name]), f"a_{k}_v": f"{100 * d[name]['value']:.0f}%"}
     out |= {"a_calls": f"{100 * calls['value']:.0f}%", "a_more": f"{100 * calls['failed_larger']:.0f}%"}
     if not load_p.exists():
-        return out | {k: todo("to come") for k in ("a_add", "a_gb", "a_check")}
+        return out | {k: todo("to come") for k in ("a_add", "a_gb", "a_check", "a_traces")}
     x = load(load_p)
-    return out | {"a_add": f"{x['minutes']:.0f} minutes", "a_gb": gb(x["bytes"]), "a_check": x["check"]}
+    return out | {
+        "a_add": f"{x['minutes']:.0f} minutes",
+        "a_gb": gb(x["bytes"]),
+        "a_check": x["check"],
+        "a_traces": f"{x['traces']:,}",
+    }
 
 
 new = {k: st.mean(x["new"] for x in daily if x["step"] == k) for k in ("day", "hour")}
