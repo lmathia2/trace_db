@@ -29,6 +29,18 @@ def lines(p: Path) -> list[Any]:
     return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
 
 
+FINAL = RUNS / "final" / "20261214_tuned"  # every system with the settings chosen by tuning
+TUNED = (FINAL / "plaintext-3.json").exists()
+
+
+def final(name: str) -> Rows:
+    """One or more result files of the final runs, as one."""
+    out: Rows = {}
+    for f in sorted(FINAL.glob(name)):
+        out |= {x[0]: (x[3], x[4][-1] / 1e3) for x in load(f)}
+    return out
+
+
 def newest(kind: str) -> Any:
     return load(sorted((RUNS / kind).glob("*/scorecard.json"))[-1])
 
@@ -38,10 +50,10 @@ def seconds(name: str) -> Rows:
 
 
 def s3log(name: str) -> dict[str, tuple[bool, float, int, float]]:
-    """Query id -> (right, seconds, requests, GB read), from a log of queries on the simulated S3."""
+    """Query id -> (right, seconds, requests, GB read), from logs of queries on the simulated S3."""
     out = {}
-    if (Q / name).exists():
-        for line in (Q / name).read_text().splitlines():
+    for f in sorted([*Q.glob(name), *FINAL.glob(name)]):
+        for line in f.read_text().splitlines():
             m = re.match(r"(Q\d+-\d+) .*? ok=(\w+) s=\[([\d.]+)(?:, ([\d.]+))?\].*?req=\((\d+), ([\d.]+)", line)
             if m:
                 out[m[1]] = (m[2] == "True", float(m[4] or m[3]), int(m[5]), float(m[6]))
@@ -109,6 +121,9 @@ def repeat(s: str, n: int) -> Rows | None:
 
 
 RUN = {s: [x for x in (FIRST[s], repeat(s, 2), repeat(s, 3)) if x] for s in FIRST}
+if TUNED:
+    RUN = {s: [final(f"{s}*-{n}.json") for n in (1, 2, 3)] for s in FIRST}
+    assert all(len(x) == len(work) for v in RUN.values() for x in v)
 THREE = all(len(v) == 3 for v in RUN.values())
 if not THREE:  # never mix one, two and three runs in one table
     RUN = {s: v[:1] for s, v in RUN.items()}
@@ -214,6 +229,10 @@ far, direct, local = s3log("q587-lance-s3.log"), s3log("q587-s3-direct.log"), se
 near = s3log("q587-s3-index.log")
 direct |= s3log("q587-s3-direct-text.log")
 remote = {k: v for k, v in seconds("q587-s3-direct-all.json").items() if v[0]} | {k: v[:2] for k, v in direct.items()}
+if (FINAL / "s3-copy.json").exists():  # the last file of the final runs
+    far, direct, near = s3log("s3-lance-*.log"), s3log("s3-indexed-*.log"), s3log("s3-near.log")
+    local, remote = final("s3-copy.json"), {k: v[:2] for k, v in direct.items()}
+pfar = s3log("s3-plain*.log")
 whole_remote = len(remote) == len(work)
 whole_far = len(far) == len(work)
 s3fig = [
@@ -230,7 +249,7 @@ far_t = [v[1] for v in far.values()]
 
 # ---- updates, several users, failure search
 daily, la = lines(Q / "daily.jsonl"), lines(Q / "lance-appended.jsonl")
-serve = [x for x in lines(Q / "serve.jsonl") if "qps" in x]
+serve = [x for x in lines(FINAL / "serve.jsonl") or lines(Q / "serve.jsonl") if "qps" in x]
 pool = fail["results"]["pool"]["all"]
 inside = next(v for k, v in fail["results"].items() if k != "pool")["all"]
 
@@ -347,12 +366,15 @@ def best_tool(g: str) -> str:
     return f"{100 * max(ctx['coverage'][g][v]['32k']['tool_errors']['runs_complete']['value'] for v in VIEWS):.0f}%"
 
 
+WHERE = next((p / "where.json" for p in (FINAL, Q) if (p / "where.json").exists()), Q / "where.json")
+
+
 def t_where() -> str:
     """Time of each text search on the indexed store, split into index, reading and the rest."""
-    if not (Q / "where.json").exists():
+    if not WHERE.exists():
         return f'<tr><td colspan="8">{todo("to come")}</td></tr>'
     out = ""
-    for x in sorted(load(Q / "where.json"), key=lambda x: -x["total_s"]):
+    for x in sorted(load(WHERE), key=lambda x: -x["total_s"]):
         index, search = x.get("index_s", 0.0), x.get("search_s", 0.0)
         p = next(q["params"] for q in work if q["qid"] == x["qid"])
         text = p.get("phrase") or p.get("pattern") or f"{p.get('a')}, then {p.get('b')}"
@@ -435,9 +457,9 @@ def where_key() -> dict[str, str]:
     """Numbers the text about Table 7 quotes."""
     names = ["wh_read", "wh_index", "wh_rest", "wh_rare_c", "wh_idx_t", "wh_idx_i", "wh_idx_s"]
     names += ["wh_whole_q", "wh_whole"]
-    if not (Q / "where.json").exists():
+    if not WHERE.exists():
         return {n: todo("to come") for n in names}
-    rows = load(Q / "where.json")
+    rows = load(WHERE)
     total, index, search = (sum(x[k] for x in rows) for k in ("total_s", "index_s", "search_s"))
     rare = max((x for x in rows if x["matches"] < 10), key=lambda x: x["candidates"])
     slow = max((x for x in rows if x["total_s"] > 5), key=lambda x: x["index_s"] / x["total_s"])
@@ -447,6 +469,126 @@ def where_key() -> dict[str, str]:
     values += [f"{rare['candidates']:,}", text, f"{slow['index_s']:.1f}", f"{slow['total_s']:.1f}"]
     values += [" and ".join(x["qid"] for x in whole_), str(sum(x["whole_shards"] for x in whole_))]
     return dict(zip(names, values, strict=True))
+
+
+def pfar_key() -> dict[str, Any]:
+    if len(pfar) != len(work):
+        return {f"pfar_{k}": todo("to come") for k in ("right", "over", "median", "max")}
+    return {f"pfar_{k}": v for k, v in stats({k: v[:2] for k, v in pfar.items()}).items()}
+
+
+TUNING = RUNS / "tuning"
+TRIED = {x["name"]: x for x in lines(TUNING / "tune.jsonl")}
+# name in tune.jsonl -> what the reader sees; the first of a group is the starting point
+SETTINGS = {
+    "Plain Parquet, disk": {
+        "plain": "starting point (6 threads)",
+        "plain threads 8": "8 threads",
+        "plain threads 12, 12 GB": "12 threads, 12 GB for DuckDB",
+        "plain metadata cache": "keep file summaries in memory",
+        "plain metadata cache, no checks": "the same, and do not check files for changes",
+        "plain async 16": "16 threads for reading",
+        "plain threads 12": "12 threads, no text searches",
+        "plain threads 12, metadata cache": "12 threads, file summaries in memory, no text searches",
+    },
+    "Plain Parquet, S3": {
+        "plain s3": "starting point (6 threads)",
+        "plain s3 threads 32": "32 threads",
+        "plain s3 async 128": "128 threads for reading",
+        "plain s3 async 256": "256 threads for reading",
+        "plain s3 read ahead 64": "read further ahead",
+        "plain s3 spill cache": "let the file cache use the disk",
+        "plain s3 threads 32, metadata cache": "32 threads, file summaries in memory, no text searches",
+        "plain s3 threads 32, read ahead 64, metadata cache": "the same, and read further ahead",
+    },
+    "Indexed Parquet, disk": {
+        "indexed": "starting point (12 threads)",
+        "indexed threads 8": "8 threads",
+        "indexed threads 16": "16 threads (over the limit, for information)",
+        "indexed duckdb 8 GB": "8 GB for DuckDB instead of 5 GB",
+        "indexed metadata cache": "keep file summaries in memory",
+        "indexed no checks of files": "the same, and do not check files for changes",
+    },
+    "Indexed Parquet, S3": {
+        "indexed s3": "starting point (64 requests at once)",
+        "indexed s3 128 requests": "128 requests at once",
+        "indexed s3 async 256": "256 threads for reading",
+        "indexed s3 async 256, metadata cache": "the same, and keep file summaries in memory",
+    },
+    "LanceDB, disk": {
+        "ngram": "starting point (8 threads for reading)",
+        "ngram io 16": "16 threads for reading",
+        "ngram io 32": "32 threads for reading",
+        "ngram io 32, again": "32 threads for reading, repeated",
+        "ngram io 64": "64 threads for reading",
+        "ngram io 128": "128 threads for reading",
+        "ngram io 32, batch 128": "32 threads for reading, batches of 128 rows instead of 256",
+        "ngram io 32, batch 512": "32 threads for reading, batches of 512 rows",
+        "ngram batch 1024": "batches of 1,024 rows",
+        "ngram batch 8192": "batches of 8,192 rows (the default)",
+        "ngram cpu 12": "12 threads for computing in LanceDB",
+        "ngram buffer 1 GiB": "1 GB read buffer",
+        "ngram io 32, buffer 1 GiB": "32 threads for reading, 1 GB read buffer",
+        "ngram index cache 5 GB": "5 GB of index kept in memory",
+        "ngram duckdb 8 GB": "8 GB for DuckDB instead of 5 GB",
+        "words": "word index (six variants, all alike)",
+    },
+    "LanceDB, S3": {
+        "lance s3": "starting point (64 threads for reading)",
+        "lance s3 io 128": "128 threads for reading",
+        "lance s3 io 256": "256 threads for reading",
+        "lance s3 batch 1024": "batches of 1,024 rows",
+        "lance s3 io 128, batch 128": "128 threads for reading, batches of 128 rows",
+    },
+}
+
+
+def tried(name: str) -> tuple[float | None, float | None]:
+    """Seconds for the text searches and for the other queries; None if they failed or were left out."""
+    q = TRIED[name]["q"]
+    text = [x[0][-1] for k, x in q.items() if k[0] == "T"]
+    other = [x[0][-1] for k, x in q.items() if k[0] != "T"]
+    return tuple(sum(v) if v and None not in v else None for v in (text, other))  # type: ignore[return-value]
+
+
+def t_tuning() -> str:
+    out = ""
+    for group, names in SETTINGS.items():
+        for i, (name, label) in enumerate(names.items()):
+            text, other = tried(name)
+            skipped = "no text searches" in label or "the same, and read" in label
+            out += f'<tr><td>{"" if i else group}</td><td class="l">{label}</td>'
+            out += f"<td>{f'{text:.0f} s' if text else 'left out' if skipped else 'out of memory'}</td>"
+            out += f"<td>{f'{other:.1f} s' if other else '–'}</td><td>{TRIED[name]['peak_gb']:.1f} GB</td></tr>"
+    return out
+
+
+def t_chosen() -> str:
+    """The chosen settings; text searches and other queries may come from different tests."""
+    rows = [
+        ("Plain Parquet", "disk", "file summaries kept in memory; 12 threads, 6 for text searches",
+         ("plain", "plain metadata cache"), ("plain threads 12", "plain threads 12, metadata cache")),
+        ("", "S3", "the same, with 32 threads, 6 for text searches",
+         ("plain s3", "plain s3"), ("plain s3", "plain s3 threads 32, metadata cache")),
+        ("Indexed Parquet", "disk", "file summaries kept in memory",
+         ("indexed", "indexed metadata cache"), ("indexed", "indexed metadata cache")),
+        ("", "S3", "256 threads for reading", ("indexed s3", "indexed s3 async 256"),
+         ("indexed s3", "indexed s3 async 256")),
+        ("LanceDB", "disk", "32 threads for reading", ("ngram", "ngram io 32"), ("ngram", "ngram io 32")),
+        ("", "S3", "starting point kept", ("lance s3", "lance s3"), ("lance s3", "lance s3")),
+    ]  # fmt: skip
+
+    def change(pair: tuple[str, str], k: int) -> str:
+        a, b = (tried(n)[k] for n in pair)
+        assert a and b
+        n = round(100 * (b / a - 1))
+        return "–" if pair[0] == pair[1] else f"{'−' if n < 0 else '+' if n else ''}{abs(n)}%"
+
+    return "".join(
+        f'<tr><td>{a}</td><td class="l">{b}</td><td class="l">{c}</td><td>{change(t, 0)}</td>'
+        f"<td>{change(o, 1)}</td></tr>"
+        for a, b, c, t, o in rows
+    )
 
 
 def whole(x: Any) -> str:
@@ -541,6 +683,10 @@ KEY: dict[str, Any] = {
     "far_max": sec(max(far_t)) if whole_far else todo("to come"),
     "far_max_so_far": sec(max(far_t)) if far else todo("to come"),
     "far_lo": f"{min((x['lance'] for x in s3fig if x['lance']), default=0):.0f}",
+    **pfar_key(),
+    "t_chosen": t_chosen(),
+    "t_tuning": t_tuning(),
+    "n_words": f"{load(TUNING / 'vocab.json')['words'] / 1e6:.0f} million",
     "f_n": pool["questions"],
     "f_steps": f"{fail['steps_ranked'] / 1e6:.0f} million",
     "f_pool": found(pool),
@@ -589,8 +735,9 @@ for s in E2:
     KEY[f"{s}_median_r"] = over_runs(s, st.median, sec)
     KEY[f"{s}_max_r"] = over_runs(s, max, sec)
     KEY[f"{s}_total_r"] = over_runs(s, sum, lambda v: f"{v / 60:.1f} min")
-for s, name in (("upd", "39"), ("merged", "merged"), ("lupd", "lance39"), ("copy", "s3-all")):
+for s, name in (("upd", "39"), ("merged", "merged"), ("lupd", "lance39")):
     KEY |= {f"{s}_{k}": v for k, v in stats(seconds(f"q587-{name}.json")).items()}
+KEY |= {f"copy_{k}": v for k, v in stats(local).items()}
 EXAMPLE = ctx["example"]["steps"]
 DATA = {
     "classes": classes,

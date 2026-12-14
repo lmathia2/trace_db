@@ -35,3 +35,17 @@ LanceDB's text compression and layout, on the 1% store: the strongest compressio
 times the writing time, and no layout changed reading by 5% or more except leaving out zstd, which adds 30% to the size.
 
 Lance's index builds (n-gram) stopped making progress twice on the same piece; with a time limit and another try they finished.
+
+## Outcome
+
+Change to rule 4, made after the sweep and applied to every system: text searches and the other queries are judged
+separately, because text searches make up nearly all of the total time and hide gains on look-ups. A setting is kept
+if one of the two gets at least 5% faster and the other does not get slower.
+
+| System | Disk | S3 |
+|---|---|---|
+| Plain Parquet | metadata cache; 12 threads, 6 for text searches | metadata cache; 32 threads, 6 for text searches |
+| Indexed Parquet | metadata cache | 256 asynchronous threads |
+| LanceDB | LANCE_IO_THREADS=32 | defaults kept |
+
+All results: `runs/v3-full/tuning/tune.jsonl`; the report's appendix lists them.
