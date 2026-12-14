@@ -76,9 +76,9 @@ def fetch(root: Path) -> dict[str, Any]:
                 raise RuntimeError(f"{f.path}: {dest.stat().st_size} bytes instead of {f.size}")
         with listing.open("a") as out:
             for path, r in part.items():
-                got = infos.get(path)
-                out.write(json.dumps({"path": r["trial_path"], "bytes": got.size if got else None,
-                                      "xet": got.xet_hash if got else None}) + "\n")  # fmt: skip
+                info = infos.get(path)
+                out.write(json.dumps({"path": r["trial_path"], "bytes": info.size if info else None,
+                                      "xet": info.xet_hash if info else None}) + "\n")  # fmt: skip
             out.flush()
             os.fsync(out.fileno())
         print(f"{at + len(part):,} of {len(todo):,}", flush=True)
