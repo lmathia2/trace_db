@@ -10,7 +10,7 @@ each message once, in space and in speed. Our report says the opposite works wel
 | Claim | Their evidence | What is missing |
 |---|---|---|
 | Far smaller than storing messages once | coding agents 2,941 MB -> 13.5 MB packed, 279.8 MB with messages once in ClickHouse; production agents 1,499 -> 17.0, 68.2; plain application traces 2.19 MB -> 0.115, 0.246 | **The decisive comparison.** With 88.2% and 92.4% reuse, storing messages once leaves about 347 and 114 MB. Their prototype then shrinks that only 1.2 and 1.7 times; our distinct text shrinks 4.6 times. Their test changes two things at once: what is stored, and how many bytes are compressed together |
-| Holds in production | better for all six customer groups (2 to 48 times the old ratio); one customer's median file 50.6 -> 35.8 GiB (29% smaller) | The comparison is with their older codec, not with messages once |
+| Holds in production | better for all six customer groups (4 to 48 times the old ratio); one customer's median file 50.6 -> 35.8 GiB (29% smaller) | The comparison is with their older codec, not with messages once |
 | Opening is faster | whole trace P50 200 -> 167 ms, P95 292 -> 278, half the reads; one span P50 215 -> 199 ms | One span at P99 is slower (491 -> 535 ms). No decompression cost, write time or memory |
 | Richer queries | an example: find every span that contains an error, also when it was sent again | No measurement, and no size of the search index |
 | Messages once loses what a model was sent | the example of two subagents, one compacting and one rewinding | True of one flat list. Not true of references: ours keep the exact list of messages per call |
