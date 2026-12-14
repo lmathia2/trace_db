@@ -431,6 +431,34 @@ def found(x: dict[str, Any]) -> str:
     return pct({"value": v.get("mean", v.get("value")), "lo": v["lo"], "hi": v["hi"]})
 
 
+def whole(x: Any) -> str:
+    return f"{100 * (x if isinstance(x, float) else x['recall@10'].get('mean', x['recall@10'].get('value'))):.0f}%"
+
+
+def meaning_key() -> dict[str, str]:
+    """Numbers the text of section 4.6 quotes."""
+    everywhere = fail["results"]["pool"]
+    out = {
+        "fw_quote": whole(everywhere["Kevin355/Who_and_When · quote"]),
+        "fw_desc": whole(everywhere["Kevin355/Who_and_When · described"]),
+        "ft_quote": whole(everywhere["PatronusAI/TRAIL · quote"]),
+    }
+    names = ["m_sample", "m_w_run", "m_b_run", "m_w_sam", "m_b_sam", "m_wn_sam", "mw_vague_m", "mw_vague_w"]
+    names += ["mt_quote_w", "mt_quote_wn", "mt_quote_m", "m_w_above", "m_b_above"]
+    if not MEANING:
+        return out | {n: todo("to come") for n in names}
+    card = load(MEANING[-1])
+    res = card["results"]
+    words, both, new = (res[k] for k in ("words · full", "words+gemma2 · full", "words · new"))
+    vague, quote = "Kevin355/Who_and_When · vague", "PatronusAI/TRAIL · quote"
+    values = [f"{card['candidates']['sample']:,}", whole(words["all"]["run"]), whole(both["all"]["run"])]
+    values += [whole(words["all"]["sample"]), whole(both["all"]["sample"]), whole(new["all"]["sample"])]
+    values += [whole(r[vague]["sample"]) for r in (res["gemma2 · full"], words)]
+    values += [whole(r[quote]["sample"]) for r in (words, new, res["gemma2 · full"])]
+    values += [f"{round(r['all']['median_pool_above'], -3):,.0f}" for r in (words, both)]
+    return out | dict(zip(names, values, strict=True))
+
+
 new = {k: st.mean(x["new"] for x in daily if x["step"] == k) for k in ("day", "hour")}
 took = {k: st.mean(x["seconds"] for x in daily if x["step"] == k) for k in ("day", "hour")}
 per_run = (took["day"] - took["hour"]) / (new["day"] - new["hour"])
@@ -499,6 +527,8 @@ KEY: dict[str, Any] = {
     "f_steps": f"{fail['steps_ranked'] / 1e6:.0f} million",
     "f_pool": found(pool),
     "f_in": found(inside),
+    "f_chance": whole(inside["chance@10"]),
+    **meaning_key(),
     "t_classes": t_classes(),
     "t_groups": t_groups(),
     "t_context": t_context(),
