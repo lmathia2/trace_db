@@ -1,22 +1,23 @@
-# Next experiment: can a model read a run?
+# Next experiment: comparing runs in the store
 
-Question: given a passed and a failed attempt of the same setup, with the result removed, can a model tell which passed?
+Scope, set by the project owner on 2026-12-14: database, storage and retrieval. The representation should make it
+efficient to compare runs and to find where things went wrong, **without a model call**.
 
-- **Pairs:** one passed and one failed attempt per setup, from the 11,692 setups of the Harness Leaderboard that have both.
-  Sample by task (195 tasks), a few hundred pairs, fixed seed. Intervals over tasks. Verdicts stay in `data/labels/`.
-- **Ways of reading, same token budget (32,000 for both attempts together, tool calls and their answers included):**
-  1. plain cut: the start, or the end;
-  2. short view: outline, tool errors, last call;
-  3. look-up commands, after the interface of atel (github.com/grahamhelton/atel, commit 33cec48): `actions` lists the
-     actions of a run with previews of 160 characters, `action` opens one with its output up to 8 KB, `search` looks in
-     the inputs, and as a variant also in the outputs, which atel does not search.
-- **Our store answers the commands.** atel itself is not run on these traces: it turns only the event types of Pi, omp and
-  Codex into actions, so runs of the other harnesses would show up as raw events.
-- **Measured:** share of pairs answered correctly (chance is 50%), tokens used, and which steps were opened.
-- **Controls:** the order of the two attempts is random; a baseline that always picks the attempt with more calls;
-  traces are checked for text that gives the verdict away (test results, mentions of the grader).
-- **Expectation, fixed before any run:** commands > short view > cut, with the commands ahead mostly on long runs.
-- **To decide:** which model reads. A local one keeps trace text on this machine; a hosted one does not.
+Question: can ordinary tables show where a failed attempt left the path of one that passed, within five seconds?
 
-Second, smaller: at what size does a project's SQLite file stop being enough? Load 100, 1,000 and 10,000 runs into
-SQLite without a text index, with SQLite's own text index, and into the indexed store; same phrase searches and look-ups.
+- **Data:** the 11,692 setups of the Harness Leaderboard (same harness, model, effort and task) that both passed and failed.
+  Verdicts stay in `data/labels/` and are joined in at query time, never stored with the runs.
+- **Representation to test:** one narrow row per action: run, position, tool, arguments in a normal form (paths, numbers and
+  identifiers replaced), hash of that form, hash of the result, failed or not. Results and arguments stay in the text table.
+- **Queries:** (a) the first action at which two attempts differ; (b) the actions that are frequent in failed attempts of a
+  task and rare in passed ones; (c) repeated identical actions within a run; (d) the last failed action and what followed.
+- **Compared with:** the same questions on the present tables, where the action has to be parsed from the stored record.
+- **Measured:** time, bytes read, extra space; answers checked against a separate program.
+- **Do the answers help?** Without a model: how often a feature such as "repeats a failed command" separates failed from
+  passed attempts within a setup, with intervals over tasks. On TRAIL, Who&When and AgentRx: how often a query's suspect
+  step is the one a person marked, against picking a step at random.
+- **Expectation, fixed before any run:** (a) to (d) under a second per pair or task; a few percent more space. Exact first
+  differences come too early to be useful, because agents rarely repeat a command word for word; the normal form helps.
+
+Then: phrase search straight from S3 (word positions, fewer and larger reads); live traces (steps in pieces, deletions,
+many users).

@@ -52,7 +52,7 @@ article>section>ol:not(.ref){padding-left:26px;margin:0 0 12px}ol li{margin-bott
 <li>How much space do traces take, and what do indexes add? (Section 4.1)</li>
 <li>Which questions can be answered within seconds, and what limits the others? (Section 4.2)</li>
 <li>Do the answers hold when files are on remote storage, when new data arrives every day, and when several people search at once? (Sections 4.3 and 4.4)</li>
-<li>Can a model make use of what is stored, and what could it learn from comparing runs? (Sections 4.5 to 4.7)</li>
+<li>Can a model make use of what is stored, and what do repeated attempts show? (Sections 4.5 to 4.7)</li>
 </ol>
 <figure>
 <div class="two">
@@ -222,8 +222,8 @@ article>section>ol:not(.ref){padding-left:26px;margin:0 0 12px}ol li{margin-bott
 <tr><td>Harness</td><td class="l">Model</td><td>{{a_model}}</td></tr>
 </tbody></table></div>
 <p>Chance explains most of what looks like a difference between harnesses. Two attempts with the same setup disagree {{a_same_v}} of the time, and changing the harness raises this only to {{a_harness_v}}. Changing the model raises it to {{a_model_v}}. Comparing one run of each agent therefore says little. Of the {{a_setups}} setups, {{a_mixed}} both passed and failed.</p>
-<p>The size of a run does not give the answer away. Within a setup, failed attempts make {{a_calls}} as many model calls as passed ones at the median, and in {{a_more}} of setups the failed attempts are the longer ones. Whoever wants to know why an attempt failed, person or model, has to read what happened.</p>
-<p><em>Finding.</em> Agents should be compared over repeated attempts. Setups that both pass and fail are also a fair test for a model that reads traces: the task, the agent and the length are nearly the same, and only the events differ.</p>
+<p>The size of a run does not give the answer away. Within a setup, failed attempts make {{a_calls}} as many model calls as passed ones at the median, and in {{a_more}} of setups the failed attempts are the longer ones. To find out why an attempt failed, its steps have to be compared with those of one that passed.</p>
+<p><em>Finding.</em> Agents should be compared over repeated attempts. Setups that both pass and fail are also the right test for a store that should show where a run went wrong: the task, the agent and the length are nearly the same, and only the events differ.</p>
 </section>
 
 <section>
@@ -249,18 +249,17 @@ article>section>ol:not(.ref){padding-left:26px;margin:0 0 12px}ol li{margin-bott
 <tr><td>Questions a model must judge</td><td class="l">TrajectoryDB</td><td class="l">Not tested; search by meaning helped little (Section 4.6)</td></tr>
 <tr><td>Which evidence supports a judgement</td><td class="l">TrajectoryDB</td><td class="l">Not tested</td></tr>
 </tbody></table></div>
-<p><em>Some tools go the other way.</em> Atel [15] records the sessions of coding agents in one SQLite file per project, without a text index. It is made for the history of one project and we have not measured it. What interests us is its reading interface: a model first gets a list of actions with short previews, then opens single actions with a limit on their length. That is a third way to read a long run, next to cutting and summarising it, and we plan to test it (Section 5.4).</p>
+<p><em>Some tools go the other way.</em> Atel [15] records the sessions of coding agents in one SQLite file per project, without a text index. It pairs the start and the result of every tool call into one action, so that a failed attempt can be set beside the one that worked. It is made for the history of one project and we have not measured it, but comparing actions rather than raw text is the idea behind our first next step (Section 5.4).</p>
 <p><em>Why indexing was enough here.</em> Three properties of our setting make the problem easier. A finished trace never changes, so the hardest work of a database, coordinating changes, largely disappears. The repetition in traces is regular enough to remove in the data model, before any engine sees it. And the one slow question, text search, has had a standard answer for decades. The result should hold for finished traces on one machine. It may not hold for a live service with many customers, and our data cannot show that it does.</p>
 <h3>5.3 Limitations</h3>
 <p>We compare three systems that we set up ourselves and no existing trace product, so we cannot say how any of them would do against Grafana Tempo or Langfuse. We tuned all three by the same rules, but we designed the indexed store ourselves and know it best, and a LanceDB expert might still improve on our setup. The queries are ours rather than taken from the logs of real users, and the indexed store was tuned with them, so its results on new questions may be worse. We chose the five-second target knowing how plain files perform.</p>
 <p>All times come from one fast laptop with recently used data in memory. The S3 delay is an assumed 30 ms per request, without limits on bandwidth. We have not tested what happens when a machine fails during an update, how to delete a person's data, or how to limit who may see which runs. A real service needs all three.</p>
 <h3>5.4 Next steps</h3>
-<p>Each step below tests a part of the claim that this paper leaves open. The first matters most, because it concerns the reader and not the store.</p>
-<div class="scroll"><table><caption>Table 21: Next steps, in order.</caption><thead><tr><th>Step</th><th class="l">Test</th><th class="l">What would change our mind</th></tr></thead><tbody>
-<tr><td>1. Short views of a run</td><td class="l">Give a model a passed and a failed attempt of the same setup, with the result removed, and ask which one passed. Compare three ways of reading with the same number of tokens: a short view, a plain cut, and look-up commands with which the model lists the actions of a run and opens the ones it wants.</td><td class="l">The short view (outline, tool errors, last call) and the commands are no better than the cut</td></tr>
-<tr><td>2. Questions a model must judge</td><td class="l">Store a model's judgements next to the steps they rest on, and update only what new data affects.</td><td class="l">Ordinary tables cannot keep judgements and evidence in step at a reasonable cost</td></tr>
-<tr><td>3. Text search from S3</td><td class="l">Store word positions, and join nearby reads into fewer requests.</td><td class="l">Phrase searches still take more than five seconds without a local copy</td></tr>
-<tr><td>4. Live traces</td><td class="l">Steps that arrive in pieces, deletions, and many users at once.</td><td class="l">Small batches and merging cannot keep up, or look-ups stay above 50 ms</td></tr>
+<p>Each step tests a part of the claim that this paper leaves open. All of them concern storage and retrieval, and none needs a model.</p>
+<div class="scroll"><table><caption>Table 21: Next steps, in order.</caption><thead><tr><th>Step</th><th class="l">Test</th><th class="l">What would count against our claim</th></tr></thead><tbody>
+<tr><td>1. Comparing runs</td><td class="l">Store a short signature of every step: the tool, its arguments and its result in a normal form, and whether it failed. Then ask in SQL where two attempts at a task first differ, and which steps are common in failed attempts and rare in passed ones.</td><td class="l">The comparison takes more than five seconds, or needs an operation that SQL cannot express well</td></tr>
+<tr><td>2. Text search from S3</td><td class="l">Store word positions, and join nearby reads into fewer requests.</td><td class="l">Phrase searches still take more than five seconds without a local copy</td></tr>
+<tr><td>3. Live traces</td><td class="l">Steps that arrive in pieces, deletions, and many users at once.</td><td class="l">Small batches and merging cannot keep up, or look-ups stay above 50 ms</td></tr>
 </tbody></table></div>
 </section>
 
@@ -280,7 +279,7 @@ article>section>ol:not(.ref){padding-left:26px;margin:0 0 12px}ol li{margin-bott
 <li><b>Remote storage and daily updates do not change the picture, with one condition.</b> Text search needs a local copy, because tens of thousands of small requests are slow at any realistic delay. New data can be added every hour with a short merge each night.</li>
 <li><b>The open problem is the reader.</b> No single way of shortening a long trace keeps all the evidence, and a description of a failure rarely leads to the failed step. Adding search by meaning helps by only a few percentage points.</li>
 </ol>
-<p>These conclusions concern finished traces on one machine. For a live service with many customers, and for questions that a model has to judge, the case for a new kind of database is still open. The next step is to build short views of a run from its outline, its tool errors and its last call, and to test whether a model can tell from them which of two attempts passed.</p>
+<p>These conclusions concern finished traces on one machine. For a live service with many customers the case for a new kind of database is still open. The next step is to store each step in a form that can be compared, so that a query can show where a failed attempt left the path of one that passed.</p>
 </section>
 
 <section>
