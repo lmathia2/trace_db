@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -31,7 +32,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import zstandard
 
-from trace_db.bench import guarded, paths
+from trace_db.bench import guarded, paths, s3local
 from trace_db.bench.adapters import parquet_spans as b1
 from trace_db.bench.adapters import pool_search
 from trace_db.bench.adapters.base import Mode
@@ -520,6 +521,23 @@ class PoolConn(b1.DuckConn):
             self.answer = data
             return {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)} if rows else None
         return [list(r) for r in self._sql(c, p)]
+
+
+class S3PoolConn(PoolConn):
+    """The same files, read from the simulated S3. ``names`` are the paths of the step files below ``root``."""
+
+    def __init__(self, root: str, names: list[str], mode: Mode, threads: int, memory_gb: float, port: int):
+        import duckdb
+
+        self.mode, self.fs, self.answer = mode, None, None
+        self.con = duckdb.connect(config={"threads": threads, "memory_limit": f"{memory_gb}GB", **s3local.DUCK})
+        s3local.prepare(self.con, port)
+        self.con.execute("SET preserve_insertion_order = false")
+        self.con.execute("SET enable_progress_bar = false")
+        self.con.execute(f"SET temp_directory = '{Path(tempfile.gettempdir()) / f'trace_db.{os.getpid()}.tmp'}'")
+        files = ", ".join(f"'{root}/{n}'" for n in names)
+        self.con.execute(f"CREATE VIEW spans AS SELECT * FROM read_parquet([{files}])")
+        self.con.execute(f"CREATE VIEW traces AS SELECT * FROM read_parquet('{root}/traces.parquet')")
 
 
 class ParquetPool(b1.ParquetSpans):

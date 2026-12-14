@@ -251,6 +251,20 @@ Expected answers come from plain Python over the pool, never from the store.
   workload is kept in the run directory as `queries.json`. All 587 queries were checked again after that addition,
   but not yet after AgentRx was added.
 
+#### Three systems compared (`trace-bench run-tuned`)
+
+Plain Parquet, the indexed Parquet store and LanceDB on the same 587 queries (`bench/tuned.py`). Each runs with the
+settings that tuning chose; the rules, what was tried and what was withdrawn are in `docs/reports/v3/TUNING.md`.
+
+- Stores: `bench/indexed_build.py` builds the indexed store from the span table, `bench/lance_build.py` builds the Lance
+  tables from the indexed store, and `bench/indexed_update.py` adds, publishes and merges batches.
+- Every query runs twice in a row on one connection and the second time counts. Every answer is checked.
+- The whole process may use 14.4 GB. A query or a group of queries that goes over the limit is reported as failed.
+- `--users` runs 1, 4 and 8 users at once. `--s3` reads from the simulated S3 (`bench/s3local.py`), which has to be
+  running: `python -m trace_db.bench.s3local serve DIR --delay-ms 30`. It needs no internet and uses its own credentials.
+- The numbers of the report come from `runs/v3-full/final/20261214_tuned`, made by the scripts this module was written
+  from. `docs/reports/v3/build.py` builds the report from those files.
+
 #### Failure search (`trace-bench failure-search`)
 
 Question: a person's description of a failure. Answer: the step they marked. 832 distinct descriptions from TRAIL and

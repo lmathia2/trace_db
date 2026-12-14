@@ -108,6 +108,11 @@ def main(argv: list[str] | None = None) -> None:
                       ("pool-serving", "full store: concurrent queries, and appends to a clone")):  # fmt: skip
         px = sub.add_parser(cmd, help=text)
         px.add_argument("--max-gb", type=float, default=14.0, help="hard memory limit for all processes")
+    tu = sub.add_parser("run-tuned", help="the final comparison: every system with the settings chosen by tuning")
+    tu.add_argument("system", choices=["plain", "indexed", "lance"])
+    tu.add_argument("--users", action="store_true", help="several users at once instead of every query in turn")
+    tu.add_argument("--s3", action="store_true", help="read from the simulated S3, which must be running")
+    tu.add_argument("--cache", help="indexed store on S3: local copy of some of its files")
     pb = sub.add_parser("build-layout", help="the whole store in another Parquet layout (checked, resumable)")
     pb.add_argument("layout", help="row group MiB, page index 0/1, bloom filters 0/1, e.g. 128,0,1")
     pb.add_argument("--max-gb", type=float, default=14.0)
@@ -225,6 +230,15 @@ def main(argv: list[str] | None = None) -> None:
         from trace_db.bench import failure_search
 
         print(failure_search.run(workers=args.workers, max_gb=args.max_gb))
+    elif args.cmd == "run-tuned":
+        from pathlib import Path
+
+        from trace_db.bench import tuned
+
+        if args.users:
+            print(tuned.users(args.system))
+        else:
+            print(tuned.queries(args.system, s3=args.s3, cache=Path(args.cache) if args.cache else None))
     elif args.cmd == "pool-storage":
         from trace_db.bench import pool_storage
 
