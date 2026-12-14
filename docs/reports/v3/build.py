@@ -234,7 +234,8 @@ if (FINAL / "s3b-near.json").exists():
     far, direct, near = s3log("s3-lance-*.log"), s3log("s3b-indexed-*.log"), s3log("s3b-near.log")
     local, remote = final("s3b-copy.json"), {k: v[:2] for k, v in direct.items()}
 # the classes in which a query ran out of memory were repeated with fewer threads
-pfar = s3log("s3-plain*.log") | s3log("s3b-plain-Q13.log") | s3log("s3b-plaintext.log") | s3log("s3b-plaintext3.log")
+phrase_disk = [x for n in (1, 2, 3) for k, (_, x) in final(f"plaintext-{n}.json").items() if k in PHRASES]
+pfar = s3log("s3-plain*.log") | s3log("s3b-plain-Q13.log") | s3log("s3b-plaintext.log")
 whole_remote = len(remote) == len(work)
 whole_far = len(far) == len(work)
 s3fig = [
@@ -581,7 +582,7 @@ def t_chosen() -> str:
     rows = [
         ("Plain Parquet", "disk", "file summaries kept in memory; 12 threads, 6 for text searches",
          ("plain", "plain metadata cache"), ("plain threads 12", "plain threads 12, metadata cache")),
-        ("", "S3", "the same, with 32 threads, 6 for text searches",
+        ("", "S3", "the same, with 32 threads, 4 for text searches and 6 for Q13",
          ("plain s3", "plain s3"), ("plain s3", "plain s3 threads 32, metadata cache")),
         ("Indexed Parquet", "disk", "file summaries kept in memory",
          ("indexed", "indexed metadata cache"), ("indexed", "indexed metadata cache")),
@@ -736,6 +737,12 @@ KEY: dict[str, Any] = {
     "hour_runs": f"{new['hour']:,.0f}",
     "per_run_ms": f"{1000 * per_run:.1f}",
     "fixed_s": f"{took['hour'] - per_run * new['hour']:.0f}",
+    "pq_gb": f"{st.median(pfar[k][3] for k in PHRASES):.0f} GB",
+    "pq_req": f"{round(st.median(pfar[k][2] for k in PHRASES), -3):,.0f}",
+    "pq_lo": f"{min(pfar[k][1] for k in PHRASES):.0f}",
+    "pq_hi": f"{max(pfar[k][1] for k in PHRASES):.0f}",
+    "pd_lo": f"{min(phrase_disk):.0f}",
+    "pd_hi": f"{max(phrase_disk):.0f}",
     "parallel": f"{st.median(direct[q][2] * 0.03 / direct[q][1] for q in PHRASES):.0f}",
     "runs_note": "The middle of three runs; brackets give the lowest and highest."
     if THREE

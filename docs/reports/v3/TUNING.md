@@ -44,14 +44,16 @@ if one of the two gets at least 5% faster and the other does not get slower.
 
 | System | Disk | S3 |
 |---|---|---|
-| Plain Parquet | metadata cache; 12 threads, 6 for text searches | metadata cache; 32 threads, 6 for text searches |
+| Plain Parquet | metadata cache; 12 threads, 6 for text searches | metadata cache; 32 threads, 4 for text searches, 6 for Q13 |
 | Indexed Parquet | metadata cache | starting settings |
 | LanceDB | LANCE_IO_THREADS=32 | defaults kept |
 
-Withdrawn after the final runs, because a setting must stay within the memory limit:
+Withdrawn or lowered after the final runs, because a setting must stay within the memory limit:
 
 - Indexed Parquet on S3, 256 asynchronous threads: 6% faster on the test queries, but a measured phrase search went over
   the limit (13.4 GB). All its S3 runs were repeated with the starting settings.
+- Plain Parquet on S3, 32 threads for Q13 and 6 for text searches: Q13-002, Q4-001 and Q16-001 ran out of memory.
+  Q13 was repeated with 6 threads and the text classes with 4, and all 587 answers were then right.
 - LanceDB on disk, `LANCE_IO_THREADS=32`: over the limit with eight users who mix look-ups and text searches. It stays
   the setting for one user; that one case is reported with the defaults.
 
