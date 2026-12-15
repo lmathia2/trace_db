@@ -209,6 +209,19 @@ class UnnestedConn(IndexedConn):
             f"SELECT trace_id, shard + {n} AS shard, run, rec, strs FROM read_parquet('{d}/runloc.parquet')"
             for d, n in zip(dirs, self.base, strict=False)))  # fmt: skip
         self.has_runloc = True
+        self._dirs = dirs
+
+    _locator: runloc.Locator | None = None
+
+    def _locator_table(self) -> runloc.Locator:
+        """The look-up of every batch in memory, loaded the first time a run is opened."""
+        if self._locator is None:
+            sql = " UNION ALL ".join(
+                f"SELECT unhex(trace_id) AS k, shard + {n} AS shard, run, rec, strs "
+                f"FROM read_parquet('{d}/runloc.parquet')"
+                for d, n in zip(self._dirs, self.base, strict=False))  # fmt: skip
+            self._locator = runloc.Locator(self.con.cursor().sql(sql).to_arrow_table())
+        return self._locator
 
     def close(self) -> None:
         for p in (self.hint_pool, self.read_pool, self._cpu):
@@ -484,11 +497,31 @@ class UnnestedConn(IndexedConn):
 
     @staticmethod
     def _assemble(records: pa.Table, strings: pa.Table) -> pa.Table:
-        """(text, t): every record put together from its strings."""
-        parts = records.column("parts").to_pylist()
-        at = dict(zip(strings.column("text").to_pylist(), strings.column("t").to_pylist(), strict=True))
-        texts = [at[p[1]] if p[0] < 0 else join(at[p[0]], [at[x] for x in p[1:]]) for p in parts]
-        return pa.table({"text": records.column("text"), "t": pa.array(texts, pa.large_string())})
+        """(text, t): every record put together from its strings. A record that is one string is taken from the
+        string column as it is; only the others (a shape and its strings) are joined one by one."""
+        parts = records.column("parts").combine_chunks()
+        off, flat = parts.offsets.to_numpy(), parts.values.to_numpy()
+        ids = strings.column("text").to_numpy()
+        if len(ids) > 1 and (np.diff(ids) < 0).any():
+            order = np.argsort(ids, kind="stable")
+            strings, ids = strings.take(pa.array(order)), ids[order]
+        t = strings.column("t").combine_chunks()
+
+        def where(wanted: np.ndarray) -> np.ndarray:
+            at = np.searchsorted(ids, wanted)
+            if len(wanted) and (len(ids) == 0 or not (ids[np.minimum(at, len(ids) - 1)] == wanted).all()):
+                raise KeyError("a string of a record is missing")
+            return at
+
+        head = flat[off[:-1]]
+        plain = head < 0
+        out = t.take(pa.array(where(np.where(plain, flat[np.minimum(off[:-1] + 1, len(flat) - 1)], head))))
+        if not plain.all():
+            texts = out.to_pylist()
+            for i in np.nonzero(~plain)[0]:
+                texts[i] = join(texts[i], t.take(pa.array(where(flat[off[i] + 1 : off[i + 1]]))).to_pylist())
+            out = pa.array(texts, pa.large_string())
+        return pa.table({"text": records.column("text"), "t": out.cast(pa.large_string())})
 
     # ------------------------------------------------------------------- run hints
 
@@ -497,7 +530,7 @@ class UnnestedConn(IndexedConn):
     def run_rel(self, sql: str, p: dict[str, Any]) -> Any:
         """As in ``parquet_indexed``; when the run's texts are wanted (or will be, in the window query), their row
         groups are fetched while the steps are."""
-        wants = any(re.search(rf"\b{c}\b", sql) for c in TEXT_COLS) or "SELECT *" in sql or self.memo is not None
+        wants = any(re.search(rf"\b{c}\b", sql) for c in TEXT_COLS) or "SELECT *" in sql or self.eager_texts
         self._pre = {} if self.has_hints and wants else None
         try:
             return super().run_rel(sql, p)
@@ -575,26 +608,44 @@ class UnnestedConn(IndexedConn):
         )
         bare = bare.replace("md5(record)", "NULL")
         assert bare != sql and not re.search(r"\brecord\b", bare), "the window query changed"
-        self.memo = {}  # both queries read the run's steps once
+        self.memo, self.eager_texts = {}, True  # both queries read the run's steps once
         try:
             window = self.one_run(bare, p)
             ids = {"trace_id": p["trace_id"], "ids": [r[0] for r in window]}
             md5 = dict(self.one_run(pool_search.SQL["hashes"], ids)) if window else {}
         finally:
-            self.memo = None
+            self.memo, self.eager_texts = None, False
         return [[sid, role, md5.get(sid)] for sid, role, _ in window]
 
     memo: dict[Any, Any] | None = None
+    eager_texts = False  # the run's texts are fetched with its steps even for a query that does not name them
+
+    def _shared_steps(self, f: Any, p: dict[str, Any]) -> Any:
+        """``f(p)`` with the look-up and the steps of the run read once for all of its queries."""
+        if self.memo is not None:
+            return f(p)
+        self.memo = {}
+        try:
+            return f(p)
+        finally:
+            self.memo = None
+
+    def _input(self, p: dict[str, Any]) -> Any:
+        return self._shared_steps(super()._input, p)
+
+    def _retries(self, p: dict[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = self._shared_steps(super()._retries, p)
+        return out
 
     def _locate(self, trace_id: str) -> list[tuple[int, int]]:
         """(shard, run number) of every piece of the run, and what to fetch for it (kept in ``locs``)."""
-        if not (self.has_runloc and self.use_runloc and self._pre is not None):
+        if not (self.has_runloc and self.use_runloc):
             return super()._where(trace_id)
-        rows = self.con.execute("SELECT shard, run, rec, strs FROM runloc WHERE trace_id = $1", [trace_id]).fetchall()
+        rows = self._locator_table().find(trace_id)
         if len(self.locs) > 100_000:
             self.locs.clear()
         for shard, run, rec, strs in rows:
-            self.locs[shard, run] = None if rec is None else (rec, strs or [])
+            self.locs[shard, run] = None if rec is None else (rec, strs)
         return [(shard, run) for shard, run, _, _ in rows]
 
     def _where(self, trace_id: str) -> list[tuple[int, int]]:
