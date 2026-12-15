@@ -41,6 +41,11 @@ def _connect(spec: dict[str, Any], port: int) -> Any:
     from trace_db.bench.adapters.parquet_indexed import IndexedConn
     from trace_db.bench.adapters.parquet_unnested import UnnestedConn
 
+    # text-path settings: threads for look-ups, range requests in flight, bytes of long tables kept per query
+    st = spec.get("settings", {})
+    IndexedConn.POOL = int(st.get("pool", 16))
+    IndexedConn.REQUESTS = int(st.get("s3_requests", 64))
+    IndexedConn.LONG_MEMO_BYTES = int(float(st.get("long_memo_gb", 0)) * GB)
     if spec["reader"] == "indexed":
         conn: Any = IndexedConn(spec["root"], "warm", THREADS, DUCK_GB, port)
     else:

@@ -414,6 +414,15 @@ class UnnestedConn(IndexedConn):
 
     def hits(self, name: str, phrase: str | None, *, regex: str | None = None, ignore_case: bool = False,
              shards: list[int] | None = None) -> None:  # fmt: skip
+        """Register a table ``name`` (shard, text); long-word tables are read once during the call."""
+        self.long_memo(True)
+        try:
+            self._hits(name, phrase, regex=regex, ignore_case=ignore_case, shards=shards)
+        finally:
+            self.long_memo(False)
+
+    def _hits(self, name: str, phrase: str | None, *, regex: str | None = None, ignore_case: bool = False,
+             shards: list[int] | None = None) -> None:  # fmt: skip
         """Register a table ``name`` (shard, text) of the records with a string that contains the phrase or
         matches the pattern."""
         shards = list(range(len(self.shards))) if shards is None else shards
