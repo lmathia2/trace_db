@@ -9,6 +9,7 @@ JSON around the strings; it no longer matches the backslashes of the encoding.
 from __future__ import annotations
 
 import bisect
+import re
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+from trace_db.bench.adapters import pool_search
 from trace_db.bench.adapters.base import Mode
 from trace_db.bench.adapters.parquet_indexed import POSTING_SHARE, IndexedConn, ParquetIndexed, literals, needles
 from trace_db.bench.indexed_build import LONG, MAX_TERM
@@ -24,6 +26,7 @@ from trace_db.unnest import join
 
 EDGE_GROUPS = 400  # row groups worth reading for a word of which only the beginning or the end is known
 Word = tuple[str, bool, bool]
+OWN_LISTS_BELOW = 0.5  # share of all shards under which the shards' own word lists are cheaper than the vocabulary
 FINGERPRINT_ABOVE = 2000  # strings with very long words left after all other words: fewer are simply looked at
 
 
@@ -40,6 +43,7 @@ def isin(a: Any, b: Any) -> Any:
 class UnnestedConn(IndexedConn):
     def _open_words(self, dirs: list[str]) -> None:
         self.dirs = dirs
+        self.words_at: dict[int, bool] = {}
         self.lo: list[list[str]] = []
         self.hi: list[list[str]] = []
         self.at: list[list[tuple[int, int, int]]] = []  # file, row group, postings
@@ -59,12 +63,19 @@ class UnnestedConn(IndexedConn):
 
     # ------------------------------------------------------------------- the word index
 
-    def _find(self, word: Word) -> list[tuple[int, list[int], Any]]:
-        """Per batch: the row groups that may hold terms ``word`` is part of, and how to tell those terms."""
+    def _find(self, word: Word, shards: Any = None) -> list[tuple[int, list[int], Any]]:
+        """Per batch: the row groups that may hold terms ``word`` is part of, and how to tell those terms.
+
+        ``shards`` (a mask) are the shards asked for; a word that may sit anywhere inside a term is then looked for
+        in their own word lists when that is less to read than the whole vocabulary."""
         w, before, after = word
         out = []
         if len(w) > MAX_TERM:
             return []
+        if before and after and shards is not None and 0 < shards.sum() <= len(self.shards) * OWN_LISTS_BELOW:
+            asked = np.flatnonzero(shards).tolist()
+            if all(self._has_words(s) for s in asked):
+                return self._find_in_shards(w, asked)
         if before:
             where = "contains(term, $1)" if after else "term >= $1 AND term < $1 || chr(127)"
             got = self.con.execute(f"SELECT batch, reverse(term) FROM vocab WHERE {where}", [w[::-1]]).fetchall()
@@ -75,6 +86,32 @@ class UnnestedConn(IndexedConn):
             return out
         for b in range(len(self.dirs)):
             out.append((b, list(self._span(b, w, w + "\x7f" if after else w)), (w, after)))
+        return out
+
+    def _has_words(self, shard: int) -> bool:
+        if shard not in self.words_at:
+            path = self.path("words", shard)
+            self.words_at[shard] = not path.startswith("s3:") and Path(path).exists()
+        return self.words_at[shard]
+
+    def _find_in_shards(self, w: str, shards: list[int]) -> list[tuple[int, list[int], Any]]:
+        """``_find`` for a word that may sit anywhere inside a term, from the term column of these shards' word
+        lists (``words.parquet``, the input of the merged index): the terms, then their row groups in the index."""
+        files = [self.path("words", s) for s in shards]
+        got = self.con.execute(
+            f"SELECT DISTINCT filename, term FROM read_parquet({files}, filename = true) "
+            f"WHERE contains(term, $1) AND term <> '{LONG}'",
+            [w],
+        ).fetchall()
+        batch_of = {f: bisect.bisect_right(self.base, s) - 1 for f, s in zip(files, shards, strict=True)}
+        per: dict[int, set[str]] = {}
+        for f, t in got:
+            per.setdefault(batch_of[f], set()).add(t)
+        out = []
+        for b in range(len(self.dirs)):
+            terms = sorted(per.get(b, ()))
+            groups = sorted({g for t in terms for g in self._span(b, t, t)})
+            out.append((b, groups, pa.array(terms, pa.string())))
         return out
 
     def _span(self, b: int, lo: str, hi: str) -> range:
@@ -132,7 +169,7 @@ class UnnestedConn(IndexedConn):
         cur = np.empty(0, np.int64)
         ws = sorted(set(needles(phrase)), key=lambda w: (w[1] or w[2], w[1] and w[2], -len(w[0])))
         inner = [w for w in ws if not (w[1] or w[2]) and len(w[0]) <= MAX_TERM]
-        found = sorted(((self._find(w), w) for w in inner), key=lambda x: self._cost(x[0]))
+        found = sorted(((self._find(w, alive), w) for w in inner), key=lambda x: self._cost(x[0]))
         edge = [w for w in ws if w[1] or w[2] or len(w[0]) > MAX_TERM]
 
         def use(keys: Any, count: Any) -> None:
@@ -160,7 +197,7 @@ class UnnestedConn(IndexedConn):
         for w in edge:
             if not alive.any() or (alive <= known).all() and len(cur) < 2000:
                 break
-            f = self._find(w)
+            f = self._find(w, alive)
             some = bool((alive & ~known).any())
             if not some and self._cost(f) > EDGE_GROUPS:
                 continue
@@ -213,6 +250,22 @@ class UnnestedConn(IndexedConn):
         at = dict(zip(got.column("text").to_pylist(), got.column("t").to_pylist(), strict=True))
         texts = [at[p[1]] if p[0] < 0 else join(at[p[0]], [at[x] for x in p[1:]]) for p in parts]
         return pa.table({"text": t.column("text"), "t": pa.array(texts, pa.large_string())})
+
+    def _search_run(self, variant: str, p: dict[str, Any]) -> list[list[Any]]:
+        """As in ``parquet_indexed``, except that the records around a step are put together only for the steps of
+        the window: which steps those are needs only whether a step has a record."""
+        if variant != "around":
+            return super()._search_run(variant, p)
+        sql = pool_search.SQL["around"]
+        bare = sql.replace("message_role, record,", "message_role,").replace(
+            "record IS NOT NULL", "record_id IS NOT NULL"
+        )
+        bare = bare.replace("md5(record)", "NULL")
+        assert bare != sql and not re.search(r"\brecord\b", bare), "the window query changed"
+        window = self.one_run(bare, p)
+        ids = {"trace_id": p["trace_id"], "ids": [r[0] for r in window]}
+        md5 = dict(self.one_run(pool_search.SQL["hashes"], ids)) if window else {}
+        return [[sid, role, md5.get(sid)] for sid, role, _ in window]
 
     def hits(self, name: str, phrase: str | None, *, regex: str | None = None, ignore_case: bool = False,
              shards: list[int] | None = None) -> None:  # fmt: skip
