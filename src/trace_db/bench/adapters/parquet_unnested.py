@@ -670,7 +670,7 @@ class UnnestedConn(IndexedConn):
               ignore_case: bool) -> dict[int, list[pa.Array]]:  # fmt: skip
         """The strings of these shards that contain the phrase (or match the pattern), by the I/O pipeline."""
         assert self._cpu is not None and self._io is not None
-        self.texts.use_sidecar(self.batches)
+        self.texts.use_sidecar(self.batches, alts=tuple(sorted(set(self.LOCAL.values()))))
         lock = threading.Lock()
 
         def plan(s: int) -> textio.Plan:

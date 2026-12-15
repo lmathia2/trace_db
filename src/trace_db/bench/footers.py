@@ -68,6 +68,35 @@ def _build(a: dict[str, Any]) -> dict[str, Any]:
     return {"rows": t.num_rows}
 
 
+def build_alt(out: Path, cat: dict[str, Any], kinds: tuple[str, ...], src_root: Path | None = None) -> None:
+    """The sidecar of a mirror of the store (``out``/``batches/<b>/shards/<n>/<kind>.parquet``) that holds only
+    these ``kinds``; written next to it as ``footers.parquet`` and ``footers.json`` of every batch."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    for b in cat["batches"]:
+        rows: dict[str, list[Any]] = {"shard": [], "kind": [], "size": [], "footer": []}
+        for s in b["shards"]:
+            for k in kinds:
+                size, tail = tail_of(out / b["dir"] / "shards" / f"{s:05d}" / f"{k}.parquet")
+                rows["shard"].append(s)
+                rows["kind"].append(k)
+                rows["size"].append(size)
+                rows["footer"].append(tail)
+        t = pa.table({
+            "shard": pa.array(rows["shard"], pa.int32()),
+            "kind": pa.array(rows["kind"], pa.string()),
+            "size": pa.array(rows["size"], pa.int64()),
+            "footer": pa.array(rows["footer"], pa.binary()),
+        })  # fmt: skip
+        dest = out / b["dir"]
+        pq.write_table(t, dest / TABLE, compression="zstd", compression_level=9, row_group_size=1 << 20)
+        man = {"built": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "kinds": list(kinds),
+               "files": {TABLE: {"bytes": (dest / TABLE).stat().st_size, "rows": t.num_rows,
+                                 "sha256": sha256(dest / TABLE)}}}  # fmt: skip
+        (dest / MANIFEST).write_text(json.dumps(man, indent=1))
+
+
 def sha256(path: Path) -> str:
     from trace_db.bench.tool_edges import sha256 as h
 
@@ -145,6 +174,36 @@ def load(place: Any, batches: list[dict[str, Any]]) -> dict[str, tuple[int, byte
         shard, kind, size, foot = (t.column(c).to_pylist() for c in ("shard", "kind", "size", "footer"))
         for s, k, n, f in zip(shard, kind, size, foot, strict=True):
             out[f"{place.root}/{b['dir']}/shards/{s:05d}/{k}.parquet"] = (n, f)
+    return out
+
+
+def load_alt(place: Any, batches: list[dict[str, Any]], root: str) -> dict[str, tuple[int, bytes]]:
+    """``load`` for a mirror of the store at ``root`` (an S3 prefix or a directory): keys are paths under ``root``.
+    Empty if a batch of the mirror has no sidecar."""
+    import io
+
+    import pyarrow.parquet as pq
+
+    s3 = root.startswith("s3:")
+
+    def read(path: str, span: str) -> bytes | None:
+        try:
+            return place.fetch(path, span) if s3 else Path(path).read_bytes()
+        except (OSError, FileNotFoundError):
+            return None
+
+    out: dict[str, tuple[int, bytes]] = {}
+    for b in batches:
+        man = read(f"{root}/{b['dir']}/{MANIFEST}", "0-")
+        if man is None or TABLE not in json.loads(man).get("files", {}):
+            return {}
+        data = read(f"{root}/{b['dir']}/{TABLE}", "0-")
+        if data is None:
+            return {}
+        t = pq.read_table(io.BytesIO(data))
+        shard, kind, size, foot = (t.column(c).to_pylist() for c in ("shard", "kind", "size", "footer"))
+        for s, k, n, f in zip(shard, kind, size, foot, strict=True):
+            out[f"{root}/{b['dir']}/shards/{s:05d}/{k}.parquet"] = (n, f)
     return out
 
 

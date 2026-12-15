@@ -49,7 +49,7 @@ def _connect(spec: dict[str, Any], port: int) -> Any:
     if spec["reader"] == "indexed":
         conn: Any = IndexedConn(spec["root"], "warm", THREADS, DUCK_GB, port)
     else:
-        UnnestedConn.LOCAL = dict(spec.get("local", {}))
+        UnnestedConn.LOCAL = {**spec.get("local", {}), **st.get("kinds", {})}  # kind -> mirror of the store
         UnnestedConn.BLOCKED = bool(st.get("blocked", False))
         UnnestedConn.PIPELINE = bool(st.get("pipeline", False))
         UnnestedConn.CPU = int(st.get("cpu_threads", 12))

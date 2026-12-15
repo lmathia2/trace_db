@@ -65,11 +65,13 @@ class Texts:
         self.requests = ThreadPoolExecutor(requests) if place.s3 else None
         self.sidecar: dict[str, tuple[int, bytes]] = {}  # file -> (size, footer bytes), from ``footers``
 
-    def use_sidecar(self, batches: list[dict[str, Any]], keep: int = 32) -> bool:
+    def use_sidecar(self, batches: list[dict[str, Any]], keep: int = 32, alts: tuple[str, ...] = ()) -> bool:
         """Read the footers sidecar of the store (once); footers and sizes of the files it lists then need no request.
         With a sidecar a footer is parsed again when needed, so fewer parsed footers are kept."""
         if not self.sidecar:
             self.sidecar = footers.load(self.place, batches) or {}
+            for root in alts:  # mirrors of some kinds (``kinds`` setting) list their own footers
+                self.sidecar.update(footers.load_alt(self.place, batches, root))
             if self.sidecar:
                 self.keep = keep
         return bool(self.sidecar)
