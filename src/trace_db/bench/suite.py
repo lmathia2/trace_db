@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 from trace_db.bench import guarded, ledger, paths, s3local
@@ -129,11 +130,48 @@ def _guarded(job: guarded.Job, limits: guarded.Limits) -> guarded.Result:
             time.sleep(60)
 
 
+TIMED = 2  # timed runs (suites, pilots) at once on this machine
+
+
+def _timed_others() -> set[int]:
+    """Processes of other timed runs: registered ones, plus suite processes started before registration existed."""
+    d = guarded.SHARED / "timed"
+    pids = set()
+    for f in d.glob("*") if d.exists() else []:
+        pid = int(f.name)
+        if pid != os.getpid() and guarded._alive(pid):
+            pids.add(pid)
+        elif pid != os.getpid():
+            f.unlink(missing_ok=True)
+    out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
+    mains = set()
+    for line in out.splitlines():
+        p, _, cmd = line.strip().partition(" ")
+        exe, _, rest = cmd.partition(" ")
+        if "python" in exe.rsplit("/", 1)[-1] and rest.startswith("-m trace_db.bench.suite"):
+            mains.add(int(p))
+    mains -= {os.getpid()}
+    return pids | {p for p in mains if not (d / str(p)).exists()}
+
+
+def _take_timed_slot() -> Path:
+    """Wait until fewer than TIMED other timed runs are going, then hold a slot (released by ``unlink``)."""
+    d = guarded.SHARED / "timed"
+    d.mkdir(parents=True, exist_ok=True)
+    while len(_timed_others()) >= TIMED:
+        time.sleep(30)
+    f = d / str(os.getpid())
+    f.write_text("")
+    return f
+
+
 def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, port: int = 8400,
         only: list[str] | None = None) -> None:  # fmt: skip
     """Run the suite into the experiment's arm (``ledger.start`` must have made the experiment)."""
     exp = ledger.load(exp_id)
     qs = [q for q in queries() if not only or q["qid"] in only]
+    os.environ["TRACE_DB_NICE"] = "0"  # timed: normal CPU priority, never paused by the governor
+    slot = _take_timed_slot()
     proxy = _proxy(port)
     limits = guarded.Limits(budget=int(PROCESS_GB * GB), min_free=8 * GB, workers=1)
     log = exp.arm(arm)
@@ -162,6 +200,7 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
                                    "rep": rep, "s": None, "right": False, "digest": None,
                                    "error": f"{r1.status}: {str(r1.value)[:150]}"})  # fmt: skip
     finally:
+        slot.unlink(missing_ok=True)
         if proxy:
             proxy.terminate()
 
