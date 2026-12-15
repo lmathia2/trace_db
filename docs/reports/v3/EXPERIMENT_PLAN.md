@@ -1,7 +1,24 @@
 # Experiment plan: how should traces be laid out?
 
-For review, 14 December 2026. **Nothing in this plan has been run.** Figures marked † are small pilots or estimates; the
-others come from the report's measurements or from the linked sources. Experiments continue the report's numbering (E1 to E7).
+14 December 2026. Figures marked † are small pilots or estimates; the others come from the report's measurements or from
+the linked sources. Experiments continue the report's numbering (E1 to E7).
+
+**Where experiments are tracked.** Every run of an experiment gets an id (X0001, X0002, ...) and a folder under
+`runs/experiments/` on this machine, with its setup, code patch, every query row, traces, answers, logs, scorecard and the
+next arms its scorecard suggests. [EXPERIMENTS.md](EXPERIMENTS.md) is generated from those folders and from the queue
+(`runs/experiments/queue.json`): what ran, where, the result, and what runs next. This file is the plan; that one is the status.
+
+| Plan | Experiment | Status |
+|---|---|---|
+| E8 Unnesting | X0001 local, X0002 S3 | X0001 done: 127 GB against 182 GB, all 587 answers the same. X0002 running |
+| E9 Packing | X0006 | next |
+| E10, E11 Reading and search from S3 | X0002, X0003, X0004 | X0002 running, the others next |
+| E12 New data | X0007 | planned |
+| E13 Comparing runs | X0005 | next |
+| E14 Readable view | X0008 | planned |
+| E15 Permitted loss | X0009 | planned |
+
+Order changed at the user's request: everything at full size, as many experiments at once as fit in 32 GB.
 
 ## Summary
 

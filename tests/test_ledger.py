@@ -46,3 +46,6 @@ def test_experiment_records_scores_and_suggests(root: Path) -> None:
     assert "| b |" in (exp.dir / "scorecard.md").read_text()
     assert ledger.start("t2", "q", {}).id == "X0002"
     assert any("worktree add" in c for c in ledger.replay("X0001"))
+    (ledger.ROOT / "queue.json").write_text(json.dumps([{"id": "X0003", "title": "q", "question": "?"}]))
+    text = ledger.board(root / "board.md").read_text()
+    assert "| X0001 | done |" in text and "| X0002 | running |" in text and "| X0003 |" in text and "fix-b" in text
