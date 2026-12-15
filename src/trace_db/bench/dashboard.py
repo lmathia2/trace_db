@@ -337,7 +337,7 @@ def _geo_ratio(a: str, b: str) -> float | None:
     return round(math.exp(sum(map(math.log, rs)) / len(rs)), 3) if rs else None
 
 
-BASELINES = {"s3-v4": "X0001", "s3-v5": "X0033"}  # the indexed-store baseline on each instrument
+BASELINES = {"s3-v4": "X0001", "s3-v5": "X0033", "s3-v6": "X0038"}  # the indexed-store baseline on each instrument
 
 
 def overview(root: Path) -> dict[str, list[dict[str, Any]]]:
@@ -362,7 +362,7 @@ def overview(root: Path) -> dict[str, list[dict[str, Any]]]:
                      "time_vs_base": (_geo_ratio(base, eid) if base and done and base != eid
                                       else 1.0 if base == eid else None),
                      "over5": c.get("over5_median"), "lookup_s": c.get("lookup_median_s"),
-                     "startup_s": c.get("startup_s"),
+                     "startup_s": c.get("startup_s"), "warmup_s": c.get("warmup_s"),
                      "median_s": c.get("median_s"), "p95_s": c.get("p95_s"), "gb_read": c.get("gb_read_total"),
                      "requests": c.get("requests_total"), "store_gb": c.get("store_gb"), "peak_gb": c.get("peak_gb"),
                      "right": f"{c['right']}/{c['queries']}"})  # fmt: skip
@@ -377,6 +377,7 @@ def overview(root: Path) -> dict[str, list[dict[str, Any]]]:
              "best": _geo_ratio(base, best), "target": "lower"},
             g("over5_median", "Queries over 5 s (of 587)", "0"), g("p95_s", "p95 query time (s)", "under 5"),
             g("lookup_median_s", "Look-up median (s)", "lower"), g("startup_s", "Process start (s)", "under 1"),
+            g("warmup_s", "Warm-up per process (s, untimed; s3-v6)", "n/a"),
             g("store_gb", "Store (GB)", "lower"), g("peak_gb", "Peak memory (GB, of 32)", "under 32")]  # fmt: skip
     for r in goal:
         r |= {"best_id": best, "baseline_id": base, "instrument": cards[best]["instrument"]}

@@ -155,7 +155,7 @@ def test_instrument_versions_do_not_compare(root: Path) -> None:
     assert ledger.instrument_of(ledger.load("X0001").meta) == "s3-v4"
     assert ledger.decide("X0001")["status"] == "KEEP"
     b = ledger.start("new", "q", {"main": {"store_gb": 1.0, "index_gb": 1.0}}, exp_id="X0002", total=120)
-    assert b.meta["instrument"] == "s3-v5" and b.meta["instrument_model"]["total_mb_s"] > 0
+    assert b.meta["instrument"] == "s3-v6" and b.meta["instrument_model"]["total_mb_s"] > 0
     _suite(b.arm("main"), 3.0, 50.0, seed=2)
     ledger.score(b)
     with pytest.raises(ledger.InstrumentMismatch):

@@ -36,7 +36,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from trace_db.bench import paths, s3local
+from trace_db.bench import paths, s3local, warmup
 
 ROOT = paths.RUNS / "experiments"
 SLOW_S = 5.0  # "querying should be in seconds": a query over this counts as slow
@@ -227,6 +227,7 @@ def start(
 ) -> Experiment:
     """Create the experiment folder and record everything needed to run it again."""
     eid = exp_id or _next_id()
+    warm = warmup.info() if s3local.INSTRUMENT in warmup.INSTRUMENTS and warmup.PATH.exists() else None  # service mode
     d = ROOT / eid
     d.mkdir(parents=True, exist_ok=False)
     exp = Experiment(d)
@@ -243,6 +244,7 @@ def start(
             "started": _now(),
             "instrument": s3local.INSTRUMENT,
             "instrument_model": s3local.MODEL,
+            "warmup": warm,
         }
     )
     patch = _sh("git", "diff", "HEAD")
@@ -261,6 +263,7 @@ def start(
         "versions": _versions(),
         "hardware": _hardware(),
         "queries": {"path": str(q), "sha256": _sha256(q)} if q and q.exists() else None,
+        "warmup": warm,
         "stores": [store_manifest(Path(s)) for s in stores],
     }
     (d / "setup.json").write_text(json.dumps(setup, indent=1, default=str))
@@ -472,6 +475,10 @@ def _arm_card(rows: list[dict[str, Any]], events: list[dict[str, Any]], valid: b
                 and r.get("s_first") is not None
                 and r.get("s") is not None
             ]
+        ),
+        # service mode (s3-v6): seconds each fresh process spent on its untimed warm-up (median over processes)
+        "warmup_s": _med(
+            [e["warmup_s"] for e in events if e.get("kind") == "warmup" and e.get("warmup_s") is not None]
         ),
         "counts_valid": valid,
         "requests_total": sum(q["requests"] or 0 for q in pq_.values()) if valid else None,

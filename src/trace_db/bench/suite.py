@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from trace_db.bench import guarded, ledger, paths, peaks, ports, s3local
+from trace_db.bench import guarded, ledger, paths, peaks, ports, s3local, warmup
 from trace_db.bench.memory import GB
 
 QUERIES = paths.SHARED / "workload" / "v3-full" / "queries.json"
@@ -62,13 +62,32 @@ def _connect(spec: dict[str, Any], port: int) -> Any:
     return conn
 
 
+def _warm(conn: Any, arm: ledger.Arm, port: int, rep: int, first: str) -> None:
+    """Service mode (s3-v6): the process runs the warm-up set once, untimed and unchecked (an error is not a result
+    here), before its timed queries; S3 counts are reset after it. Its seconds are the ``warmup`` event."""
+    t0 = time.perf_counter()
+    qs = warmup.load()
+    errors = 0
+    for w in qs:
+        try:
+            conn.run(w)
+        except Exception:  # noqa: BLE001 - warm-up results are not used
+            errors += 1
+    s3local.counts(reset=True, port=port)
+    arm.event("warmup", rep=rep, first=first, warmup_s=round(time.perf_counter() - t0, 3), queries=len(qs),
+              errors=errors)  # fmt: skip
+
+
 def _job(a: dict[str, Any]) -> int:
     from trace_db.bench import workload_pool
     from trace_db.bench.workload import digest
 
     port = a["port"]
     conn = _connect(a["spec"], port)
-    arm = ledger.load(a["exp"]).arm(a["arm"])
+    exp = ledger.load(a["exp"])
+    arm = exp.arm(a["arm"])
+    if ledger.instrument_of(exp.meta) in warmup.INSTRUMENTS:
+        _warm(conn, arm, port, a["rep"], a["queries"][0]["qid"])
     for q in a["queries"]:
         row: dict[str, Any] = {"qid": q["qid"], "class": q["class"], "variant": q["params"].get("variant"),
                                "rep": a["rep"], "error": None}  # fmt: skip

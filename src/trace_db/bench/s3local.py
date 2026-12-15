@@ -111,7 +111,9 @@ DUCK = {"autoinstall_known_extensions": "false", "autoload_known_extensions": "f
 # ------------------------------------------------------------------------ proxy
 
 
-INSTRUMENT = "s3-v5"  # version of the simulated S3 (the model below); experiments are only comparable within one
+# Version of the simulated S3 (the model below); experiments are only comparable within one. s3-v6 is s3-v5 plus
+# an untimed warm-up per process (warmup.py); TRACE_DB_INSTRUMENT=s3-v5 reproduces s3-v5.
+INSTRUMENT = os.environ.get("TRACE_DB_INSTRUMENT", "s3-v6")
 # The bandwidth model of the simulated S3, in one place (sources and reasoning: docs/BENCHMARK.md, "Simulated S3").
 MODEL: dict[str, float] = {
     "first_byte_ms": 30.0,  # wait before each request is passed on (S3 first-byte latency, assumed)
