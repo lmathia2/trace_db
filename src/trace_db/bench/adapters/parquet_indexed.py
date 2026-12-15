@@ -28,7 +28,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from trace_db.bench import s3local
+from trace_db.bench import s3local, tool_edges
 from trace_db.bench.adapters import parquet_pool, parquet_spans, pool_search
 from trace_db.bench.adapters.base import Mode
 from trace_db.bench.indexed_build import (
@@ -182,6 +182,7 @@ class IndexedConn(parquet_pool.PoolConn):
                 missing = [b["dir"] for b in cat["batches"] if not (cache / b["dir"] / f".has-{k}").exists()]
                 if missing:
                     self.home[k] = root
+        self.batches: list[dict[str, Any]] = cat["batches"]
         self.shards: list[str] = [f"{b['dir']}/shards/{s:05d}" for b in cat["batches"] for s in b["shards"]]
         self.base = [0]  # number of the first shard of every batch
         for b in cat["batches"]:
@@ -215,6 +216,8 @@ class IndexedConn(parquet_pool.PoolConn):
         self.con.execute("INSERT INTO shard_of SELECT unnest($1), unnest(range($2))",
                          [[f"{self.home['steps']}/{s}/steps.parquet" for s in self.shards], len(self.shards)])  # fmt: skip
         self.con.execute(f"CREATE VIEW spans AS SELECT * FROM {self.files('steps')}")
+        # the tool-span tables (``tool_edges``), if every batch has them
+        self.has_tools = tool_edges.open_views(self.con, place, cat["batches"])
 
     def _open_words(self, dirs: list[str]) -> None:
         """Make the word lists of all shards known to DuckDB."""
@@ -517,6 +520,8 @@ class IndexedConn(parquet_pool.PoolConn):
         c, p = q["class"], q["params"]
         self.answer = None
         variant = p.get("variant")
+        if self.has_tools and variant in tool_edges.VARIANTS:
+            return tool_edges.run(self, q)
         if variant in ("needle", "regex", "text_then", "text_without", "failed_run"):
             return [list(r) for r in self._text_query(variant, p)]
         if c == "Q4_text_search":

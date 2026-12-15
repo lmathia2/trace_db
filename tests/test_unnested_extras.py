@@ -1,0 +1,130 @@
+"""Unnested store with tool tables, run hints and shard term lists: the same answers, fewer round trips."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pytest.importorskip("duckdb")
+pytest.importorskip("zstandard")
+
+import duckdb
+
+from tests.test_indexed import _whole
+from tests.test_workload_search import FIXED, _write_pool
+from trace_db.bench import tool_edges, unnested_build, unnested_extras
+from trace_db.bench import workload_pool as wp
+from trace_db.bench import workload_search as ws
+from trace_db.bench.adapters import parquet_pool as pp
+from trace_db.bench.adapters import parquet_unnested as unnested
+from trace_db.bench.adapters.parquet_unnested import UnnestedConn
+from trace_db.bench.workload import digest
+
+pytestmark = pytest.mark.engines
+
+
+@pytest.fixture(scope="module")
+def world(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Any]:
+    tmp = tmp_path_factory.mktemp("extras")
+    mp = pytest.MonkeyPatch()
+    mp.setattr(ws, "FIXED", FIXED)
+    src, store, wdir = _write_pool(tmp / "pool", 60), tmp / "store", tmp / "w"
+    assert pp.load(src, store, workers=2, min_free_gb=0, part_bytes=400_000)["failed"] == 0
+    wp.build(src, wdir, n=3, n_search=6, workers=2, min_free_gb=0)
+    mp.undo()
+    _whole(store, tmp / "old")
+    home = tmp / "new"
+    unnested_build.run(tmp / "old/batches/00000", home / "batches/00000", max_gb=3, workers=2)
+    cat = json.loads((tmp / "old/catalog.json").read_text())
+    (home / "catalog.json").write_text(json.dumps({"batches": [{**cat["batches"][0], "dir": "batches/00000"}]}))
+    qs = json.loads((wdir / "queries.json").read_text())["queries"]
+    return {"home": home, "tmp": tmp, "queries": qs}
+
+
+def _digests(home: Path, qs: list[dict[str, Any]]) -> tuple[list[str], UnnestedConn]:
+    conn = UnnestedConn(home, "warm", 2, 1.0)
+    return [digest(wp.normalize(q["class"], conn.run(q))) for q in qs], conn
+
+
+def test_hints_cover_every_text_a_run_names(world: dict[str, Any]) -> None:
+    home: Path = world["home"]
+    out = world["tmp"] / "extras"
+    man = unnested_extras.build(home, out, max_gb=2, workers=2, min_free_gb=0)["batches"]["batches/00000"]
+    assert man["rungroups"]["rows"] > 0 and man["terms_files"] > 0
+    files = f"read_parquet('{home}/batches/00000/shards/*/steps.parquet', filename = true)"
+    n = duckdb.execute(f"SELECT count(DISTINCT (filename, run)) FROM {files} WHERE record_id IS NOT NULL").fetchone()
+    assert n is not None and 0 < man["rungroups"]["rows"] <= n[0]
+    # terms are the distinct, sorted term column of the words
+    for d in sorted((home / "batches/00000/shards").iterdir())[:3]:
+        want = duckdb.execute(f"SELECT DISTINCT term FROM '{d}/words.parquet' ORDER BY term").fetchall()
+        got = duckdb.execute(f"SELECT term FROM '{out}/batches/00000/shards/{d.name}/terms.parquet'").fetchall()
+        assert got == want
+    # a second build changes nothing
+    f = out / "batches/00000/rungroups.parquet"
+    stamp = f.stat().st_mtime_ns
+    unnested_extras.build(home, out, max_gb=2, workers=2, min_free_gb=0)
+    assert f.stat().st_mtime_ns == stamp
+
+
+def test_same_answers_with_all_additions(world: dict[str, Any]) -> None:
+    home, tmp, qs = world["home"], world["tmp"], world["queries"]
+    want = [q["expected"]["digest"] for q in qs]
+    before, conn = _digests(home, qs)
+    assert not conn.has_tools and not conn.has_hints
+    conn.close()
+    assert before == want
+    mixed = tmp / "mixed"  # a copy: hard links of the store, plus the new files
+    shutil.copytree(home, mixed, copy_function=os.link)
+    tool_edges.build(home, tmp / "edges", max_gb=2, threads=2, min_free_gb=0)
+    unnested_extras.build(home, tmp / "extras", max_gb=2, workers=2, min_free_gb=0)
+    tool_edges.upload(tmp / "edges", str(mixed))
+    unnested_extras.upload(tmp / "extras", str(mixed))
+    after, conn = _digests(mixed, qs)
+    assert conn.has_tools and conn.has_hints and all(conn.has_terms)
+    conn.close()
+    assert after == want
+    # the reader really takes the hinted path for runs: one call per run fetches records and strings together
+    conn = UnnestedConn(mixed, "warm", 2, 1.0)
+    reads: list[str] = []
+    real = conn.texts.read
+
+    def spy(path: str, groups: list[int]) -> Any:
+        reads.append(Path(path).name)
+        return real(path, groups)
+
+    conn.texts.read = spy  # type: ignore[method-assign]
+    used = []
+    real_hinted = conn._hinted
+    conn._hinted = lambda s, i: used.append(real_hinted(s, i)) or used[-1]  # type: ignore[method-assign]
+    q = next(q for q in qs if q["class"] == "Q7_reconstruct")
+    assert digest(wp.normalize(q["class"], conn.run(q))) == q["expected"]["digest"]
+    assert "rungroups.parquet" in reads and "records.parquet" in reads and "strings.parquet" in reads
+    assert used and all(x is not None for x in used)  # no fallback to the two serial reads
+    conn.close()
+
+
+def test_shard_term_lists_replace_the_word_lists(world: dict[str, Any]) -> None:
+    home, tmp = world["home"], world["tmp"]
+    unnested_extras.build(home, tmp / "extras", max_gb=2, workers=2, min_free_gb=0)
+    only = tmp / "only_terms"  # no words.parquet: as on S3
+    shutil.copytree(home, only, ignore=shutil.ignore_patterns("words.parquet"), copy_function=shutil.copyfile)
+    unnested_extras.upload(tmp / "extras", str(only))
+    old, new = UnnestedConn(home, "warm", 2, 1.0), UnnestedConn(only, "warm", 2, 1.0)
+    assert old._has_words(0) and new._has_words(0)
+    assert not list(only.glob("**/words.parquet"))
+    unnested.OWN_LISTS_BELOW = 1.0
+    try:
+        for t in ("Traceback", "needle", "e", "zzz"):
+            for shards in ([0], list(range(len(new.shards)))):
+                a = {s: None if c is None else c.to_pylist() for s, c in old.candidates(t, shards).items()}
+                b = {s: None if c is None else c.to_pylist() for s, c in new.candidates(t, shards).items()}
+                assert a == b, t
+    finally:
+        unnested.OWN_LISTS_BELOW = 0.5
+    old.close()
+    new.close()
