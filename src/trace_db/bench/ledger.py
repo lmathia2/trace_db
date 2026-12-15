@@ -319,10 +319,21 @@ TRANSIENT = (
 )  # DuckDB hits its own limit nondeterministically; a failed rerun still fails
 
 
+TIMING = "s_first"  # the timed run: each query's first run in its process (user, 2026-12-15). The repeat run ("s")
+# re-executes the identical query and lets engine caches answer it, which is not a storage or retrieval gain.
+# Bytes, requests and peak are still counted on the repeat run (all past rows have only those).
+
+
+def secs(r: dict[str, Any]) -> float | None:
+    """The timed seconds of a row (``TIMING``), or None for a failed query."""
+    v = r.get(TIMING)
+    return None if v is None or r.get("error") else float(v)
+
+
 def transient(r: dict[str, Any]) -> bool:
     """A failure of the simulated S3 or the machine (timeout, refused connection), not of the reader: the query is
     run again on resume, and the row is replaced."""
-    return any(t in (r.get("error") or "") for t in TRANSIENT)
+    return any(t in (r.get("error") or "") or t in (r.get("error_first") or "") for t in TRANSIENT)
 
 
 def dedupe(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -344,13 +355,11 @@ def per_query(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         by.setdefault(r["qid"], []).append(r)
     out = {}
     for qid, rs in by.items():
-        secs = [r["s"] if r.get("s") is not None and not r.get("error") else math.inf for r in rs]
+        ts = [math.inf if (t := secs(r)) is None else t for r in rs]
         out[qid] = {
             "class": rs[0]["class"],
-            "reps": {
-                r.get("rep", 0): (r["s"] if r.get("s") is not None and not r.get("error") else math.inf) for r in rs
-            },
-            "s": _med(secs),
+            "reps": {r.get("rep", 0): (math.inf if secs(r) is None else secs(r)) for r in rs},
+            "s": _med(ts),
             "right": all(r.get("right") is True for r in rs),
             "error": any(r.get("error") for r in rs),
             "requests": _med([r["requests"] for r in rs if r.get("requests") is not None]),
@@ -450,8 +459,8 @@ def _byq(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for r in dedupe(rows):
         q = out.setdefault(r["qid"], {"class": r["class"], "s": [], "mb": [], "req": []})
-        if r.get("s") is not None and not r.get("error"):
-            q["s"].append(r["s"])
+        if (t := secs(r)) is not None:
+            q["s"].append(t)
         if r.get("mb") is not None:
             q["mb"].append(r["mb"])
             q["req"].append(r.get("requests") or 0)
@@ -633,7 +642,7 @@ def _events(arm: Arm) -> list[dict[str, Any]]:
 def score(exp: Experiment) -> dict[str, Any]:
     m = exp.meta
     card: dict[str, Any] = {"id": exp.id, "scored": _now(), "version": 4, "slow_s": SLOW_S, "arms": {},
-                            "instrument": instrument_of(m)}  # fmt: skip
+                            "instrument": instrument_of(m), "timing": TIMING}  # fmt: skip
     if m.get("counts_from"):
         card["counts_from"] = m["counts_from"]
     for a in exp.scored_arms():

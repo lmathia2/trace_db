@@ -146,8 +146,8 @@ def _medians(eid: str) -> dict[str, tuple[str, float]]:
     by: dict[str, list[float]] = {}
     cls: dict[str, str] = {}
     for r in ledger.effective_rows(exp, exp.primary()):
-        if r.get("s") is not None:
-            by.setdefault(r["qid"], []).append(r["s"])
+        if (t := ledger.secs(r)) is not None:
+            by.setdefault(r["qid"], []).append(t)
             cls[r["qid"]] = r["class"]
     return {q: (cls[q], ledger._med(xs) or 0.0) for q, xs in by.items()}
 
