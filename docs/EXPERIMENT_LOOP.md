@@ -80,6 +80,20 @@ the first round that falls short ends the loop (counted from R006, the first rou
 proposes at most 2 arms; no full suite runs without a pilot that shows the decisive gain; no combination arm
 unless both parts were kept.
 
+**Exploration and screening** (user, 2026-12-15: explore diverse candidates, escape local minima, use past
+experiments intelligently). Every review round:
+1. Builds a candidate pool of at least 6 ideas spanning at least 3 *system families* (store layout, engine/index
+   type, reader, I/O and caching, compression), not only refinements of the current best's reader. The archive is
+   kept per family and lever (patterns.json): families never tried, or tried only once, are favoured.
+2. Screens every idea offline before any build, by counterfactual replay: re-score the best's stored per-query rows
+   and per-request logs with the idea's predicted per-query effect (bytes, requests, CPU), giving a predicted
+   time_all / store interval and an upper bound. Ideas whose upper bound cannot clear the stop bar are cut here.
+3. Discounts predictions by the reviewer's own track record: every earlier prediction is compared with its pilot or
+   suite result (calibration table in the review), and the shrink factor is applied to new predictions.
+4. Picks at most 2 arms: the best exploit (refines the best) and the best explore (another family), each pilot-gated.
+   A round counts towards the stop rule only if it included an explore arm, so the loop does not stop in a local
+   minimum.
+
 **Small class slowdowns.** A query class counts as regressed only if its interval is more than 5% worse *and* its
 median slows by at least 10 ms (`CLASS_MIN_S`; set by the user on 2026-12-15). Smaller slowdowns are shown as
 "minor" and do not block a KEEP.
