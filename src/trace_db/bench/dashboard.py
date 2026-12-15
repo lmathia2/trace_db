@@ -300,6 +300,34 @@ def _why(r: dict[str, Any], b: dict[str, Any] | None) -> str:
     return "; ".join(bits)
 
 
+def patterns() -> list[dict[str, Any]]:
+    """One row per experiment tagged with the lever it pulled (queue ``lever``/``finding``): its outcome and its
+    paired ratios against its parent (time, scans, look-ups, requests, GB read) from its scorecard, if it has one."""
+    out = []
+    for e in ledger.queue():
+        if not e.get("lever"):
+            continue
+        p = ledger.ROOT / e["id"] / "scorecard.json"
+        vp: dict[str, Any] = {}
+        st = None
+        if p.exists():
+            card = json.loads(p.read_text())
+            first: dict[str, Any] = next(iter(card.get("vs_parent", {}).values()), {}) or {}
+            vp = first.get("metrics", {})
+            m = json.loads((ledger.ROOT / e["id"] / "experiment.json").read_text())
+            outcome = m.get("decision") or e.get("decision") or ""
+            st = next(iter(card["arms"].values())).get("store_gb")
+        else:
+            outcome = "pilot no-go" if e.get("status") == "dropped" else e.get("status", "")
+        row = {"key": e["id"], "id": e["id"], "title": e.get("title", ""), "lever": e["lever"],
+               "finding": e.get("finding", ""), "outcome": outcome, "parent": e.get("parent") or "",
+               "store_gb": st}  # fmt: skip
+        for k in ("time_all", "time_scan", "time_lookup", "requests", "gb_read"):
+            row[k] = (vp.get(k) or {}).get("value")
+        out.append(row)
+    return out
+
+
 def write(path: Path | None = None) -> Path:
     path = path or ledger.ROOT / "dashboard.json"
     at = datetime.now(UTC).isoformat(timespec="seconds")
@@ -317,4 +345,5 @@ def write(path: Path | None = None) -> Path:
         {**r, "key": f"pareto/{r['id']}", "list": "pareto"} for r in lead["pareto"]] + [
         {**r, "key": f"all/{r['id']}", "list": "all"} for r in lead["all"]]  # fmt: skip
     (path.parent / "leaders.json").write_text(json.dumps({"generated": at, "rows": rows_l}, indent=1))
+    (path.parent / "patterns.json").write_text(json.dumps({"generated": at, "rows": patterns()}, indent=1))
     return path

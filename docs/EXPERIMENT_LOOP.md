@@ -162,6 +162,8 @@ Run from `/Users/mathiasl/src/trace_db-worktrees/leaderboard` with
      and its headline result.
    - `system`: {storage, indexes, query_engine, s3_access, compute, new_vs_parent}, each 1-2 concrete sentences
      (formats, engines, file kinds and sizes, settings and what they mean).
+   - `lever` (one of: Read less data, Fewer round trips, Overlap I/O and CPU, Less CPU in the reader, Compress /
+     dedupe more, Combine changes) and `finding`: one sentence, what happened and why.
    - `adds`: one self-contained sentence, what this configuration changes (`adds_by: "inferred"` if you wrote it).
    - `notes_base`: 2-4 short bullets, the key differences from the baseline X0001 and why they help or hurt.
    - `notes_parent`: 2-4 short bullets reflecting on this experiment against its parent: what changed, and
@@ -170,11 +172,11 @@ Run from `/Users/mathiasl/src/trace_db-worktrees/leaderboard` with
    changed functions between their branches (or merge commits on main), and the scorecards. Skip entries
    that already have all three. Never from trace text, queries or answers.
 1. `exp board` (writes docs/reports/v3/EXPERIMENTS.md) and `exp dashboard` (writes runs/experiments/
-   dashboard.json, scorecards.json, next_arms.json, decisions.json, pareto.json, leaders.json).
+   dashboard.json, scorecards.json, next_arms.json, decisions.json, pareto.json, leaders.json, patterns.json).
 2. Upload the five files to the dashboard artifact (slug `314a0f9c-c40c-4de6-a720-ff059a8c32ce`) with
-   `upload_asset`, named experiments.json, scorecards.json, next_arms.json, decisions.json, pareto.json, leaders.json.
+   `upload_asset`, named experiments.json, scorecards.json, next_arms.json, decisions.json, pareto.json, leaders.json, patterns.json.
 3. `db_list` collection `datasets` for the current versions, then one `db_write` of `update` ops on
-   datasets/arms, cards, next, decisions, pareto, leaders: `source.url` = the new blob url, `updated` =
+   datasets/arms, cards, next, decisions, pareto, leaders, patterns: `source.url` = the new blob url, `updated` =
    {at: now UTC, by: "Claude"}, with ifVersion.
 4. Commit the board (if changed) in the worktree, fast-forward main in /Users/mathiasl/src/trace_db, push.
 Never print trace text; report counts only.
