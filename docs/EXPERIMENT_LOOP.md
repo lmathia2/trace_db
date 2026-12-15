@@ -99,7 +99,9 @@ experiments intelligently). Every review round:
    class (or each dimension: time, store, peak) the experiment that is best on it, as one candidate (e.g. a per-class
    reader route). Score it from stored rows, deduplicated by code, with the winner picked on some repetitions and
    scored on the held-out ones (cross-validation), so noise does not pass for a gain. Such a merge may combine parts
-   that were not kept, as an exception to the combination rule, if it passes this screen.
+   that were not kept, as an exception to the combination rule, if it passes this screen. A merge that passes is
+   built and run as a full suite with that configuration (user, 2026-12-15): its parts were already measured, so it
+   needs no separate pilot.
 5. Picks at most 2 arms: the best exploit (refines the best) and the best explore (another family), each pilot-gated.
    A round counts towards the stop rule only if it included an explore arm, so the loop does not stop in a local
    minimum.
