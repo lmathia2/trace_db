@@ -63,11 +63,21 @@ def plan(q: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     keep = needed(q)
     decided = {d["id"]: d["status"] for d in ledger._jsonl(ledger.ROOT / "decisions.jsonl")}
     out: list[dict[str, Any]] = []
+
+    def why(e: dict[str, Any]) -> str | None:
+        return decided.get(e["id"]) or ("dropped" if e.get("status") == "dropped" else None)
+
+    def gone(e: dict[str, Any]) -> bool:
+        return e["id"] not in keep and why(e) in ("DISCARD", "CRASH", "dropped")
+
+    shared = {a for e in q if not gone(e) for a in e.get("artifacts") or []}  # still listed by a kept experiment
     for e in q:
-        status = decided.get(e["id"]) or ("dropped" if e.get("status") == "dropped" else None)
-        if e["id"] in keep or status not in ("DISCARD", "CRASH", "dropped"):
+        if not gone(e):
             continue
+        status = why(e)
         for a in e.get("artifacts") or []:
+            if a in shared:
+                continue
             if a.startswith("s3://"):
                 out.append({"id": e["id"], "why": status, "s3": a})
             else:
