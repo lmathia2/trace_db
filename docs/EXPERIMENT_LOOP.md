@@ -80,6 +80,11 @@ the first round that falls short ends the loop (counted from R006, the first rou
 proposes at most 2 arms; no full suite runs without a pilot that shows the decisive gain; no combination arm
 unless both parts were kept.
 
+**Goal** (user, 2026-12-15). The experiments look for a better use of databases (DuckDB, LanceDB, SQLite) with S3
+as the object backing store. Prefer DB-native configurations (the engine's own indexes, pruning, full-text search,
+layouts it exploits) to more custom reader code; a candidate that matches the scorecard with far less custom code
+is a win, and every proposal states how much custom code it adds or removes.
+
 **Exploration and screening** (user, 2026-12-15: explore diverse candidates, escape local minima, use past
 experiments intelligently). Every review round:
 1. Builds a candidate pool of at least 6 ideas spanning at least 3 *system families* (store layout, engine/index
