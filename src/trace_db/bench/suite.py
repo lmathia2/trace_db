@@ -255,7 +255,8 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
 
 
 def launch(exp_id: str, title: str, question: str, spec: dict[str, Any], *, parent: str | None, store_gb: float,
-           index_gb: float, reps: int = 5, port: int = 8400) -> dict[str, Any]:  # fmt: skip
+           index_gb: float, reps: int = 5, port: int = 8400,
+           remeasure_of: str | None = None) -> dict[str, Any]:  # fmt: skip
     """Make the experiment, mark it running in the queue, run the suite, score it and decide keep or discard."""
     if (ledger.ROOT / exp_id / "experiment.json").exists():
         exp = ledger.load(exp_id)  # resume: repetitions and chunks already written are skipped
@@ -266,9 +267,19 @@ def launch(exp_id: str, title: str, question: str, spec: dict[str, Any], *, pare
     (ledger.ROOT / exp_id / "run.json").write_text(json.dumps({"pid": os.getpid(), "port": port, "at": time.time()}))
     ledger.set_status(exp_id, "running", started=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     run(exp_id, spec, reps=reps, port=port)  # run.json gets the port actually claimed
-    while parent and not (ledger.ROOT / parent / "scorecard.json").exists():  # decide only against a decided parent
+    # decide only against a decided parent
+    while parent and not remeasure_of and not (ledger.ROOT / parent / "scorecard.json").exists():
         time.sleep(60)
     card = ledger.score(exp)
+    if remeasure_of:  # same code on a new instrument: scored, not judged; the best's re-measure is the new best
+        why = f"REMEASURE of {remeasure_of} on {ledger.instrument_of(exp.meta)}"
+        if ledger.best() == remeasure_of:
+            (ledger.ROOT / "best.json").write_text(json.dumps({"id": exp_id, "since": ledger._now()}))
+            why += "; current best on this instrument"
+        exp.finish(why)
+        ledger.set_status(exp_id, "done", finished=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                          decision="REMEASURE")  # fmt: skip
+        return card
     d = ledger.decide(exp_id)
     exp.finish(f"{d['status']}: {d['why']}")
     ledger.set_status(exp_id, "done", finished=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), decision=d["status"])
@@ -303,7 +314,7 @@ def main() -> None:
         return
     e = next(x for x in ledger.queue() if x["id"] == a.exp)
     launch(a.exp, e["title"], e["question"], e["spec"], parent=e.get("parent"), store_gb=e["store_gb"],
-           index_gb=e["index_gb"], reps=a.reps, port=a.port)  # fmt: skip
+           index_gb=e["index_gb"], reps=a.reps, port=a.port, remeasure_of=e.get("remeasure_of"))  # fmt: skip
 
 
 if __name__ == "__main__":
