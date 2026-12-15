@@ -45,8 +45,19 @@ query, one repetition of each side, so the interval covers both the query mix an
 A metric is **better** if its whole interval is below 1 (below 0 for over5) and **worse** if its whole interval is
 more than 5% above 1 (above 0 for over5). Each query class's time ratio is checked for "worse" the same way.
 
+**Space against time.** Time is worth three times space (`SPACE_TIME` = 1/3), on point estimates: a store that
+grows by g% is not counted worse if some time metric (all, look-ups, other, p95) is significantly better by at least
+g/3 %; a time metric that is worse by d% is not counted worse if the store shrinks by at least 3d%. Index size
+follows the store. A traded metric is marked "traded": it no longer blocks KEEP and leaves the count of metrics.
+Correctness, queries over 5 s and per-class regressions are never traded.
+
+**Decisive wins.** The report's goals are every query under 5 s and fast queries from S3. A candidate with fewer
+queries over 5 s (whole interval below 0), or a time ratio (all, other, or p95) whose whole interval is at or below
+0.8, is kept without the majority rule, as long as nothing is worse.
+
 1. **CRASH** if a gate fails: any wrong or failed query in any repetition, or memory over budget.
-2. **KEEP** if it is better on more than half of the headline metrics and no metric or class is worse. It becomes
+2. **KEEP** if nothing (metric or class) is worse after trades, and it is either better on more than half of the
+   remaining headline metrics or has a decisive win. It becomes
    the best, its code is merged, and new candidates start from it.
 3. **DISCARD** otherwise; its code stays on its branch.
 
@@ -76,6 +87,20 @@ running whose process is gone.
 The queue is `runs/experiments/queue.json`, one entry per candidate: priority, memory, dependencies and why.
 When an experiment finishes: score it, decide, run the reviewer, then start the highest-priority candidates that
 fit in 32 GB for all experiments together (keeping 8 GB free). Two suites fit at once.
+
+## Parallelism
+
+Keep the 32 GB busy. Every data job (suite chunks, builds, pilots) runs through `trace_db.bench.guarded`, which
+shares one machine-wide budget (`TRACE_DB_MACHINE_GB`, 32): each job registers its reservation in
+`~/.cache/trace_db/memory/`, and a job starts only if its estimate fits beside the larger of every other job's
+reservation and its measured use, with 8 GB of the system kept free. A job that does not fit waits; nothing has to
+be scheduled by hand. Suite chunks reserve 1.5x what the same chunk used in an earlier repetition (13 GB the first
+time), so a suite typically holds 1-2 GB and only its text-search chunks hold more.
+
+So at all times: up to three suites (CPU: 16 cores; ports 8400, 8420, 8440, ... one block of 20 each), plus
+implementers building and piloting the next candidates. Pilots use their own ledger root
+(`TRACE_DB_RUNS=runs/pilots`) so they stay off the leaderboard. Each chunk's event records the load average, since
+experiments that overlap add timing noise; bytes and requests are unaffected.
 
 ## Tracker steps (Sonnet, low effort)
 

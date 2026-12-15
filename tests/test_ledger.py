@@ -54,13 +54,21 @@ def test_scorecard_compare_decide_board(root: Path) -> None:
     d = ledger.decide("X0003")
     assert d["status"] == "DISCARD" and "worse" in d["why"] and ledger.best() == "X0002"
 
+    # store 10% bigger, scans 3x faster: the growth is bought with time, and the time win is decisive -> KEEP
+    z = ledger.start("z", "q", {"main": {"store_gb": 140.0, "index_gb": 55.0}}, parent="X0002", exp_id="X0005")
+    _suite(z.arm("main"), 0.67, 20.0, seed=5)
+    ledger.score(z)
+    d = ledger.decide("X0005")
+    assert d["status"] == "KEEP" and "traded: store +10%" in d["why"] and "decisive" in d["why"], d
+    (ledger.ROOT / "best.json").write_text(json.dumps({"id": "X0002"}))
+
     # a failed query -> CRASH
     y = ledger.start("y", "q", {"main": {}}, parent="X0002", exp_id="X0004")
     _suite(y.arm("main"), 1.0, 10.0, fail="Q4-30")
     ledger.score(y)
     assert ledger.decide("X0004")["status"] == "CRASH"
 
-    assert ledger.pareto()["Q4_text_search"]["id"] == "X0002"
+    assert ledger.pareto()["Q4_text_search"]["id"] == "X0005"
     (ledger.ROOT / "queue.json").write_text(
         json.dumps([{"id": "X0005", "title": "t", "question": "?", "status": "running"}])
     )
