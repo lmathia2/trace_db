@@ -29,16 +29,38 @@ repetition (times, digest, requests and MB by file kind), job events, and its sc
 
 ## Keep or discard
 
-`ledger.decide` compares a finished experiment with the current best (`runs/experiments/best.json`):
+`ledger.decide` compares a finished experiment with the current best (`runs/experiments/best.json`), metric by
+metric (`ledger.compare`). Each metric is a ratio, candidate over best, lower is better (for queries over 5 s, the
+difference), with a 95% bootstrap interval. Every resample draws the queries with replacement and, for each drawn
+query, one repetition of each side, so the interval covers both the query mix and run-to-run noise.
 
-1. **CRASH** if a gate fails.
-2. **KEEP** if the guards hold and it has fewer queries over 5 s; or the same and at least 10% fewer GB read; or the
-   same and the whole interval of its time ratio below 1. A kept candidate becomes the best, its code is merged, and
-   new candidates start from it.
+| Headline metric | Measure |
+|---|---|
+| time_all, time_lookup, time_scan | Geometric mean of per-query time ratios: all queries, look-ups (Q1, Q2, Q7), the rest |
+| p95_time | p95 over all queries |
+| over5 | Queries over 5 s (difference) |
+| gb_read, requests | S3 bytes and requests, summed over the queries |
+| peak_gb, store_gb, index_gb | Single numbers, no interval: a change counts past 10%, 1% and 1% |
+
+A metric is **better** if its whole interval is below 1 (below 0 for over5) and **worse** if its whole interval is
+more than 5% above 1 (above 0 for over5). Each query class's time ratio is checked for "worse" the same way.
+
+1. **CRASH** if a gate fails: any wrong or failed query in any repetition, or memory over budget.
+2. **KEEP** if it is better on more than half of the headline metrics and no metric or class is worse. It becomes
+   the best, its code is merged, and new candidates start from it.
 3. **DISCARD** otherwise; its code stays on its branch.
 
-Every decision goes to `runs/experiments/decisions.jsonl`. `ledger.pareto` keeps, for each query class, the
-experiment with the lowest p95: a candidate that wins only one class is kept for later combination.
+Each decision and its reasons go to `runs/experiments/decisions.jsonl`, and the full comparison to the
+experiment's `vs_best.json`. `ledger.pareto` keeps, for each query class, the experiment with the lowest p95, so a
+candidate that wins only some metrics or classes can be combined with others later.
+
+## Stopping and resuming
+
+Each query run is written the moment it finishes, so stopping loses at most the queries in flight. To resume, run
+`python -m trace_db.bench.suite <id>` again: repetitions and queries already written are skipped, a half-written
+last line is ignored (that query runs again), and a proxy left on the experiment's port is reused. Each run writes
+its process id to `run.json`; on every iteration the loop calls `ledger.stale()` and restarts any experiment marked
+running whose process is gone.
 
 ## Roles
 

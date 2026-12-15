@@ -1,4 +1,5 @@
 import json
+import random
 from pathlib import Path
 
 import pytest
@@ -12,53 +13,72 @@ def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-def _rows(arm: ledger.Arm, times: dict[str, list[float | None]], mb: float) -> None:
-    for qid, ts in times.items():
-        for rep, s in enumerate(ts):
-            arm.query({"qid": qid, "class": "Q1_trace_open" if qid.startswith("Q1") else "Q4_text_search",
-                       "rep": rep, "s": s, "right": s is not None, "error": None if s is not None else "too_big",
-                       "requests": 10, "mb": mb})  # fmt: skip
+def _suite(arm: ledger.Arm, scan_s: float, mb: float, *, seed: int = 1, fail: str | None = None) -> None:
+    """20 look-ups (0.1 s) and 20 text searches (``scan_s``), 3 repetitions with 5% noise."""
+    rnd = random.Random(seed)
+    for rep in range(3):
+        for i in range(40):
+            qid, cls = (f"Q1-{i}", "Q1_trace_open") if i < 20 else (f"Q4-{i}", "Q4_text_search")
+            s: float | None = (0.1 if i < 20 else scan_s * (1 + i / 40)) * rnd.uniform(0.95, 1.05)
+            if qid == fail and rep == 0:
+                s = None
+            arm.query({"qid": qid, "class": cls, "rep": rep, "s": s, "right": s is not None,
+                       "error": None if s is not None else "too_big", "requests": 10 if i < 20 else 100,
+                       "mb": 1.0 if i < 20 else mb})  # fmt: skip
     arm.event("job", peak_gb=3.5)
 
 
-def test_v4_scorecard_parent_and_board(root: Path) -> None:
-    base = ledger.start("base", "q", {"main": {"store_gb": 182.4}}, exp_id="X0001", total=10)
-    _rows(base.arm("main"), {"Q1-0": [0.1, 0.1], "Q4-0": [6.0, 4.0], "Q4-1": [20.0, 30.0]}, 100.0)
-    ledger.score(base)
-    cand = ledger.start("cand", "q", {"main": {"store_gb": 127.0}}, parent="X0001", exp_id="X0002")
-    _rows(cand.arm("main"), {"Q1-0": [0.1, 0.1], "Q4-0": [1.0, 1.0], "Q4-1": [None, 3.0]}, 50.0)
-    card = cand.finish("faster")
-    c = card["arms"]["main"]
-    assert c["queries"] == 3 and c["right"] == 2 and c["errors"] == 1
-    assert (c["over5_min"], c["over5_max"]) == (0, 1)  # rep 0: Q4-1 failed counts as over; rep 1: none
-    assert c["lookup_median_s"] == 0.1 and c["peak_gb"] == 3.5 and c["store_gb"] == 127.0
-    v = card["vs_parent"]["main"]
-    assert v["paired"] == 2 and v["time_ratio"] < 1 and v["ratio_lo"] <= v["time_ratio"] <= v["ratio_hi"]
-    assert v["worst_mb_ratio"] == 0.5 and v["worst_p95_failed"] and not v["guards_ok"]  # Q4-1 failed once
+def test_scorecard_compare_decide_board(root: Path) -> None:
+    a = ledger.start("base", "q", {"main": {"store_gb": 182.4, "index_gb": 60.0}}, exp_id="X0001", total=120)
+    _suite(a.arm("main"), 6.0, 100.0)
+    ledger.score(a)
+    assert ledger.decide("X0001")["status"] == "KEEP"
+    c = a.arm("main")
+    card = json.loads((a.dir / "scorecard.json").read_text())["arms"]["main"]
+    assert card["right"] == 40 and card["over5_median"] == 20 and card["peak_gb"] == 3.5
+
+    # faster scans, less read, smaller store: better on most metrics, nothing worse -> KEEP
+    b = ledger.start("b", "q", {"main": {"store_gb": 127.0, "index_gb": 41.0}}, parent="X0001", exp_id="X0002")
+    _suite(b.arm("main"), 2.0, 50.0, seed=2)
+    card_b = ledger.score(b)
+    v = card_b["vs_parent"]["main"]
+    assert v["metrics"]["time_scan"]["verdict"] == "better" and v["metrics"]["time_lookup"]["verdict"] == "same"
+    assert v["keep"] and not v["worse"]
+    d = ledger.decide("X0002")
+    assert d["status"] == "KEEP" and "better on" in d["why"] and ledger.best() == "X0002"
+
+    # only the store is smaller, scans 30% slower -> DISCARD (a class is significantly worse)
+    x = ledger.start("x", "q", {"main": {"store_gb": 100.0, "index_gb": 41.0}}, parent="X0002", exp_id="X0003")
+    _suite(x.arm("main"), 2.6, 50.0, seed=3)
+    ledger.score(x)
+    d = ledger.decide("X0003")
+    assert d["status"] == "DISCARD" and "worse" in d["why"] and ledger.best() == "X0002"
+
+    # a failed query -> CRASH
+    y = ledger.start("y", "q", {"main": {}}, parent="X0002", exp_id="X0004")
+    _suite(y.arm("main"), 1.0, 10.0, fail="Q4-30")
+    ledger.score(y)
+    assert ledger.decide("X0004")["status"] == "CRASH"
+
+    assert ledger.pareto()["Q4_text_search"]["id"] == "X0002"
     (ledger.ROOT / "queue.json").write_text(
-        json.dumps([{"id": "X0003", "title": "t", "question": "?", "memory_gb": 14}])
+        json.dumps([{"id": "X0005", "title": "t", "question": "?", "status": "running"}])
     )
+    assert [e["id"] for e in ledger.stale()] == ["X0005"]  # no run.json: its process is gone
     assert "X0002" in ledger.board(root / "b.md").read_text()
     dashboard.write()
     rows = json.loads((ledger.ROOT / "scorecards.json").read_text())["rows"]
-    assert {r["key"] for r in rows} == {"X0001/main", "X0002/main"}
-    assert any(r["guards"] == "failed" for r in rows)
-    assert "Infinity" not in (ledger.ROOT / "X0002" / "scorecard.json").read_text()
-    assert any("worktree add" in x for x in ledger.replay("X0002"))
+    assert {r["key"] for r in rows} >= {"X0001/main", "X0002/main"}
+    assert next(r for r in rows if r["id"] == "X0002")["vs_time_scan"].endswith("+")
+    assert "Infinity" not in (ledger.ROOT / "X0004" / "scorecard.json").read_text()
+    assert len(c.rows()) == 120
 
 
-def test_keep_discard_and_pareto(root: Path) -> None:
-    a = ledger.start("a", "q", {"main": {}}, exp_id="X0001")
-    _rows(a.arm("main"), {"Q1-0": [0.1, 0.1], "Q4-0": [6.0, 6.0]}, 100.0)
-    ledger.score(a)
-    assert ledger.decide("X0001")["status"] == "KEEP" and ledger.best() == "X0001"
-    b = ledger.start("b", "q", {"main": {}}, parent="X0001", exp_id="X0002")
-    _rows(b.arm("main"), {"Q1-0": [0.1, 0.1], "Q4-0": [2.0, 2.0]}, 100.0)
-    ledger.score(b)
-    assert ledger.decide("X0002")["status"] == "KEEP" and ledger.best() == "X0002"
-    c = ledger.start("c", "q", {"main": {}}, parent="X0002", exp_id="X0003")
-    _rows(c.arm("main"), {"Q1-0": [0.05, 0.05], "Q4-0": [None, 3.0]}, 100.0)
-    ledger.score(c)
-    assert ledger.decide("X0003")["status"] == "CRASH" and ledger.best() == "X0002"
-    front = ledger.pareto()
-    assert front["Q4_text_search"]["id"] == "X0002" and front["Q1_trace_open"]["id"] in ("X0001", "X0002")
+def test_torn_line_is_skipped_and_next_row_starts_fresh(root: Path) -> None:
+    a = ledger.start("t", "q", {"main": {}}, exp_id="X0001")
+    arm = a.arm("main")
+    arm.query({"qid": "Q1-0", "class": "Q1_trace_open", "rep": 0, "s": 0.1, "right": True})
+    with (arm.dir / "queries.jsonl").open("a") as f:
+        f.write('{"qid": "Q1-1", "cla')  # process stopped mid-write
+    arm.query({"qid": "Q1-2", "class": "Q1_trace_open", "rep": 0, "s": 0.1, "right": True})
+    assert [r["qid"] for r in arm.rows()] == ["Q1-0", "Q1-2"]

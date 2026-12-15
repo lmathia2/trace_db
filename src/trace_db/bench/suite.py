@@ -83,7 +83,13 @@ def _job(a: dict[str, Any]) -> int:
     return len(a["queries"])
 
 
-def _proxy(port: int) -> subprocess.Popen[bytes]:
+def _proxy(port: int) -> subprocess.Popen[bytes] | None:
+    """Start the experiment's proxy; reuse one a stopped run left on the port (it only forwards and counts)."""
+    try:
+        s3local.counts(port=port)
+        return None
+    except OSError:
+        pass
     p = subprocess.Popen([sys.executable, "-m", "trace_db.bench.s3local", "proxy", "--port", str(port)],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # fmt: skip
     for _ in range(50):
@@ -126,7 +132,8 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
                                             "rep": rep, "s": None, "right": False, "digest": None,
                                             "error": f"{r1.status}: {str(r1.value)[:150]}"})  # fmt: skip
     finally:
-        proxy.terminate()
+        if proxy:
+            proxy.terminate()
 
 
 def launch(exp_id: str, title: str, question: str, spec: dict[str, Any], *, parent: str | None, store_gb: float,
@@ -138,6 +145,7 @@ def launch(exp_id: str, title: str, question: str, spec: dict[str, Any], *, pare
         exp = ledger.start(title, question, {"main": spec | {"store_gb": store_gb, "index_gb": index_gb}},
                            parent=parent, queries=QUERIES, exp_id=exp_id, total=reps * len(queries()),
                            command=[sys.executable, "-m", "trace_db.bench.suite", exp_id])  # fmt: skip
+    (ledger.ROOT / exp_id / "run.json").write_text(json.dumps({"pid": os.getpid(), "port": port, "at": time.time()}))
     ledger.set_status(exp_id, "running", started=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     run(exp_id, spec, reps=reps, port=port)
     while parent and not (ledger.ROOT / parent / "scorecard.json").exists():  # decide only against a decided parent

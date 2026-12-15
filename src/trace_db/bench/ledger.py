@@ -101,6 +101,17 @@ def _next_id() -> str:
     return f"X{max(n, default=0) + 1:04d}"
 
 
+def _jsonl(p: Path) -> list[dict[str, Any]]:
+    """Rows of a JSON-lines file; a line cut short by a stopped process is skipped (its query runs again)."""
+    out = []
+    for x in p.read_text().splitlines() if p.exists() else []:
+        try:
+            out.append(json.loads(x))
+        except json.JSONDecodeError:
+            continue
+    return out
+
+
 class Arm:
     """One arm of an experiment: query rows, events and answers, each appended and flushed as it happens."""
 
@@ -110,8 +121,14 @@ class Arm:
         self.dir.mkdir(parents=True, exist_ok=True)
 
     def _append(self, file: str, row: dict[str, Any]) -> None:
-        with (self.dir / file).open("a") as f:
-            f.write(json.dumps(row, default=str) + "\n")
+        p = self.dir / file
+        torn = False  # a process stopped mid-write leaves a last line without its newline: start on a fresh line
+        if p.exists() and p.stat().st_size:
+            with p.open("rb") as f:
+                f.seek(-1, 2)
+                torn = f.read(1) != b"\n"
+        with p.open("a") as f:
+            f.write(("\n" if torn else "") + json.dumps(row, default=str) + "\n")
 
     def query(self, row: dict[str, Any]) -> None:
         """A finished query: qid, class, s, right, plus whatever was counted (requests, mb, peak_gb, error...)."""
@@ -125,8 +142,7 @@ class Arm:
             f.write(json.dumps({"qid": qid, "answer": answer}, default=str) + "\n")
 
     def rows(self) -> list[dict[str, Any]]:
-        p = self.dir / "queries.jsonl"
-        return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
+        return _jsonl(self.dir / "queries.jsonl")
 
 
 class Experiment:
@@ -237,7 +253,6 @@ def load(eid: str) -> Experiment:
 # --------------------------------------------------------------------------- scorecard (v4)
 
 LOOKUPS = ("Q1_trace_open", "Q2_call_input", "Q7_reconstruct")
-P95_GUARD, BYTES_GUARD = 1.25, 1.10  # docs/BENCHMARK.md, hill-climbing rule 3
 
 
 def _q(xs: list[float], p: float) -> float | None:
@@ -320,44 +335,130 @@ def _arm_card(rows: list[dict[str, Any]], events: list[dict[str, Any]]) -> dict[
     }
 
 
-def _vs(base: dict[str, dict[str, Any]], cand: dict[str, dict[str, Any]], seed: int = 7) -> dict[str, Any]:
-    """Paired comparison on the queries both answered: geometric mean of per-query time ratios with a 95% bootstrap
-    interval over queries, and the worst class by p95 time and by median MB read (the BENCHMARK.md guards)."""
-    import random
+REGRESS_TOL = 0.05  # a metric regresses only if its whole interval is more than 5% worse
+FIXED_TOL = {"store_gb": 0.01, "index_gb": 0.01, "peak_gb": 0.10}  # single numbers, no interval: change beyond this
+MOST = 0.5  # KEEP needs significant improvement on more than this share of the headline metrics
+BOOTS = 1000
+HEADLINE = ("time_all", "time_lookup", "time_scan", "p95_time", "over5", "gb_read", "requests",
+            "peak_gb", "store_gb", "index_gb")  # fmt: skip
 
-    both = [q for q in cand if q in base and math.isfinite(cand[q]["s"]) and math.isfinite(base[q]["s"])]
-    logs = [math.log(max(cand[q]["s"], 1e-3) / max(base[q]["s"], 1e-3)) for q in both]
-    out: dict[str, Any] = {"paired": len(both)}
-    if logs:
-        rnd = random.Random(seed)
-        boots = sorted(sum(rnd.choice(logs) for _ in logs) / len(logs) for _ in range(1000))
-        out |= {"time_ratio": round(math.exp(sum(logs) / len(logs)), 3),
-                "ratio_lo": round(math.exp(boots[24]), 3), "ratio_hi": round(math.exp(boots[974]), 3)}  # fmt: skip
-    worst_t, worst_b = (None, 0.0), (None, 0.0)
-    for c in {v["class"] for v in cand.values()}:
-        bt = _q([v["s"] for v in base.values() if v["class"] == c], 0.95)
-        ct = _q([v["s"] for v in cand.values() if v["class"] == c], 0.95)
-        if bt and ct and math.isfinite(bt) and bt > 0.05:
-            r = ct / bt
-            if r > worst_t[1]:
-                worst_t = (c, r)
-        bb = _med([v["mb"] for v in base.values() if v["class"] == c and v["mb"] is not None])
-        cb = _med([v["mb"] for v in cand.values() if v["class"] == c and v["mb"] is not None])
-        if bb and cb is not None and bb > 0.1 and cb / bb > worst_b[1]:
-            worst_b = (c, cb / bb)
-    failed = worst_t[0] is not None and not math.isfinite(worst_t[1])  # a query of that class failed in a repetition
-    out |= {"worst_p95_class": worst_t[0], "worst_p95_failed": failed,
-            "worst_p95_ratio": round(worst_t[1], 3) if worst_t[0] and not failed else None,
-            "worst_mb_class": worst_b[0], "worst_mb_ratio": round(worst_b[1], 3) if worst_b[0] else None}  # fmt: skip
-    out["guards_ok"] = (
-        not failed and (out["worst_p95_ratio"] or 0) <= P95_GUARD and (out["worst_mb_ratio"] or 0) <= BYTES_GUARD
-    )
+
+def _byq(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        q = out.setdefault(r["qid"], {"class": r["class"], "s": [], "mb": [], "req": []})
+        if r.get("s") is not None and not r.get("error"):
+            q["s"].append(r["s"])
+        if r.get("mb") is not None:
+            q["mb"].append(r["mb"])
+            q["req"].append(r.get("requests") or 0)
     return out
 
 
+def compare(best_rows: list[dict[str, Any]], cand_rows: list[dict[str, Any]], best_card: dict[str, Any],
+            cand_card: dict[str, Any], seed: int = 7) -> dict[str, Any]:  # fmt: skip
+    """Every scorecard metric of the candidate against the best, as a ratio (candidate / best, lower is better; for
+    queries over 5 s the difference) with a 95% bootstrap interval. Each resample draws queries with replacement and,
+    for every drawn query, one repetition of each side, so the interval covers query mix and run-to-run noise.
+    Per-class time ratios are checked for regressions too. Verdict per metric: better (whole interval below 1),
+    worse (whole interval above 1 + REGRESS_TOL), else same."""
+    import random
+
+    b, c = _byq(best_rows), _byq(cand_rows)
+    qs = sorted(q for q in c if q in b and b[q]["s"] and c[q]["s"])
+    if not qs:
+        return {"paired": 0, "metrics": {}, "classes": {}, "better": [], "worse": [], "keep": False}
+    look = [i for i, q in enumerate(qs) if c[q]["class"] in LOOKUPS]
+    classes = sorted({c[q]["class"] for q in qs})
+    cls_of = [classes.index(c[q]["class"]) for q in qs]
+    mb_b = [_med(b[q]["mb"]) or 0.0 for q in qs]
+    mb_c = [_med(c[q]["mb"]) or 0.0 for q in qs]
+    rq_b = [_med(b[q]["req"]) or 0.0 for q in qs]
+    rq_c = [_med(c[q]["req"]) or 0.0 for q in qs]
+
+    def stats(idx: list[int], tb: list[float], tc: list[float]) -> dict[str, float]:
+        logs = [math.log(max(tc[k], 1e-3) / max(tb[k], 1e-3)) for k in range(len(idx))]
+        lk = [x for x, i in zip(logs, idx, strict=True) if i in look_set]
+        sc = [x for x, i in zip(logs, idx, strict=True) if i not in look_set]
+        out = {
+            "time_all": math.exp(sum(logs) / len(logs)),
+            "time_lookup": math.exp(sum(lk) / len(lk)) if lk else 1.0,
+            "time_scan": math.exp(sum(sc) / len(sc)) if sc else 1.0,
+            "p95_time": (_q(tc, 0.95) or 0) / max(_q(tb, 0.95) or 1e-3, 1e-3),
+            "over5": float(sum(t > SLOW_S for t in tc) - sum(t > SLOW_S for t in tb)),
+            "gb_read": sum(mb_c[i] for i in idx) / max(sum(mb_b[i] for i in idx), 1e-6),
+            "requests": sum(rq_c[i] for i in idx) / max(sum(rq_b[i] for i in idx), 1e-6),
+        }
+        per: dict[int, list[float]] = {}
+        for x, i in zip(logs, idx, strict=True):
+            per.setdefault(cls_of[i], []).append(x)
+        for k, xs in per.items():
+            out[f"class:{classes[k]}"] = math.exp(sum(xs) / len(xs))
+        return out
+
+    look_set = set(look)
+    n = len(qs)
+    allidx = list(range(n))
+    point = stats(allidx, [_med(b[q]["s"]) or 0 for q in qs], [_med(c[q]["s"]) or 0 for q in qs])
+    rnd = random.Random(seed)
+    boots: dict[str, list[float]] = {}
+    for _ in range(BOOTS):
+        idx = [rnd.randrange(n) for _ in allidx]
+        s = stats(idx, [rnd.choice(b[qs[i]]["s"]) for i in idx], [rnd.choice(c[qs[i]]["s"]) for i in idx])
+        for k, v in s.items():
+            boots.setdefault(k, []).append(v)
+
+    def verdict(k: str, lo: float, hi: float) -> str:
+        if k == "over5":
+            return "better" if hi < 0 else "worse" if lo > 0 else "same"
+        return "better" if hi < 1 else "worse" if lo > 1 + REGRESS_TOL else "same"
+
+    metrics: dict[str, dict[str, Any]] = {}
+    cls: dict[str, dict[str, Any]] = {}
+    for k, v in point.items():
+        xs = sorted(boots.get(k, [v]))
+        lo, hi = xs[int(0.025 * len(xs))], xs[min(len(xs) - 1, int(0.975 * len(xs)))]
+        if k.startswith("class:") and len(xs) < BOOTS // 2:  # class too small to be drawn in most resamples
+            lo, hi = min(lo, v), max(hi, v)
+        row = {"value": round(v, 3), "lo": round(lo, 3), "hi": round(hi, 3), "verdict": verdict(k, lo, hi)}
+        (cls if k.startswith("class:") else metrics)[k.removeprefix("class:")] = row
+    for k, tol in FIXED_TOL.items():
+        x, y = best_card.get(k), cand_card.get(k)
+        if x and y is not None:
+            r = y / x
+            metrics[k] = {"value": round(r, 3), "lo": round(r, 3), "hi": round(r, 3),
+                          "verdict": "better" if r < 1 - tol else "worse" if r > 1 + tol else "same"}  # fmt: skip
+    better = [k for k in HEADLINE if metrics.get(k, {}).get("verdict") == "better"]
+    worse = [k for k in metrics if metrics[k]["verdict"] == "worse"] + [
+        f"class {k}" for k in cls if cls[k]["verdict"] == "worse"
+    ]
+    counted = [k for k in HEADLINE if k in metrics]
+    return {
+        "paired": n,
+        "metrics": metrics,
+        "classes": cls,
+        "better": better,
+        "worse": worse,
+        "counted": len(counted),
+        "keep": not worse and len(better) > MOST * len(counted),
+    }
+
+
+def _why(v: dict[str, Any]) -> str:
+    m = v["metrics"]
+
+    def f(k: str) -> str:
+        x = m[k]
+        return f"{k} {x['value']} [{x['lo']}, {x['hi']}]"
+
+    s = f"better on {len(v['better'])} of {v['counted']}: " + (", ".join(f(k) for k in v["better"]) or "none")
+    if v["worse"]:
+        s += "; worse: " + ", ".join(f(k) if k in m else k for k in v["worse"])
+    return s
+
+
 def _events(arm: Arm) -> list[dict[str, Any]]:
-    p = arm.dir / "trace.jsonl"
-    return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
+    return _jsonl(arm.dir / "trace.jsonl")
 
 
 def score(exp: Experiment) -> dict[str, Any]:
@@ -371,8 +472,10 @@ def score(exp: Experiment) -> dict[str, Any]:
     parent = m.get("parent")
     if parent and (ROOT / parent / "experiment.json").exists():
         p = load(parent)
-        prow = per_query(p.arm(p.arms()[0]).rows()) if p.arms() else {}
-        card["vs_parent"] = {a: _vs(prow, per_query(exp.arm(a).rows())) for a in exp.arms()} if prow else {}
+        pc = json.loads((p.dir / "scorecard.json").read_text()) if (p.dir / "scorecard.json").exists() else None
+        if pc and p.arms():
+            prow, pcard = p.arm(p.arms()[0]).rows(), next(iter(pc["arms"].values()))
+            card["vs_parent"] = {a: compare(prow, exp.arm(a).rows(), pcard, card["arms"][a]) for a in exp.arms()}
     card["headline"] = {a: {k: c.get(k) for k in ("right", "queries", "over5_median", "over5_min", "over5_max",
                                                    "lookup_median_s", "gb_read_total", "store_gb")}
                         for a, c in card["arms"].items()}  # fmt: skip
@@ -391,10 +494,11 @@ def markdown(card: dict[str, Any], meta: dict[str, Any]) -> str:
     for a, c in card["arms"].items():
         out.append(f"| {a} | " + " | ".join("" if c.get(k) is None else str(c.get(k)) for k in cols) + " |")
     for a, v in card.get("vs_parent", {}).items():
-        out += ["", f"**{a} against {meta['parent']}**: time ratio {v.get('time_ratio')} "
-                f"[{v.get('ratio_lo')}, {v.get('ratio_hi')}] over {v['paired']} queries; worst class p95 "
-                f"{v['worst_p95_class']} x{v['worst_p95_ratio']}, MB {v['worst_mb_class']} x{v['worst_mb_ratio']}; "
-                f"guards {'ok' if v['guards_ok'] else 'FAILED'}"]  # fmt: skip
+        out += ["", f"**{a} against {meta['parent']}** ({v['paired']} queries; ratio candidate/parent, lower is "
+                "better; 95% interval over queries and repetitions):", "",
+                "| metric | value | 95% interval | verdict |", "|---|---|---|---|"]  # fmt: skip
+        for k, x in list(v["metrics"].items()) + [(f"class {k}", x) for k, x in v["classes"].items()]:
+            out.append(f"| {k} | {x['value']} | [{x['lo']}, {x['hi']}] | {x['verdict']} |")
     return "\n".join(out) + "\n"
 
 
@@ -540,24 +644,6 @@ def passes(c: dict[str, Any]) -> bool:
     return c["right"] == c["queries"] and c["queries"] > 0 and (c.get("peak_gb") or 0) <= BUDGET_GB
 
 
-def better(c: dict[str, Any], v: dict[str, Any], b: dict[str, Any]) -> tuple[bool, str]:
-    """Is the candidate card ``c`` (with ``v`` = its comparison with the current best) better than the best ``b``?
-    In order: fewer queries over 5 s (median over repetitions); the same, and at least 10% fewer GB read from S3;
-    the same, and the time ratio's whole 95% interval below 1. The per-class guards must hold in every case."""
-    if not v.get("guards_ok", False):
-        return False, f"guard: class {v.get('worst_p95_class')} p95 x{v.get('worst_p95_ratio')}, " \
-                      f"{v.get('worst_mb_class')} MB x{v.get('worst_mb_ratio')}"  # fmt: skip
-    if c["over5_median"] < b["over5_median"]:
-        return True, f"over 5 s: {c['over5_median']} < {b['over5_median']}"
-    if c["over5_median"] > b["over5_median"]:
-        return False, f"over 5 s: {c['over5_median']} > {b['over5_median']}"
-    if c["gb_read_total"] <= 0.9 * b["gb_read_total"]:
-        return True, f"GB read {c['gb_read_total']} <= 0.9 x {b['gb_read_total']}"
-    if (v.get("ratio_hi") or 2) < 1:
-        return True, f"time ratio {v['time_ratio']} [{v['ratio_lo']}, {v['ratio_hi']}]"
-    return False, "no clear gain"
-
-
 def best() -> str | None:
     p = ROOT / "best.json"
     return str(json.loads(p.read_text())["id"]) if p.exists() else None
@@ -565,7 +651,9 @@ def best() -> str | None:
 
 def decide(eid: str) -> dict[str, Any]:
     """KEEP (becomes the current best, its code is merged), DISCARD (stays on its branch) or CRASH (failed gates),
-    against the current best. The first experiment that passes the gates becomes the best. Logged in decisions.jsonl."""
+    against the current best: KEEP needs a significant improvement on most headline metrics and no metric or query
+    class significantly worse (``compare``). The first experiment that passes the gates becomes the best.
+    Logged in decisions.jsonl."""
     exp = load(eid)
     card = json.loads((exp.dir / "scorecard.json").read_text())
     c = next(iter(card["arms"].values()))
@@ -577,9 +665,9 @@ def decide(eid: str) -> dict[str, Any]:
     else:
         b = load(cur)
         bc = next(iter(json.loads((b.dir / "scorecard.json").read_text())["arms"].values()))
-        v = _vs(per_query(b.arm(b.arms()[0]).rows()), per_query(exp.arm(exp.arms()[0]).rows()))
-        ok, why = better(c, v, bc)
-        status = "KEEP" if ok else "DISCARD"
+        v = compare(b.arm(b.arms()[0]).rows(), exp.arm(exp.arms()[0]).rows(), bc, c)
+        status, why = ("KEEP" if v["keep"] else "DISCARD"), _why(v)
+        (exp.dir / "vs_best.json").write_text(json.dumps({"best": cur} | v, indent=1))
     if status == "KEEP":
         (ROOT / "best.json").write_text(json.dumps({"id": eid, "since": _now()}))
     out = {"id": eid, "at": _now(), "status": status, "why": why, "best_before": cur}
@@ -603,4 +691,28 @@ def pareto() -> dict[str, dict[str, Any]]:
             p = x["p95_s"]
             if p is not None and p >= 0 and (cls not in out or p < out[cls]["p95_s"]):
                 out[cls] = {"id": d.name, "p95_s": p, "mb_median": x["mb_median"]}
+    return out
+
+
+def alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def stale() -> list[dict[str, Any]]:
+    """Queue entries marked running whose suite process is gone (stopped, killed, machine restarted): restart them
+    with ``python -m trace_db.bench.suite <id>``; finished query runs are kept and skipped."""
+    out = []
+    for e in queue():
+        if e.get("status") != "running":
+            continue
+        p = ROOT / e["id"] / "run.json"
+        pid = json.loads(p.read_text()).get("pid") if p.exists() else None
+        if not pid or not alive(int(pid)):
+            out.append(e)
     return out

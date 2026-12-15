@@ -81,6 +81,14 @@ CARD = ("right", "wrong", "errors", "over5_median", "over5_min", "over5_max", "l
         "max_s", "requests_total", "gb_read_total", "store_gb", "index_gb", "peak_gb", "reps")  # fmt: skip
 
 
+def _ci(v: dict[str, Any], k: str) -> str:
+    x = v.get("metrics", {}).get(k) if v else None
+    if not x:
+        return ""
+    mark = {"better": " +", "worse": " -"}.get(x["verdict"], "")
+    return f"{x['value']} [{x['lo']}, {x['hi']}]{mark}"
+
+
 def cards() -> list[dict[str, Any]]:
     """One row per experiment arm: its v4 scorecard, and how it compares with its parent experiment."""
     out = []
@@ -99,12 +107,10 @@ def cards() -> list[dict[str, Any]]:
                     "arm": arm,
                     "parent": m.get("parent") or "",
                     **{k: c.get(k) for k in CARD},
-                    "time_ratio": v.get("time_ratio"),
-                    "ratio_lo": v.get("ratio_lo"),
-                    "ratio_hi": v.get("ratio_hi"),
-                    "worst_p95_ratio": v.get("worst_p95_ratio"),
-                    "worst_mb_ratio": v.get("worst_mb_ratio"),
-                    "guards": "" if not v else ("ok" if v.get("guards_ok") else "failed"),
+                    **{f"vs_{k}": _ci(v, k) for k in ledger.HEADLINE},
+                    "better_n": len(v["better"]) if v else None,
+                    "worse_n": len(v["worse"]) if v else None,
+                    "worse": ", ".join(v.get("worse", [])),
                     "decision": m.get("decision", ""),
                     "best": "yes" if ledger.best() == m["id"] else "",
                     "slowest": ", ".join(f"{w['qid']} {w['s']} s" for w in c.get("slowest", [])[:3]),
