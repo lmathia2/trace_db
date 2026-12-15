@@ -71,6 +71,10 @@ candidate that wins only some metrics or classes can be combined with others lat
 
 ## Stopping and resuming
 
+Transient failures (S3 timeouts, refused connections, and DuckDB's own "Out of Memory Error", which it hits
+nondeterministically) are rerun once on resume in a fresh process, for every experiment alike; the rerun's result counts.
+
+
 Each query run is written the moment it finishes, so stopping loses at most the queries in flight. To resume, run
 `python -m trace_db.bench.suite <id>` again: repetitions and queries already written are skipped, a half-written
 last line is ignored (that query runs again), and a proxy left on the experiment's port is reused. Each run writes
@@ -122,6 +126,15 @@ outputs once the experiment is decided. Source data, unlisted stores and the led
 new kind of output is created, add it to the entry's `artifacts` when the entry is queued. Check `df` each
 iteration; SeaweedFS refuses writes when the disk is nearly full (compact it with
 `curl "http://127.0.0.1:9333/vol/vacuum?garbageThreshold=0.05"` after deleting from it).
+
+**Source copy.** Since 2026-12-15 the Parquet store `data/stores/v3-full/parquet_unnested` is the source copy of
+the v3 corpus: `rebuild_corpus verify` showed all 1923 corpus shards rebuild byte for byte (16.6M lines, 1.33 TB
+decompressed), so the 208 GB of zstd shards were deleted. Never rewrite or delete the store's base files;
+experiments only add files. Anything that reads `data/corpus/v3-pool/shards` needs them exported first:
+`python -m trace_db.bench.rebuild_corpus export --store data/stores/v3-full/parquet_unnested --corpus
+data/corpus/v3-pool --layout data/corpus/v3-pool/layout.parquet --out data/corpus/v3-pool/shards`, checked
+against `shards.sha256.jsonl`. See `data/corpus/v3-pool/SOURCE.md`. The raw downloads (`data/raw/hf`,
+`data/raw/leaderboard`) were deleted the same day.
 
 ## Tracker steps (Sonnet, low effort)
 
