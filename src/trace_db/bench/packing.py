@@ -21,7 +21,9 @@ compared with the originals. A step counts as restored only if that holds and it
 
 from __future__ import annotations
 
+import contextlib
 import json
+import threading
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -45,6 +47,8 @@ LAYOUTS = ("a", "b", "c", "cf")
 BLOCKS = (1 << 20, 4 << 20, 16 << 20, 64 << 20)
 LEVEL = 3
 NULL = 0xFFFFFFFF
+HUGE = 128 << 20  # a block this large (one huge step) is built by one thread at a time: it is copied several times
+_HUGE_LOCK = threading.Lock()
 
 
 def block_name(size: int) -> str:
@@ -239,25 +243,30 @@ def _pack_blocks(x: _Source, b: int, path: Path | None) -> tuple[dict[str, Any],
     import pyarrow.compute as pc
 
     k = Sink(b, path)
+
+    def big(lo: int, hi: int) -> Any:
+        return _HUGE_LOCK if int(x.rowsz[lo:hi].sum()) > HUGE else contextlib.nullcontext()
+
     if x.layout == "a":
         for lo, hi in cuts(x.rowsz, b):
-            t = time.perf_counter()
-            k.put(
-                [m.slice(lo, hi - lo) for m in x.meta] + [x.texts.take(i.slice(lo, hi - lo)) for i in x.idcols], True, t
-            )
+            with big(lo, hi):
+                t = time.perf_counter()
+                fields = [m.slice(lo, hi - lo) for m in x.meta]
+                k.put(fields + [x.texts.take(i.slice(lo, hi - lo)) for i in x.idcols], True, t)
     elif x.layout in ("b", "cf"):
         for lo, hi in cuts(x.rowsz, b):
-            t = time.perf_counter()
-            order = pc.sort_indices(x.kind.slice(lo, hi - lo), sort_keys=[(c, "ascending") for c in KIND])
-            o = order.to_numpy()
-            pos = fixed(o.astype(np.int32))  # row i of the block was row pos[i]
-            fields = [m.slice(lo, hi - lo).take(order) for m in x.meta]
-            if x.layout == "b":
-                fields += [x.texts.take(i.slice(lo, hi - lo).take(order)) for i in x.idcols]
-            else:
-                assert x.ids is not None
-                fields += [fixed(x.ids[lo:hi][o, j]) for j in range(x.ids.shape[1])]
-            k.put([pos, *fields], False, t)
+            with big(lo, hi):
+                t = time.perf_counter()
+                order = pc.sort_indices(x.kind.slice(lo, hi - lo), sort_keys=[(c, "ascending") for c in KIND])
+                o = order.to_numpy()
+                pos = fixed(o.astype(np.int32))  # row i of the block was row pos[i]
+                fields = [m.slice(lo, hi - lo).take(order) for m in x.meta]
+                if x.layout == "b":
+                    fields += [x.texts.take(i.slice(lo, hi - lo).take(order)) for i in x.idcols]
+                else:
+                    assert x.ids is not None
+                    fields += [fixed(x.ids[lo:hi][o, j]) for j in range(x.ids.shape[1])]
+                k.put([pos, *fields], False, t)
     else:
         assert x.ids is not None
         for lo, hi in cuts(x.rowsz, b):
@@ -267,7 +276,8 @@ def _pack_blocks(x: _Source, b: int, path: Path | None) -> tuple[dict[str, Any],
     if x.layout in ("c", "cf"):
         assert x.tsz is not None
         for lo, hi in cuts(x.tsz, b):
-            k.put([x.texts_c.slice(lo, hi - lo)], True, time.perf_counter())
+            with _HUGE_LOCK if int(x.tsz[lo:hi].sum()) > HUGE else contextlib.nullcontext():
+                k.put([x.texts_c.slice(lo, hi - lo)], True, time.perf_counter())
     k.close()
     info = {
         "bytes": k.bytes,
