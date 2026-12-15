@@ -24,6 +24,8 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -219,6 +221,66 @@ def step_json(steps_path: Path, tmp: Path, per_column: bool) -> tuple[Any, list[
     return pa.table(cols_out, names=names), names, all_ok
 
 
+@dataclass
+class _Source:
+    layout: str
+    meta: list[Any]
+    idcols: list[Any]
+    texts: Any
+    kind: Any
+    rowsz: np.ndarray
+    ids: np.ndarray | None
+    texts_c: Any
+    tsz: np.ndarray | None
+
+
+def _pack_blocks(x: _Source, b: int, path: Path | None) -> tuple[dict[str, Any], bool]:
+    """One source in one layout and block size: sizes, seconds (without the shared reading), restored."""
+    import pyarrow.compute as pc
+
+    k = Sink(b, path)
+    if x.layout == "a":
+        for lo, hi in cuts(x.rowsz, b):
+            t = time.perf_counter()
+            k.put(
+                [m.slice(lo, hi - lo) for m in x.meta] + [x.texts.take(i.slice(lo, hi - lo)) for i in x.idcols], True, t
+            )
+    elif x.layout in ("b", "cf"):
+        for lo, hi in cuts(x.rowsz, b):
+            t = time.perf_counter()
+            order = pc.sort_indices(x.kind.slice(lo, hi - lo), sort_keys=[(c, "ascending") for c in KIND])
+            o = order.to_numpy()
+            pos = fixed(o.astype(np.int32))  # row i of the block was row pos[i]
+            fields = [m.slice(lo, hi - lo).take(order) for m in x.meta]
+            if x.layout == "b":
+                fields += [x.texts.take(i.slice(lo, hi - lo).take(order)) for i in x.idcols]
+            else:
+                assert x.ids is not None
+                fields += [fixed(x.ids[lo:hi][o, j]) for j in range(x.ids.shape[1])]
+            k.put([pos, *fields], False, t)
+    else:
+        assert x.ids is not None
+        for lo, hi in cuts(x.rowsz, b):
+            t = time.perf_counter()
+            k.put([m.slice(lo, hi - lo) for m in x.meta] + [fixed(x.ids[lo:hi])], True, t)
+    refs_bytes = k.bytes
+    if x.layout in ("c", "cf"):
+        assert x.tsz is not None
+        for lo, hi in cuts(x.tsz, b):
+            k.put([x.texts_c.slice(lo, hi - lo)], True, time.perf_counter())
+    k.close()
+    info = {
+        "bytes": k.bytes,
+        "payload": k.payload,
+        "blocks": k.blocks,
+        "write_s": k.build_s + k.comp_s,
+        "compress_s": round(k.comp_s, 3),
+        "check_s": round(k.check_s, 3),
+        **({"refs_bytes": refs_bytes, "texts_raw": int(x.tsz.sum())} if x.tsz is not None else {}),
+    }
+    return info, k.restored
+
+
 def pack_shard(a: dict[str, Any]) -> dict[str, Any]:
     """One shard, one layout, every block size. Returns per source: bytes, payload bytes, blocks, seconds, restored."""
     import pyarrow as pa
@@ -272,47 +334,18 @@ def pack_shard(a: dict[str, Any]) -> dict[str, Any]:
         restored = json_ok
         name = s.replace("/", "__") + ".zst"
 
-        for b in blocks:
-            k = Sink(b, Path(out_dir) / f"{layout}-{block_name(b)}" / d.name / name if out_dir else None)
-            if layout == "a":
-                for lo, hi in cuts(rowsz, b):
-                    t = time.perf_counter()
-                    k.put(
-                        [m.slice(lo, hi - lo) for m in meta] + [texts.take(x.slice(lo, hi - lo)) for x in idcols],
-                        True,
-                        t,
-                    )
-            elif layout in ("b", "cf"):
-                for lo, hi in cuts(rowsz, b):
-                    t = time.perf_counter()
-                    order = pc.sort_indices(kind.slice(lo, hi - lo), sort_keys=[(c, "ascending") for c in KIND])
-                    o = order.to_numpy()
-                    pos = fixed(o.astype(np.int32))  # row i of the block was row pos[i]
-                    fields = [m.slice(lo, hi - lo).take(order) for m in meta]
-                    if layout == "b":
-                        fields += [texts.take(x.slice(lo, hi - lo).take(order)) for x in idcols]
-                    else:
-                        fields += [fixed(ids[lo:hi][o, j]) for j in range(ids.shape[1])]
-                    k.put([pos, *fields], False, t)
-            else:
-                for lo, hi in cuts(rowsz, b):
-                    t = time.perf_counter()
-                    k.put([m.slice(lo, hi - lo) for m in meta] + [fixed(ids[lo:hi])], True, t)
-            refs_bytes = k.bytes
-            if layout in ("c", "cf"):
-                for lo, hi in cuts(tsz, b):
-                    k.put([texts_c.slice(lo, hi - lo)], True, time.perf_counter())
-            k.close()
-            restored &= k.restored
-            row["blocks"][block_name(b)] = {
-                "bytes": k.bytes,
-                "payload": k.payload,
-                "blocks": k.blocks,
-                "write_s": round(read_s * st.num_rows / max(1, steps.num_rows) + prep_s + k.build_s + k.comp_s, 3),
-                "compress_s": round(k.comp_s, 3),
-                "check_s": round(k.check_s, 3),
-                **({"refs_bytes": refs_bytes, "texts_raw": int(tsz.sum())} if layout in ("c", "cf") else {}),
-            }
+        src_ = _Source(layout, meta, idcols, texts, kind, rowsz,
+                       ids if layout in ("c", "cf") else None,
+                       texts_c if layout in ("c", "cf") else None,
+                       tsz if layout in ("c", "cf") else None)  # fmt: skip
+        shared_s = read_s * st.num_rows / max(1, steps.num_rows) + prep_s
+        paths = {b: Path(out_dir) / f"{layout}-{block_name(b)}" / d.name / name if out_dir else None for b in blocks}
+        # the block sizes are independent: one thread each (zstd and Arrow release the GIL); bytes are the same
+        with ThreadPoolExecutor(len(blocks)) as pool:
+            done = list(pool.map(_pack_blocks, [src_] * len(blocks), blocks, [paths[b] for b in blocks]))
+        for b, (info, ok) in zip(blocks, done, strict=True):
+            restored &= ok
+            row["blocks"][block_name(b)] = info | {"write_s": round(shared_s + info["write_s"], 3)}
         row["restored"] = bool(restored)
         res[s] = row
     return {"shard": d.name, "layout": layout, "sources": res}
@@ -331,8 +364,8 @@ def shard_jobs(batch: Path, layouts: tuple[str, ...] = LAYOUTS) -> list[tuple[st
         d = batch / "shards" / f"{r['shard']:05d}"
         steps = (d / "steps.parquet").stat().st_size
         for lay in layouts:
-            # measured: about 0.5 GB + 1.5 x texts + 28 x steps file; c/cf copy some texts when a shard mixes sources
-            est = 0.5 * GB + (2.0 if lay in ("c", "cf") else 1.5) * r["raw"] + 28 * steps
+            # measured: about 0.8 GB + 1.5 x texts + 28 x steps file; c/cf copy some texts when a shard mixes sources
+            est = 0.8 * GB + (2.0 if lay in ("c", "cf") else 1.5) * r["raw"] + 28 * steps
             out.append((f"{lay}-{r['shard']:05d}", {"dir": str(d), "layout": lay}, int(est)))
     return out
 
