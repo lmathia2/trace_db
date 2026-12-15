@@ -178,10 +178,17 @@ def run(src: Path, root: Path, kind: str = "pairs", only: list[int] | None = Non
     linked = link(src, root)
     peak = 0
 
-    def each(fn: Any, jobs: list[guarded.Job], what: str, n: int) -> Iterator[Any]:
+    def each(
+        fn: Any, jobs: list[guarded.Job], what: str, n: int, again: list[guarded.Job] | None = None
+    ) -> Iterator[Any]:
+        """Results of the jobs; with ``again``, a job that ran out of its engine's memory is put there instead."""
         nonlocal peak
         lim = guarded.Limits(budget=int(max_gb * GB), min_free=8 * GB, workers=n, large=0.5)
+        by = {j.id: j for j in jobs}
         for k, r in enumerate(guarded.run(fn, jobs, lim), 1):
+            if again is not None and r.status == "error" and "Out of Memory" in str(r.value):
+                again.append(by[r.id])
+                continue
             if r.status != "ok":
                 raise RuntimeError(f"{what} {r.id} {r.status}, peak {r.peak / GB:.1f} GB: {r.value}")
             peak = max(peak, r.peak)
@@ -211,8 +218,14 @@ def run(src: Path, root: Path, kind: str = "pairs", only: list[int] | None = Non
             a = {"shard": s, "dir": str(sd), "kind": kind, "searched": v["searched"], "mem": 3.0, "threads": 2,
                  "opt": sopt}  # fmt: skip
             jobs.append(guarded.Job(f"{s:05d}", a, int((3.4 + v["raw"] / GB) * GB)))
+        again: list[guarded.Job] = []
         with log.open("a") as f:
-            for r in each(_shard, jobs, kind, workers):
+            for r in each(_shard, jobs, kind, workers, again):
+                f.write(json.dumps(r) + "\n")
+                f.flush()
+            # out of memory: alone, with more memory and one thread
+            big = [guarded.Job(j.id, {**j.payload, "mem": 7.0, "threads": 1}, int(9 * GB)) for j in again]
+            for r in each(_shard, big, kind, 1):
                 f.write(json.dumps(r) + "\n")
                 f.flush()
         done = {v["shard"]: v for v in map(json.loads, log.read_text().splitlines())}
