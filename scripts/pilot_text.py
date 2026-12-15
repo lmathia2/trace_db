@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 
 from trace_db.bench import guarded, ledger, ports, suite
 from trace_db.bench.memory import GB
@@ -21,7 +22,7 @@ def main() -> None:
     name, port, settings, *qids = sys.argv[1:]
     os.environ["TRACE_DB_NICE"] = "0"
     os.environ["TRACE_DB_PHASES"] = "1"
-    spec = {"reader": "unnested", "root": "s3://traces/unnested", "settings": json.loads(open(settings).read())}
+    spec = {"reader": "unnested", "root": "s3://traces/unnested", "settings": json.loads(Path(settings).read_text())}
     exp = ledger.start(name, "pilot", {"main": spec}, parent=None, queries=suite.QUERIES, exp_id=name,
                        total=len(qids), command=["pilot"])  # fmt: skip
     proxy, p = suite._proxy(name, int(port), strict=True)
