@@ -91,7 +91,7 @@ def main() -> None:
     for x in r.value:
         by[x["class"]].append(x)
     for c, rs in by.items():
-        print(label := a.label, c, len(rs), "wrong", sum(not x["right"] for x in rs),
+        print(a.label, c, len(rs), "wrong", sum(not x["right"] for x in rs),
               "s_ms", round(statistics.median(x["s"] for x in rs) * 1000, 1),
               "first_ms", round(statistics.median(x["s_first"] for x in rs) * 1000, 1), file=sys.stdout)  # fmt: skip
     print("peak_gb", round(r.peak / GB, 2))
