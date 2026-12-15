@@ -1,0 +1,164 @@
+"""Scorecard v4 suite: every frozen query (587) read from the simulated S3, repeated in fresh processes.
+
+One experiment = one candidate store/reader configuration ("arm"), measured the same way every time:
+
+- the S3 server must be running (``s3local serve``); each experiment starts its own proxy (30 ms per request, no
+  bandwidth limit, as in the report) on its own port, so experiments that run at the same time do not mix counts;
+- ``reps`` repetitions (default 5); every repetition runs the queries in chunks, each chunk a fresh guarded process
+  with the report's tuned S3 settings (12 threads, DuckDB 5 GB, process limit 14.4 GB);
+- every query runs twice in a row and the second run counts, as in the report; the first is kept as ``s_first``;
+- a chunk that is stopped (memory) is retried one query per process; a query that still fails is a failed row;
+- each row: qid, class, variant, rep, s, s_first, right (digest equals the frozen answer), digest, error, requests,
+  mb and requests/MB by file kind for the counted run. Nothing else is kept (no answers, no copied logs).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from typing import Any
+
+from trace_db.bench import guarded, ledger, paths, s3local
+from trace_db.bench.memory import GB
+
+QUERIES = paths.SHARED / "workload" / "v3-full" / "queries.json"
+THREADS, DUCK_GB, PROCESS_GB = 12, 5.0, 14.4  # tuned.CHOSEN["indexed", True] and tuned.LIMIT_GB
+CHUNK = 40
+FOOTERS = "SET GLOBAL parquet_metadata_cache = true"
+
+
+def queries() -> list[dict[str, Any]]:
+    return list(json.loads(QUERIES.read_text())["queries"])
+
+
+def _connect(spec: dict[str, Any], port: int) -> Any:
+    from trace_db.bench.adapters.parquet_indexed import IndexedConn
+    from trace_db.bench.adapters.parquet_unnested import UnnestedConn
+
+    if spec["reader"] == "indexed":
+        conn: Any = IndexedConn(spec["root"], "warm", THREADS, DUCK_GB, port)
+    else:
+        UnnestedConn.LOCAL = dict(spec.get("local", {}))
+        conn = UnnestedConn(spec["root"], "warm", THREADS, DUCK_GB, port)
+    conn.con.execute(FOOTERS)
+    return conn
+
+
+def _job(a: dict[str, Any]) -> int:
+    from trace_db.bench import workload_pool
+    from trace_db.bench.workload import digest
+
+    port = a["port"]
+    conn = _connect(a["spec"], port)
+    arm = ledger.load(a["exp"]).arm(a["arm"])
+    for q in a["queries"]:
+        row: dict[str, Any] = {"qid": q["qid"], "class": q["class"], "variant": q["params"].get("variant"),
+                               "rep": a["rep"], "error": None}  # fmt: skip
+        times: list[float] = []
+        n: dict[str, Any] = {}
+        for _ in range(2):
+            s3local.counts(reset=True, port=port)
+            t0 = time.perf_counter()
+            try:
+                raw = conn.run(q)
+                times.append(round(time.perf_counter() - t0, 4))
+                row["digest"] = digest(workload_pool.normalize(q["class"], raw))
+            except Exception as e:  # an engine's own error is a result
+                times.append(round(time.perf_counter() - t0, 4))
+                row |= {"digest": None, "error": f"{type(e).__name__}: {e}"[:200]}
+            n = s3local.counts(port=port)
+        row |= {
+            "s": times[1],
+            "s_first": times[0],
+            "right": row["error"] is None and row["digest"] == q["expected"]["digest"],
+            "requests": n["requests"],
+            "mb": round(n["bytes_out"] / 1e6, 2),
+            "kinds": {k: [v[0], round(v[1] / 1e6, 2)] for k, v in n.get("kinds", {}).items()},
+        }
+        arm.query(row)
+    conn.close()
+    return len(a["queries"])
+
+
+def _proxy(port: int) -> subprocess.Popen[bytes]:
+    p = subprocess.Popen([sys.executable, "-m", "trace_db.bench.s3local", "proxy", "--port", str(port)],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # fmt: skip
+    for _ in range(50):
+        try:
+            s3local.counts(port=port)
+            return p
+        except OSError:
+            time.sleep(0.2)
+    p.kill()
+    raise SystemExit(f"proxy on {port} did not start")
+
+
+def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, port: int = 8400,
+        only: list[str] | None = None) -> None:  # fmt: skip
+    """Run the suite into the experiment's arm (``ledger.start`` must have made the experiment)."""
+    exp = ledger.load(exp_id)
+    qs = [q for q in queries() if not only or q["qid"] in only]
+    proxy = _proxy(port)
+    limits = guarded.Limits(budget=int(PROCESS_GB * GB), min_free=8 * GB, workers=1)
+    try:
+        for rep in range(reps):
+            done = {r["qid"] for r in exp.arm(arm).rows() if r.get("rep") == rep}
+            todo = [q for q in qs if q["qid"] not in done]
+            exp.arm(arm).event("rep", rep=rep, todo=len(todo), load=os.getloadavg()[0])
+            for i in range(0, len(todo), CHUNK):
+                chunk = todo[i : i + CHUNK]
+                a = {"exp": exp_id, "arm": arm, "spec": spec, "port": port, "rep": rep}
+                (r,) = guarded.run(
+                    _job, [guarded.Job(f"{exp_id}-{rep}-{i}", a | {"queries": chunk}, int(13 * GB))], limits
+                )
+                exp.arm(arm).event("job", rep=rep, chunk=i, status=r.status, peak_gb=round(r.peak / GB, 2))
+                if r.status == "ok":
+                    continue
+                have = {x["qid"] for x in exp.arm(arm).rows() if x.get("rep") == rep}
+                for q in (q for q in chunk if q["qid"] not in have):
+                    (r1,) = guarded.run(_job, [guarded.Job(q["qid"], a | {"queries": [q]}, int(13 * GB))], limits)
+                    exp.arm(arm).event("job", rep=rep, qid=q["qid"], status=r1.status, peak_gb=round(r1.peak / GB, 2))
+                    if r1.status != "ok":
+                        exp.arm(arm).query({"qid": q["qid"], "class": q["class"], "variant": q["params"].get("variant"),
+                                            "rep": rep, "s": None, "right": False, "digest": None,
+                                            "error": f"{r1.status}: {str(r1.value)[:150]}"})  # fmt: skip
+    finally:
+        proxy.terminate()
+
+
+def launch(exp_id: str, title: str, question: str, spec: dict[str, Any], *, parent: str | None, store_gb: float,
+           index_gb: float, reps: int = 5, port: int = 8400) -> dict[str, Any]:  # fmt: skip
+    """Make the experiment, mark it running in the queue, run the suite, score it and decide keep or discard."""
+    if (ledger.ROOT / exp_id / "experiment.json").exists():
+        exp = ledger.load(exp_id)  # resume: repetitions and chunks already written are skipped
+    else:
+        exp = ledger.start(title, question, {"main": spec | {"store_gb": store_gb, "index_gb": index_gb}},
+                           parent=parent, queries=QUERIES, exp_id=exp_id, total=reps * len(queries()),
+                           command=[sys.executable, "-m", "trace_db.bench.suite", exp_id])  # fmt: skip
+    ledger.set_status(exp_id, "running", started=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    run(exp_id, spec, reps=reps, port=port)
+    card = ledger.score(exp)
+    d = ledger.decide(exp_id)
+    exp.finish(f"{d['status']}: {d['why']}")
+    ledger.set_status(exp_id, "done", finished=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), decision=d["status"])
+    return card
+
+
+def main() -> None:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="run the v4 suite for one queued experiment")
+    ap.add_argument("exp")
+    ap.add_argument("--port", type=int, default=8400)
+    ap.add_argument("--reps", type=int, default=5)
+    a = ap.parse_args()
+    e = next(x for x in ledger.queue() if x["id"] == a.exp)
+    launch(a.exp, e["title"], e["question"], e["spec"], parent=e.get("parent"), store_gb=e["store_gb"],
+           index_gb=e["index_gb"], reps=a.reps, port=a.port)  # fmt: skip
+
+
+if __name__ == "__main__":
+    main()

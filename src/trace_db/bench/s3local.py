@@ -420,13 +420,27 @@ class Place:
             return sum(ex.map(one, files))
 
 
+def proxy(port: int, delay_ms: float, mbps: float = 0) -> None:
+    """One more delaying, counting proxy in front of the running server, on ``port`` (counts on ``port + 1``).
+
+    Each benchmark job gets its own, so jobs that run at the same time do not mix their counts."""
+    asyncio.run(Proxy(PORT, delay_ms, mbps).serve(port))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["serve"])
-    ap.add_argument("directory", type=Path)
+    ap.add_argument("cmd", choices=["serve", "proxy"])
+    ap.add_argument("directory", type=Path, nargs="?")
     ap.add_argument("--delay-ms", type=float, default=30.0)
+    ap.add_argument("--port", type=int, default=PROXY)
+    ap.add_argument("--mbps", type=float, default=0)
     a = ap.parse_args()
-    serve(a.directory, a.delay_ms)
+    if a.cmd == "proxy":
+        proxy(a.port, a.delay_ms, a.mbps)
+    elif a.directory is None:
+        raise SystemExit("serve needs a directory")
+    else:
+        serve(a.directory, a.delay_ms)
 
 
 if __name__ == "__main__":

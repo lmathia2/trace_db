@@ -77,12 +77,12 @@ def rows() -> list[dict[str, Any]]:
     return out
 
 
-CARD = ("queries", "right", "wrong", "errors", "median_s", "p95_s", "max_s", "slow", "requests_total", "mb_total",
-        "bytes_total", "peak_gb")  # fmt: skip
+CARD = ("right", "wrong", "errors", "over5_median", "over5_min", "over5_max", "lookup_median_s", "median_s", "p95_s",
+        "max_s", "requests_total", "gb_read_total", "store_gb", "index_gb", "peak_gb", "reps")  # fmt: skip
 
 
 def cards() -> list[dict[str, Any]]:
-    """One row per experiment arm: its scorecard, and how it compares with the experiment's baseline arm."""
+    """One row per experiment arm: its v4 scorecard, and how it compares with its parent experiment."""
     out = []
     for d in sorted(ledger.ROOT.iterdir()) if ledger.ROOT.exists() else []:
         if not (d / "scorecard.json").exists():
@@ -90,19 +90,21 @@ def cards() -> list[dict[str, Any]]:
         m = json.loads((d / "experiment.json").read_text())
         card = json.loads((d / "scorecard.json").read_text())
         for arm, c in card["arms"].items():
-            v = card.get("vs_baseline", {}).get(arm, {})
+            v = card.get("vs_parent", {}).get(arm, {})
             out.append(
                 {
                     "key": f"{m['id']}/{arm}",
                     "id": m["id"],
                     "title": m["title"],
                     "arm": arm,
-                    "baseline": "yes" if arm == m.get("baseline") else "",
+                    "parent": m.get("parent") or "",
                     **{k: c.get(k) for k in CARD},
-                    "time_ratio": v.get("geomean_time_ratio"),
-                    "slower_2x": len(v["slower_2x"]) if v else None,
-                    "faster_2x": len(v["faster_2x"]) if v else None,
-                    "answers_changed": len(v["answer_changed"]) if v else None,
+                    "time_ratio": v.get("time_ratio"),
+                    "ratio_lo": v.get("ratio_lo"),
+                    "ratio_hi": v.get("ratio_hi"),
+                    "worst_p95_ratio": v.get("worst_p95_ratio"),
+                    "worst_mb_ratio": v.get("worst_mb_ratio"),
+                    "guards": "" if not v else ("ok" if v.get("guards_ok") else "failed"),
                     "slowest": ", ".join(f"{w['qid']} {w['s']} s" for w in c.get("slowest", [])[:3]),
                 }
             )

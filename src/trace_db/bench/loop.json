@@ -1,0 +1,29 @@
+{
+ "about": "Models for the experiment loop (docs/EXPERIMENT_LOOP.md). The runner is plain processes (trace_db.bench.suite), no model.",
+ "orchestrator": {
+  "model": "opus",
+  "note": "the main session: schedules, decides keep/discard by ledger.decide"
+ },
+ "tracker": {
+  "model": "sonnet",
+  "effort": "low",
+  "does": "check jobs, update queue status and progress, regenerate EXPERIMENTS.md and dashboard data, commit"
+ },
+ "reviewer": {
+  "model": "opus",
+  "effort": "high",
+  "does": "reflect on finished experiments' replay folders and the Pareto archive; reprioritize the queue; propose new arms and combinations"
+ },
+ "implementer": {
+  "model": "sonnet",
+  "effort": "medium",
+  "does": "build and run a proposed candidate (code + store + suite) in its own worktree, exactly as the reviewer specified"
+ },
+ "suite": {
+  "reps": 5,
+  "queries": 587,
+  "s3_delay_ms": 30,
+  "budget_gb_per_experiment": 14.4,
+  "total_gb": 32
+ }
+}
