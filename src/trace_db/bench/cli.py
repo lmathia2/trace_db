@@ -184,7 +184,7 @@ def main(argv: list[str] | None = None) -> None:
     vf = sub.add_parser("verify", help="check the tier's inputs against bench.lock.json")
     vf.add_argument("--tier", default="dev")
     ex = sub.add_parser("exp", help="experiment ledger: list | show ID | score ID | replay ID [--run]")
-    ex.add_argument("action", choices=["list", "show", "score", "replay", "board"])
+    ex.add_argument("action", choices=["list", "show", "score", "replay", "board", "next", "dashboard"])
     ex.add_argument("id", nargs="?")
     ex.add_argument("--run", action="store_true", help="replay: execute the commands instead of printing them")
     a = sub.add_parser("all", help="corpus -> workload -> ingest -> run")
@@ -251,6 +251,13 @@ def main(argv: list[str] | None = None) -> None:
                 print(e["id"], e["finished"][:10], e["title"], "|", e["verdict"], "| next:", ", ".join(e["next"]))
         elif args.action == "show":
             print((ledger.ROOT / args.id / "scorecard.md").read_text())
+        elif args.action == "next":
+            for e in ledger.pick():
+                print(e["id"], e.get("priority"), f"{e.get('memory_gb')} GB", e["title"])
+        elif args.action == "dashboard":
+            from trace_db.bench import dashboard
+
+            print(dashboard.write())
         elif args.action == "board":
             print(ledger.board())
         elif args.action == "score":

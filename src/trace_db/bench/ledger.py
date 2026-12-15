@@ -188,6 +188,7 @@ def start(
     queries: Path | str | None = None,
     command: list[str] | None = None,
     exp_id: str | None = None,
+    total: int | None = None,
 ) -> Experiment:
     """Create the experiment folder and record everything needed to run it again."""
     eid = exp_id or _next_id()
@@ -202,6 +203,7 @@ def start(
             "parent": parent,
             "arms": arms,
             "baseline": baseline,
+            "total": total,
             "status": "running",
             "started": _now(),
         }
@@ -405,10 +407,43 @@ def replay(eid: str, *, run: bool = False) -> list[str]:
 BOARD = paths.ROOT / "docs" / "reports" / "v3" / "EXPERIMENTS.md"
 
 
+STATUSES = ("running", "next", "planned", "done", "dropped")
+
+
 def queue() -> list[dict[str, Any]]:
-    """Planned experiments (``runs/experiments/queue.json``): id, title, question, parent, arms, memory_gb, status."""
+    """Every possible arm (``runs/experiments/queue.json``), one entry each: id (X####), arm, plan, title, question,
+    priority (1 = first), memory_gb, depends_on (ids that must be done), status (see STATUSES), why (the evidence)."""
     p = ROOT / "queue.json"
     return list(json.loads(p.read_text())) if p.exists() else []
+
+
+def save_queue(q: list[dict[str, Any]]) -> None:
+    ROOT.mkdir(parents=True, exist_ok=True)
+    (ROOT / "queue.json").write_text(json.dumps(q, indent=1))
+
+
+def pick(budget_gb: float = 32.0, q: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """The entries to start now: by priority, dependencies done, and fitting beside what runs in ``budget_gb``."""
+    q = queue() if q is None else q
+    done = {e["id"] for e in q if e.get("status") == "done"} | {e["id"] for e in ledger()}
+    free = budget_gb - sum(e.get("memory_gb", 0) for e in q if e.get("status") == "running")
+    out = []
+    for e in sorted(q, key=lambda e: (e.get("priority", 99), e["id"])):
+        if e.get("status") not in ("next", "planned") or not set(e.get("depends_on", [])) <= done:
+            continue
+        if e.get("memory_gb", 0) <= free:
+            out.append(e)
+            free -= e.get("memory_gb", 0)
+    return out
+
+
+def set_status(eid: str, status: str, **extra: Any) -> None:
+    assert status in STATUSES, status
+    q = queue()
+    for e in q:
+        if e["id"] == eid:
+            e.update(status=status, **extra)
+    save_queue(q)
 
 
 def board(out: Path | None = None) -> Path:
