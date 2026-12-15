@@ -102,6 +102,33 @@ def _proxy(port: int) -> subprocess.Popen[bytes] | None:
     raise SystemExit(f"proxy on {port} did not start")
 
 
+def _peaks(arm: ledger.Arm) -> dict[str, float]:
+    """Largest measured peak (GB) per chunk, keyed by its first qid (and by its index, for older events)."""
+    out: dict[str, float] = {}
+    for e in ledger._jsonl(arm.dir / "trace.jsonl"):
+        if e.get("kind") == "job" and e.get("peak_gb") is not None and e.get("status") == "ok" and "qid" not in e:
+            for k in (e.get("first"), f"#{e.get('chunk')}"):
+                if k:
+                    out[k] = max(out.get(k, 0.0), e["peak_gb"])
+    return out
+
+
+def _estimate(seen: dict[str, float], first: str, i: int) -> int:
+    """Reserve 1.5x what this chunk used before (at least 1 GB); 13 GB for a chunk never measured."""
+    p = seen.get(first, seen.get(f"#{i}"))
+    return int(13 * GB) if p is None else int(max(1.0, 1.5 * p) * GB)
+
+
+def _guarded(job: guarded.Job, limits: guarded.Limits) -> guarded.Result:
+    """One job; if the machine runs short of memory (all jobs stopped), wait and try again instead of dying."""
+    while True:
+        try:
+            (r,) = guarded.run(_job, [job], limits)
+            return r
+        except guarded.LowMemory:
+            time.sleep(60)
+
+
 def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, port: int = 8400,
         only: list[str] | None = None) -> None:  # fmt: skip
     """Run the suite into the experiment's arm (``ledger.start`` must have made the experiment)."""
@@ -109,28 +136,31 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
     qs = [q for q in queries() if not only or q["qid"] in only]
     proxy = _proxy(port)
     limits = guarded.Limits(budget=int(PROCESS_GB * GB), min_free=8 * GB, workers=1)
+    log = exp.arm(arm)
     try:
         for rep in range(reps):
-            done = {r["qid"] for r in exp.arm(arm).rows() if r.get("rep") == rep}
+            done = {r["qid"] for r in log.rows() if r.get("rep") == rep}
             todo = [q for q in qs if q["qid"] not in done]
-            exp.arm(arm).event("rep", rep=rep, todo=len(todo), load=os.getloadavg()[0])
+            log.event("rep", rep=rep, todo=len(todo), load=os.getloadavg()[0])
+            seen = _peaks(log)
             for i in range(0, len(todo), CHUNK):
                 chunk = todo[i : i + CHUNK]
                 a = {"exp": exp_id, "arm": arm, "spec": spec, "port": port, "rep": rep}
-                (r,) = guarded.run(
-                    _job, [guarded.Job(f"{exp_id}-{rep}-{i}", a | {"queries": chunk}, int(13 * GB))], limits
-                )
-                exp.arm(arm).event("job", rep=rep, chunk=i, status=r.status, peak_gb=round(r.peak / GB, 2))
+                est = _estimate(seen, chunk[0]["qid"], i)
+                r = _guarded(guarded.Job(f"{exp_id}-{rep}-{i}", a | {"queries": chunk}, est), limits)
+                log.event("job", rep=rep, chunk=i, first=chunk[0]["qid"], status=r.status,
+                          peak_gb=round(r.peak / GB, 2), reserved_gb=round(est / GB, 1),
+                          load=round(os.getloadavg()[0], 1))  # fmt: skip
                 if r.status == "ok":
                     continue
-                have = {x["qid"] for x in exp.arm(arm).rows() if x.get("rep") == rep}
+                have = {x["qid"] for x in log.rows() if x.get("rep") == rep}
                 for q in (q for q in chunk if q["qid"] not in have):
-                    (r1,) = guarded.run(_job, [guarded.Job(q["qid"], a | {"queries": [q]}, int(13 * GB))], limits)
-                    exp.arm(arm).event("job", rep=rep, qid=q["qid"], status=r1.status, peak_gb=round(r1.peak / GB, 2))
+                    r1 = _guarded(guarded.Job(q["qid"], a | {"queries": [q]}, int(13 * GB)), limits)
+                    log.event("job", rep=rep, qid=q["qid"], status=r1.status, peak_gb=round(r1.peak / GB, 2))
                     if r1.status != "ok":
-                        exp.arm(arm).query({"qid": q["qid"], "class": q["class"], "variant": q["params"].get("variant"),
-                                            "rep": rep, "s": None, "right": False, "digest": None,
-                                            "error": f"{r1.status}: {str(r1.value)[:150]}"})  # fmt: skip
+                        log.query({"qid": q["qid"], "class": q["class"], "variant": q["params"].get("variant"),
+                                   "rep": rep, "s": None, "right": False, "digest": None,
+                                   "error": f"{r1.status}: {str(r1.value)[:150]}"})  # fmt: skip
     finally:
         if proxy:
             proxy.terminate()
