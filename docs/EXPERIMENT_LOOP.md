@@ -121,6 +121,11 @@ counted on the repeat run. Every scorecard was recomputed from stored rows, and 
 s3-v4 (runs/experiments/replay_first_run.json): X0009, X0011 and X0018 become DISCARD, the best is X0014. X0015+
 (look-up CPU cut) load hint tables at start: ~19-24 s per process against ~0.25 s before.
 
+**Deployment target** (user, 2026-12-15): a long-running query service, so process start-up and one-off
+per-process warm-up (hint tables loaded on the first query of a class) do not count. On s3-v5 such warm-up still
+lands on the first query of a class in each process (X0028: Q5-000, Q11-000, Q14-000 at ~23 s); instrument s3-v6
+runs an untimed warm-up in every process before the timed queries.
+
 **Small class slowdowns.** A query class counts as regressed only if its interval is more than 5% worse *and* its
 median slows by at least 10 ms (`CLASS_MIN_S`; set by the user on 2026-12-15). Smaller slowdowns are shown as
 "minor" and do not block a KEEP.
