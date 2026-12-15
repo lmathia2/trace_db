@@ -76,3 +76,18 @@ running whose process is gone.
 The queue is `runs/experiments/queue.json`, one entry per candidate: priority, memory, dependencies and why.
 When an experiment finishes: score it, decide, run the reviewer, then start the highest-priority candidates that
 fit in 32 GB for all experiments together (keeping 8 GB free). Two suites fit at once.
+
+## Tracker steps (Sonnet, low effort)
+
+Run from `/Users/mathiasl/src/trace_db-worktrees/leaderboard` with
+`PYTHONPATH=src ../report-v3/.venv/bin/python -m trace_db.bench.cli exp ...`:
+
+1. `exp board` (writes docs/reports/v3/EXPERIMENTS.md) and `exp dashboard` (writes runs/experiments/
+   dashboard.json, scorecards.json, next_arms.json, decisions.json, pareto.json).
+2. Upload the five files to the dashboard artifact (slug `314a0f9c-c40c-4de6-a720-ff059a8c32ce`) with
+   `upload_asset`, named experiments.json, scorecards.json, next_arms.json, decisions.json, pareto.json.
+3. `db_list` collection `datasets` for the current versions, then one `db_write` of `update` ops on
+   datasets/arms, cards, next, decisions, pareto: `source.url` = the new blob url, `updated` =
+   {at: now UTC, by: "Claude"}, with ifVersion.
+4. Commit the board (if changed) in the worktree, fast-forward main in /Users/mathiasl/src/trace_db, push.
+Never print trace text; report counts only.
