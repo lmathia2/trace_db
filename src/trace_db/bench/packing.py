@@ -450,10 +450,10 @@ def main(argv: list[str] | None = None) -> None:
 
     record([s for s, js in need.items() if js <= done_ids])
 
-    def keep(i: str) -> dict[str, str]:  # packed files are kept for the sample shards only (disk)
+    def out_of(i: str) -> dict[str, str]:  # packed files are kept for the sample shards only (disk)
         return {"out": str(a.out)} if int(i.split("-")[1]) in SAMPLE_SHARDS else {}
 
-    todo = [guarded.Job(i, p | {"tmp": str(tmp)} | keep(i), e) for i, p, e in jobs_all if i not in done_ids]
+    todo = [guarded.Job(i, p | {"tmp": str(tmp)} | out_of(i), e) for i, p, e in jobs_all if i not in done_ids]
     if exp:
         exp.arm("c-64MB").event("run", jobs=len(todo), done=len(done_ids), workers=a.workers, budget_gb=a.budget_gb)
     lim = guarded.Limits(budget=int(a.budget_gb * GB), min_free=8 * GB, workers=a.workers, large=0.5)
