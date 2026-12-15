@@ -451,9 +451,7 @@ class UnnestedConn(IndexedConn):
             ids = found.to_numpy().astype(np.int64) | (s << 32)
             return ids[isin(ids, keys)]
 
-        by = (
-            self._io if self.PIPELINE and self._io is not None else self.pool
-        )
+        by = self._io if self.PIPELINE and self._io is not None else self.pool
         return np.concatenate(list(by.map(one, shards)))
 
     def _long_table(self, shard: int) -> pa.Table:
