@@ -66,16 +66,33 @@ class UnnestedConn(IndexedConn):
     CPU: ClassVar[int] = 12
     BUDGET: ClassVar[int] = textio.BUDGET_BYTES
     SPAN: ClassVar[int] = textio.SPAN_MAX
+    # the run side (steps, records, run look-up) read from one DuckDB database file (``runstore``), look-ups as SQL;
+    # off by default: then the run is read as before (hints, memo, Parquet row groups)
+    RUNSTORE: ClassVar[str | None] = None
+    LOOKUP_SQL: ClassVar[bool] = False
+    sql_lookup = False
 
     def __init__(self, root: Path | str, mode: Mode, threads: int, memory_gb: float, port: int | None = None,
                  cache: Path | None = None) -> None:  # fmt: skip
         super().__init__(root, mode, threads, memory_gb, port, cache)
         self._open_extras()
+        self._open_runstore()
         self._open_skip()
         self._lw: dict[int, dict[Word, Any]] = {}
         self._edge: list[Word] = []
         self._cpu = ThreadPoolExecutor(self.CPU) if self.PIPELINE else None
         self._io = (self.texts.requests or ThreadPoolExecutor(8)) if self.PIPELINE else None
+
+    def _open_runstore(self) -> None:
+        """Attach the run database (``runstore.build``) read-only: DuckDB's own pruning and caches then serve the
+        look-ups of one run, and the hints, memo and in-memory look-up are not used."""
+        self.sql_lookup = bool(self.RUNSTORE and self.LOOKUP_SQL)
+        if not self.sql_lookup:
+            return
+        self.con.execute(f"ATTACH '{self.RUNSTORE}' AS rdb (READ_ONLY)")
+        self.has_hints = False
+        self.step_cols = [r[0] for r in self.con.execute("DESCRIBE rdb.steps").fetchall() if r[0] != "shard"]
+        self.want: list[str] | None = None
 
     def _open_skip(self) -> None:
         """The tables of ``skip_zones`` (``zones`` in memory, ``callids`` as a view), if every batch has them."""
@@ -482,7 +499,26 @@ class UnnestedConn(IndexedConn):
         p = f"{self.home.get(name, self.home['texts'])}/{self.shards[shard]}/{name}.parquet"
         return self.LOCAL[name] + p[len(self.place.root) :] if name in self.LOCAL else p
 
+    def _rdb_texts(self, shard: int, ids: pa.Array) -> pa.Table:
+        """(text, t) of these records: the records from the run database, their strings from the Parquet file, both
+        by ``IN`` lists that DuckDB prunes row groups with."""
+
+        def ints(x: Any) -> str:
+            return ",".join(map(str, x))
+
+        recs = self.con.sql(
+            f"SELECT text, parts FROM rdb.records WHERE shard = {shard} AND text IN ({ints(ids.to_pylist())})"
+        ).to_arrow_table()
+        want = sorted({x for p in recs.column("parts").to_pylist() for x in p if x >= 0})
+        path = self.path("strings", shard)
+        strings = self.con.sql(
+            f"SELECT text, t FROM read_parquet('{path}') WHERE text IN ({ints(want)})"
+        ).to_arrow_table()
+        return self._assemble(recs, strings)
+
     def _read_texts(self, shard: int, ids: pa.Array) -> pa.Table:
+        if self.sql_lookup:
+            return self._rdb_texts(shard, ids)
         got = self._hinted(shard, ids)
         if got is not None:
             return got
@@ -532,6 +568,10 @@ class UnnestedConn(IndexedConn):
         groups are fetched while the steps are."""
         wants = any(re.search(rf"\b{c}\b", sql) for c in TEXT_COLS) or "SELECT *" in sql or self.eager_texts
         self._pre = {} if self.has_hints and wants else None
+        if self.sql_lookup:
+            star = "SELECT *" in sql
+            need = {f"{c}_id" for c in TEXT_COLS if re.search(rf"\b{c}\b", sql) or star} | {"span_id", "record_id"}
+            self.want = [c for c in self.step_cols if star or c in need or re.search(rf"\b{c}\b", sql)]
         try:
             return super().run_rel(sql, p)
         finally:
@@ -649,6 +689,9 @@ class UnnestedConn(IndexedConn):
         return [(shard, run) for shard, run, _, _ in rows]
 
     def _where(self, trace_id: str) -> list[tuple[int, int]]:
+        if self.sql_lookup:
+            got = self.con.execute("SELECT shard, run FROM rdb.runloc WHERE trace_id = $1 ORDER BY 1, 2", [trace_id])
+            return [(int(a), int(b)) for a, b in got.fetchall()]
         if self.memo is None:
             return self._locate(trace_id)
         if ("where", trace_id) not in self.memo:
@@ -656,6 +699,11 @@ class UnnestedConn(IndexedConn):
         return self.memo["where", trace_id]  # type: ignore[no-any-return]
 
     def _run_steps(self, shard: int, run: int) -> pa.Table:
+        if self.sql_lookup:
+            cols = ", ".join(f'"{c}"' for c in self.want or self.step_cols)
+            return self.con.sql(
+                f"SELECT {cols}, shard FROM rdb.steps WHERE shard = {shard} AND run = {run}"
+            ).to_arrow_table()
         if self._pre is not None:
             fut = self._future(shard, run)
             if fut not in self._pre.setdefault(shard, []):

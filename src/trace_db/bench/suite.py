@@ -56,6 +56,8 @@ def _connect(spec: dict[str, Any], port: int) -> Any:
         UnnestedConn.CPU = int(st.get("cpu_threads", 12))
         UnnestedConn.BUDGET = int(float(st.get("budget_mb", 256)) * (1 << 20))
         UnnestedConn.SPAN = int(float(st.get("span_mb", 8)) * (1 << 20))
+        UnnestedConn.RUNSTORE = st.get("runstore")
+        UnnestedConn.LOOKUP_SQL = bool(st.get("lookup_sql", False))
         conn = UnnestedConn(spec["root"], "warm", THREADS, DUCK_GB, port)
     conn.con.execute(FOOTERS)
     return conn
