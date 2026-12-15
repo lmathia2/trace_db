@@ -325,8 +325,10 @@ TIMING = "s_first"  # the timed run: each query's first run in its process (user
 
 
 def secs(r: dict[str, Any]) -> float | None:
-    """The timed seconds of a row (``TIMING``), or None for a failed query."""
-    v = r.get(TIMING)
+    """The timed seconds of a row (``TIMING``), or None for a failed query. The first query of each fresh process
+    also pays the process's start (opening the store, loading hint tables): that cost is reported once as
+    ``startup_s`` and the query is timed on its repeat run, the same rule for every experiment."""
+    v = r.get("s") if r.get("process_first") else r.get(TIMING)
     return None if v is None or r.get("error") else float(v)
 
 
@@ -379,10 +381,36 @@ def counts_valid(exp: Experiment, arm: str) -> bool:
     return not any(e.get("kind") == "job" and e.get("exclusive") is False for e in events)
 
 
+def process_firsts(exp: Experiment, arm: str) -> set[tuple[str, int]]:
+    """(qid, rep) of every query that ran first in its process, from the job events: their ``first`` query, or for
+    older events the query at the chunk's offset in suite order (and every query of a chunk retried one per
+    process)."""
+    from trace_db.bench import suite  # suite imports this module
+
+    order: list[str] | None = None
+    out: set[tuple[str, int]] = set()
+    for e in _events(exp.arm(arm)):
+        if e.get("kind") != "job":
+            continue
+        rep = e.get("rep", 0)
+        if e.get("first"):
+            out.add((e["first"], rep))
+        elif e.get("chunk") is not None:
+            order = order or [q["qid"] for q in suite.queries()]
+            c = int(e["chunk"])
+            if e.get("status") == "ok":
+                out.add((order[c], rep))
+            else:  # retried one query per process
+                out.update((q, rep) for q in order[c : c + suite.CHUNK])
+    return out
+
+
 def effective_rows(exp: Experiment, arm: str) -> list[dict[str, Any]]:
     """The arm's query rows with the counts that count: from the experiment's counts arm if it has one (median per
-    query over its repetitions, requests and bytes do not depend on timing), and None when they are not valid."""
-    rows = exp.arm(arm).rows()
+    query over its repetitions, requests and bytes do not depend on timing), and None when they are not valid.
+    Rows that ran first in their process are marked ``process_first``."""
+    firsts = process_firsts(exp, arm)
+    rows = [r | {"process_first": True} if (r["qid"], r.get("rep", 0)) in firsts else r for r in exp.arm(arm).rows()]
     src = exp.meta.get("counts_from")
     if not src and counts_valid(exp, arm):
         return rows
@@ -433,6 +461,17 @@ def _arm_card(rows: list[dict[str, Any]], events: list[dict[str, Any]], valid: b
         "p95_s": _q(fin, 0.95),
         "max_s": max(fin, default=None),
         "lookup_median_s": _med(look),
+        # a fresh process's start: its first query's first run minus its repeat run (median over processes)
+        "startup_s": _med(
+            [
+                r["s_first"] - r["s"]
+                for r in rows
+                if r.get("process_first")
+                and not r.get("error")
+                and r.get("s_first") is not None
+                and r.get("s") is not None
+            ]
+        ),
         "counts_valid": valid,
         "requests_total": sum(q["requests"] or 0 for q in pq_.values()) if valid else None,
         "gb_read_total": round(sum(q["mb"] or 0 for q in pq_.values()) / 1e3, 2) if valid else None,

@@ -106,6 +106,14 @@ experiments intelligently). Every review round:
    A round counts towards the stop rule only if it included an explore arm, so the loop does not stop in a local
    minimum.
 
+**First-run timing** (user, 2026-12-15). Each query is timed on its first run in its process (``s_first``); the
+repeat run re-executes the identical query and lets engine caches answer it, which is not a storage or retrieval
+gain. The first query of every process also pays the process start (opening the store, loading hint tables): it is
+timed on its repeat run and the start is reported once as ``startup_s``. Bytes, requests and peak are still
+counted on the repeat run. Every scorecard was recomputed from stored rows, and the keep chain was replayed on
+s3-v4 (runs/experiments/replay_first_run.json): X0009, X0011 and X0018 become DISCARD, the best is X0014. X0015+
+(look-up CPU cut) load hint tables at start: ~19-24 s per process against ~0.25 s before.
+
 **Small class slowdowns.** A query class counts as regressed only if its interval is more than 5% worse *and* its
 median slows by at least 10 ms (`CLASS_MIN_S`; set by the user on 2026-12-15). Smaller slowdowns are shown as
 "minor" and do not block a KEEP.
