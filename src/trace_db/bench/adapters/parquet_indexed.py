@@ -28,7 +28,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from trace_db.bench import s3local, tool_edges
+from trace_db.bench import errtext, s3local, tool_edges
 from trace_db.bench.adapters import parquet_pool, parquet_spans, pool_search
 from trace_db.bench.adapters.base import Mode
 from trace_db.bench.indexed_build import (
@@ -223,6 +223,8 @@ class IndexedConn(parquet_pool.PoolConn):
         self.con.execute(f"CREATE VIEW spans AS SELECT * FROM {self.files('steps')}")
         # the tool-span tables (``tool_edges``), if every batch has them
         self.has_tools = tool_edges.open_views(self.con, place, cat["batches"])
+        # the error-text side table (``errtext``), if every batch has it
+        self.has_errtext = errtext.open_view(self.con, place, cat["batches"])
 
     def _open_words(self, dirs: list[str]) -> None:
         """Make the word lists of all shards known to DuckDB."""
@@ -484,12 +486,33 @@ class IndexedConn(parquet_pool.PoolConn):
         self.hits("h", p["phrase"])
         key = "(shard::BIGINT << 32) | "
         self.con.execute(f"CREATE OR REPLACE TEMP TABLE hk AS SELECT {key} text AS k FROM h")
+        if self.has_errtext and p["phrase"]:
+            return self._search_errtext(p, key)
         return self.con.execute(
             f"""
             WITH t AS (SELECT trace_id, source, count(*) AS n FROM {self._numbered()}
                        WHERE {key} record_id IN (SELECT k FROM hk)
                           OR {key} gen_ai_tool_call_result_id IN (SELECT k FROM hk)
                           OR contains(error_type, $phrase) OR contains(status_message, $phrase) GROUP BY 1, 2)
+            SELECT source, sum(n)::BIGINT, count(DISTINCT trace_id) FROM t GROUP BY 1""",
+            p,
+        ).fetchall()
+
+    def _search_errtext(self, p: dict[str, Any], key: str) -> list[tuple[Any, ...]]:
+        """``_search`` with the error text taken from the side table: the steps are read only for the shards with
+        hits, and the rows whose error text matches are counted from ``errtext`` unless they are hits already."""
+        return self.con.execute(
+            f"""
+            WITH a AS (SELECT trace_id, source, count(*) AS n FROM {self._steps(name="h")}
+                       WHERE {key} record_id IN (SELECT k FROM hk)
+                          OR {key} gen_ai_tool_call_result_id IN (SELECT k FROM hk) GROUP BY 1, 2),
+                 b AS (SELECT trace_id, source, count(*) AS n FROM errtext
+                       WHERE (contains(error_type, $phrase) OR contains(status_message, $phrase))
+                         AND NOT coalesce({key} record_id IN (SELECT k FROM hk), false)
+                         AND NOT coalesce({key} gen_ai_tool_call_result_id IN (SELECT k FROM hk), false)
+                       GROUP BY 1, 2),
+                 t AS (SELECT trace_id, source, sum(n) AS n FROM (SELECT * FROM a UNION ALL SELECT * FROM b)
+                       GROUP BY 1, 2)
             SELECT source, sum(n)::BIGINT, count(DISTINCT trace_id) FROM t GROUP BY 1""",
             p,
         ).fetchall()

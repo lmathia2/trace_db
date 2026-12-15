@@ -17,7 +17,7 @@ import duckdb
 
 from tests.test_indexed import _whole
 from tests.test_workload_search import FIXED, _write_pool
-from trace_db.bench import tool_edges, unnested_build, unnested_extras
+from trace_db.bench import errtext, tool_edges, unnested_build, unnested_extras
 from trace_db.bench import workload_pool as wp
 from trace_db.bench import workload_search as ws
 from trace_db.bench.adapters import parquet_pool as pp
@@ -128,3 +128,31 @@ def test_shard_term_lists_replace_the_word_lists(world: dict[str, Any]) -> None:
         unnested.OWN_LISTS_BELOW = 0.5
     old.close()
     new.close()
+
+
+def test_error_text_table_keeps_q4_answers(world: dict[str, Any]) -> None:
+    home, tmp, qs = world["home"], world["tmp"], world["queries"]
+    q4 = [q for q in qs if q["class"] == "Q4_text_search"]
+    assert q4
+    plain = tmp / "plain_errtext"
+    shutil.copytree(home, plain, copy_function=os.link)
+    out = tmp / "errtext"
+    man = errtext.build(home, out, max_gb=2, min_free_gb=0)["batches"]["batches/00000"]
+    want = duckdb.execute(
+        f"SELECT count(*) FROM read_parquet('{home}/batches/00000/shards/*/steps.parquet') "
+        "WHERE error_type <> '' OR status_message <> ''"
+    ).fetchone()
+    assert want is not None and man["files"][errtext.TABLE]["rows"] == want[0]
+    before, conn = _digests(plain, q4)
+    assert not conn.has_errtext
+    conn.close()
+    errtext.upload(out, str(plain))
+    after, conn = _digests(plain, q4)
+    assert conn.has_errtext
+    # every error text of the store is findable through the table, with counts equal to a scan
+    got = conn.con.execute("SELECT count(*) FROM errtext").fetchone()
+    conn.close()
+    assert got is not None and got[0] == want[0]
+    assert before == after == [q["expected"]["digest"] for q in q4]
+    with pytest.raises(RuntimeError):  # new keys only
+        errtext.upload(out, str(plain))
