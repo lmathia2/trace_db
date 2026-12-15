@@ -77,6 +77,11 @@ def _wait(pred: object, secs: float = 30.0) -> None:
 
 
 def test_workers_killed_are_restarted_and_counts_stay_exact(backend: int, port: int) -> None:
+    foreign = {p.pid for p in mp.active_children()}  # other tests' in-process proxies may have left workers
+
+    def mine() -> list[mp.process.BaseProcess]:
+        return [p for p in mp.active_children() if p.pid not in foreign]
+
     model = s3local.MODEL | {"first_byte_ms": 1.0}
     threading.Thread(target=s3local.serve_proxy, args=(port, model, 3, backend), daemon=True).start()
     _wait(lambda: _counts_up(port))
@@ -85,13 +90,13 @@ def test_workers_killed_are_restarted_and_counts_stay_exact(backend: int, port: 
     time.sleep(s3local.CHECKPOINT_S * 3)  # the workers' checkpoints are current
     before = s3local.counts(port=port)
     assert before["requests"] == 12 and before["bytes_out"] >= 12_000
-    olds = mp.active_children()
+    olds = mine()
     assert len(olds) == 3
     for p in olds:
         assert p.pid is not None
         os.kill(p.pid, signal.SIGKILL)
     _wait(lambda: _counts_up(port))  # all workers dead: the supervisor brings them back
-    _wait(lambda: len({p.pid for p in mp.active_children()} - {p.pid for p in olds}) == 3)
+    _wait(lambda: len({p.pid for p in mine()} - {p.pid for p in olds}) == 3)
     _get(port, 5)
     after = s3local.counts(port=port, log=True)
     assert after["requests"] == 17  # dead workers' 12 are banked, plus 5
@@ -101,7 +106,7 @@ def test_workers_killed_are_restarted_and_counts_stay_exact(backend: int, port: 
     assert s3local.counts(port=port)["requests"] == 0  # a reset also clears the bank
     _get(port, 2)
     time.sleep(s3local.CHECKPOINT_S * 3)
-    for p in mp.active_children():  # a death after the reset must not bring the old counts back
+    for p in mine():  # a death after the reset must not bring the old counts back
         assert p.pid is not None
         os.kill(p.pid, signal.SIGKILL)
     _wait(lambda: _counts_up(port))
