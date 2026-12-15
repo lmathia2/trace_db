@@ -337,6 +337,8 @@ def _arm_card(rows: list[dict[str, Any]], events: list[dict[str, Any]]) -> dict[
 
 REGRESS_TOL = 0.05  # a metric regresses only if its whole interval is more than 5% worse
 FIXED_TOL = {"store_gb": 0.01, "index_gb": 0.01, "peak_gb": 0.10}  # single numbers, no interval: change beyond this
+SPACE_TIME = 1.0  # exchange rate: 1% of store bytes is worth SPACE_TIME % of time, in both directions
+TIME_KEYS = ("time_all", "time_lookup", "time_scan", "p95_time")
 MOST = 0.5  # KEEP needs significant improvement on more than this share of the headline metrics
 BOOTS = 1000
 HEADLINE = ("time_all", "time_lookup", "time_scan", "p95_time", "over5", "gb_read", "requests",
@@ -428,6 +430,7 @@ def compare(best_rows: list[dict[str, Any]], cand_rows: list[dict[str, Any]], be
             r = y / x
             metrics[k] = {"value": round(r, 3), "lo": round(r, 3), "hi": round(r, 3),
                           "verdict": "better" if r < 1 - tol else "worse" if r > 1 + tol else "same"}  # fmt: skip
+    trades = _trade(metrics)
     better = [k for k in HEADLINE if metrics.get(k, {}).get("verdict") == "better"]
     worse = [k for k in metrics if metrics[k]["verdict"] == "worse"] + [
         f"class {k}" for k in cls if cls[k]["verdict"] == "worse"
@@ -440,8 +443,39 @@ def compare(best_rows: list[dict[str, Any]], cand_rows: list[dict[str, Any]], be
         "better": better,
         "worse": worse,
         "counted": len(counted),
+        "trades": trades,
         "keep": not worse and len(better) > MOST * len(counted),
     }
+
+
+def _trade(m: dict[str, dict[str, Any]]) -> list[str]:
+    """Space against time, at SPACE_TIME. A store that grows by g is not counted worse when some time metric is
+    better by at least SPACE_TIME * g at the worse end of its interval; a time metric that is worse by d (the better
+    end of its interval) is not counted worse when the store shrinks by at least d / SPACE_TIME. A traded metric is
+    marked 'traded': it does not count as better, and it no longer blocks KEEP. Index size follows the store (the
+    index is part of it). Correctness, queries over 5 s and per-class regressions are never traded."""
+    out: list[str] = []
+    st = m.get("store_gb")
+    if not st:
+        return out
+    gain = max((1 - m[k]["hi"] for k in TIME_KEYS if k in m and m[k]["verdict"] == "better"), default=0.0)
+    if st["verdict"] == "worse":
+        g = st["value"] - 1
+        if gain >= SPACE_TIME * g:
+            st["verdict"] = "traded"
+            out.append(f"store +{g:.0%} bought with {gain:.0%} less time")
+    shrink = 1 - st["value"] if st["verdict"] == "better" else 0.0
+    for k in TIME_KEYS:
+        if k in m and m[k]["verdict"] == "worse":
+            d = m[k]["lo"] - 1
+            if shrink >= d / SPACE_TIME:
+                m[k]["verdict"] = "traded"
+                out.append(f"{k} +{d:.0%} paid for with {shrink:.0%} less store")
+    ix = m.get("index_gb")
+    if ix and ix["verdict"] == "worse" and st["verdict"] != "worse" and gain >= SPACE_TIME * (st["value"] - 1):
+        ix["verdict"] = "traded"
+        out.append(f"index +{ix['value'] - 1:.0%} within the store trade")
+    return out
 
 
 def _why(v: dict[str, Any]) -> str:
@@ -452,6 +486,8 @@ def _why(v: dict[str, Any]) -> str:
         return f"{k} {x['value']} [{x['lo']}, {x['hi']}]"
 
     s = f"better on {len(v['better'])} of {v['counted']}: " + (", ".join(f(k) for k in v["better"]) or "none")
+    if v.get("trades"):
+        s += "; traded: " + "; ".join(v["trades"])
     if v["worse"]:
         s += "; worse: " + ", ".join(f(k) if k in m else k for k in v["worse"])
     return s

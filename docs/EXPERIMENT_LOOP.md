@@ -45,6 +45,12 @@ query, one repetition of each side, so the interval covers both the query mix an
 A metric is **better** if its whole interval is below 1 (below 0 for over5) and **worse** if its whole interval is
 more than 5% above 1 (above 0 for over5). Each query class's time ratio is checked for "worse" the same way.
 
+**Space against time.** Space and time are traded at one explicit rate, `SPACE_TIME` = 1: a store that grows by
+g% is not counted worse if some time metric (all, look-ups, other, p95) is better by at least g% at the worse end of
+its interval; a time metric that is worse by d% (the better end of its interval) is not counted worse if the store
+shrinks by at least d%. Index size follows the store. A traded metric is marked "traded": it no longer blocks KEEP
+but does not count as better. Correctness, queries over 5 s and per-class regressions are never traded.
+
 1. **CRASH** if a gate fails: any wrong or failed query in any repetition, or memory over budget.
 2. **KEEP** if it is better on more than half of the headline metrics and no metric or class is worse. It becomes
    the best, its code is merged, and new candidates start from it.

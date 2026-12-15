@@ -54,6 +54,14 @@ def test_scorecard_compare_decide_board(root: Path) -> None:
     d = ledger.decide("X0003")
     assert d["status"] == "DISCARD" and "worse" in d["why"] and ledger.best() == "X0002"
 
+    # store 10% bigger, scans 3x faster: the growth is bought with time and does not block; still DISCARD here
+    # because only 4 of 10 metrics are better (look-ups, requests, peak, over 5 s unchanged)
+    z = ledger.start("z", "q", {"main": {"store_gb": 140.0, "index_gb": 55.0}}, parent="X0002", exp_id="X0005")
+    _suite(z.arm("main"), 0.67, 20.0, seed=5)
+    ledger.score(z)
+    d = ledger.decide("X0005")
+    assert d["status"] == "DISCARD" and "traded: store +10%" in d["why"] and "worse:" not in d["why"], d
+
     # a failed query -> CRASH
     y = ledger.start("y", "q", {"main": {}}, parent="X0002", exp_id="X0004")
     _suite(y.arm("main"), 1.0, 10.0, fail="Q4-30")
