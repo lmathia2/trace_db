@@ -44,7 +44,11 @@ def rows() -> list[dict[str, Any]]:
         status = e.get("status", "planned")
         if meta.get("status") == "done":
             status = "done"
-        pct = 100.0 if status == "done" else (min(99.9, round(100 * done / total, 1)) if done is not None and total else None)
+        pct = (
+            100.0
+            if status == "done"
+            else (min(99.9, round(100 * done / total, 1)) if done is not None and total else None)
+        )
         head = "; ".join(
             f"{a}: {h.get('right')}/{h.get('queries')} right, median {h.get('median_s')} s, max {h.get('max_s')} s"
             for a, h in card.get("headline", {}).items()
@@ -73,8 +77,51 @@ def rows() -> list[dict[str, Any]]:
     return out
 
 
+CARD = ("queries", "right", "wrong", "errors", "median_s", "p95_s", "max_s", "slow", "requests_total", "mb_total",
+        "bytes_total", "peak_gb")  # fmt: skip
+
+
+def cards() -> list[dict[str, Any]]:
+    """One row per experiment arm: its scorecard, and how it compares with the experiment's baseline arm."""
+    out = []
+    for d in sorted(ledger.ROOT.iterdir()) if ledger.ROOT.exists() else []:
+        if not (d / "scorecard.json").exists():
+            continue
+        m = json.loads((d / "experiment.json").read_text())
+        card = json.loads((d / "scorecard.json").read_text())
+        for arm, c in card["arms"].items():
+            v = card.get("vs_baseline", {}).get(arm, {})
+            out.append(
+                {
+                    "key": f"{m['id']}/{arm}",
+                    "id": m["id"],
+                    "title": m["title"],
+                    "arm": arm,
+                    "baseline": "yes" if arm == m.get("baseline") else "",
+                    **{k: c.get(k) for k in CARD},
+                    "time_ratio": v.get("geomean_time_ratio"),
+                    "slower_2x": len(v["slower_2x"]) if v else None,
+                    "faster_2x": len(v["faster_2x"]) if v else None,
+                    "answers_changed": len(v["answer_changed"]) if v else None,
+                    "slowest": ", ".join(f"{w['qid']} {w['s']} s" for w in c.get("slowest", [])[:3]),
+                }
+            )
+    return out
+
+
+def nexts() -> list[dict[str, Any]]:
+    out = []
+    for d in sorted(ledger.ROOT.iterdir()) if ledger.ROOT.exists() else []:
+        if (d / "next.json").exists():
+            for i, n in enumerate(json.loads((d / "next.json").read_text())):
+                out.append({"key": f"{d.name}/{i}", "id": d.name, "arm": n["arm"], "why": n["why"]})
+    return out
+
+
 def write(path: Path | None = None) -> Path:
     path = path or ledger.ROOT / "dashboard.json"
-    data = {"generated": datetime.now(UTC).isoformat(timespec="seconds"), "rows": rows()}
-    path.write_text(json.dumps(data, indent=1))
+    at = datetime.now(UTC).isoformat(timespec="seconds")
+    path.write_text(json.dumps({"generated": at, "rows": rows()}, indent=1))
+    (path.parent / "scorecards.json").write_text(json.dumps({"generated": at, "rows": cards()}, indent=1))
+    (path.parent / "next_arms.json").write_text(json.dumps({"generated": at, "rows": nexts()}, indent=1))
     return path

@@ -265,7 +265,7 @@ def _arm_card(rows: dict[str, dict[str, Any]]) -> dict[str, Any]:
         "max_s": max(secs, default=None),
         "slow": sum(1 for s in secs if s > SLOW_S),
     }
-    for k in ("requests", "mb"):
+    for k in ("requests", "mb", "bytes"):
         vals = [r[k] for r in rows.values() if r.get(k) is not None]
         if vals:
             card[f"{k}_total"] = round(sum(vals), 1)
