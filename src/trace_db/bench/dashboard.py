@@ -366,19 +366,20 @@ def overview(root: Path) -> dict[str, list[dict[str, Any]]]:
                      "median_s": c.get("median_s"), "p95_s": c.get("p95_s"), "gb_read": c.get("gb_read_total"),
                      "requests": c.get("requests_total"), "store_gb": c.get("store_gb"), "peak_gb": c.get("peak_gb"),
                      "right": f"{c['right']}/{c['queries']}"})  # fmt: skip
-    best = [r["id"] for r in replay.values() if r["decision"] == "KEEP"][-1]
-    b, x = cards["X0001"], cards[best]
+    best = ledger.best() or [r["id"] for r in replay.values() if r["decision"] == "KEEP"][-1]
+    base = BASELINES.get(cards[best]["instrument"], "X0001")
+    b, x = cards[base], cards[best]
 
     def g(k: str, label: str, target: str) -> dict[str, Any]:
         return {"key": k, "metric": label, "baseline": b.get(k), "best": x.get(k), "target": target}
 
     goal = [{"key": "time", "metric": "Per-query time vs baseline (geometric mean)", "baseline": 1.0,
-             "best": _geo_ratio("X0001", best), "target": "lower"},
+             "best": _geo_ratio(base, best), "target": "lower"},
             g("over5_median", "Queries over 5 s (of 587)", "0"), g("p95_s", "p95 query time (s)", "under 5"),
             g("lookup_median_s", "Look-up median (s)", "lower"), g("startup_s", "Process start (s)", "under 1"),
             g("store_gb", "Store (GB)", "lower"), g("peak_gb", "Peak memory (GB, of 32)", "under 32")]  # fmt: skip
     for r in goal:
-        r["best_id"] = best
+        r |= {"best_id": best, "baseline_id": base, "instrument": cards[best]["instrument"]}
     for i, r in enumerate(notes["levers"]):
         r["key"] = f"l{i}"
     for i, r in enumerate(notes["directions"]):
