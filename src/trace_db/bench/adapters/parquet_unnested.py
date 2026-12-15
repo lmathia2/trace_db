@@ -70,16 +70,28 @@ class UnnestedConn(IndexedConn):
     # text fetch with its steps (``eager_input``)
     PROJECT: ClassVar[bool] = False
     EAGER_INPUT: ClassVar[bool] = False
+    # at connect, load every steps footer and file size into DuckDB's own metadata caches (``steps_prewarm``), so a
+    # first run read skips the HEAD and the footer reads
+    PREWARM: ClassVar[bool] = False
 
     def __init__(self, root: Path | str, mode: Mode, threads: int, memory_gb: float, port: int | None = None,
                  cache: Path | None = None) -> None:  # fmt: skip
         super().__init__(root, mode, threads, memory_gb, port, cache)
         self._open_extras()
         self._open_skip()
+        if self.PREWARM:
+            self._prewarm_steps()
         self._lw: dict[int, dict[Word, Any]] = {}
         self._edge: list[Word] = []
         self._cpu = ThreadPoolExecutor(self.CPU) if self.PIPELINE else None
         self._io = (self.texts.requests or ThreadPoolExecutor(8)) if self.PIPELINE else None
+
+    def _prewarm_steps(self) -> None:
+        """Footers and sizes of all steps files into ``parquet_metadata_cache`` / the HTTP metadata cache (a count is
+        answered from footers alone; the byte cache stays off meanwhile, so only parsed footers stay in memory)."""
+        self.con.execute("SET enable_external_file_cache = false")
+        self.con.execute(f"SELECT count(*) FROM {self.files('steps')}")
+        self.con.execute("SET enable_external_file_cache = true")
 
     def _open_skip(self) -> None:
         """The tables of ``skip_zones`` (``zones`` in memory, ``callids`` as a view), if every batch has them."""
