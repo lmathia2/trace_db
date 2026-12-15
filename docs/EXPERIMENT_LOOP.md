@@ -85,6 +85,13 @@ as the object backing store. Prefer DB-native configurations (the engine's own i
 layouts it exploits) to more custom reader code; a candidate that matches the scorecard with far less custom code
 is a win, and every proposal states how much custom code it adds or removes.
 
+**Dashboard** (user, 2026-12-15: help steer toward the goal; tables over visuals; no per-experiment detail beyond a
+sortable scorecard with what each experiment explored). The page has five tables, from ``exp dashboard``: goal
+(baseline / best / target), decisions for the user, what worked (approach, architecture area, measured effect,
+lesson), promising directions (expected effect, cost, evidence) and the scorecard (ov_*.json). The lessons,
+directions and decisions live in runs/experiments/overview_notes.json: the reviewer rewrites them each round from
+measured evidence only, and the tracker uploads the ov_*.json files with the other datasets.
+
 **Exploration and screening** (user, 2026-12-15: explore diverse candidates, escape local minima, use past
 experiments intelligently). Every review round:
 1. Builds a candidate pool of at least 6 ideas spanning at least 3 *system families* (store layout, engine/index
