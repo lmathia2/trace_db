@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import datetime
 import hashlib
 import hmac
@@ -260,17 +261,52 @@ class _Clock:
         return float(start + cost - now)
 
 
+def _combine(parts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Sum the counts of several workers (or of dead workers' checkpoints)."""
+    out: dict[str, Any] = {k: sum(r[k] for r in parts) for k in parts[0] if k not in ("kinds", "log")}
+    kinds: dict[str, list[int]] = {}
+    for r in parts:
+        for k, v in r["kinds"].items():
+            t = kinds.setdefault(k, [0, 0])
+            t[0] += v[0]
+            t[1] += v[1]
+    return out | {"kinds": kinds, "log": sorted(x for r in parts for x in r["log"])}
+
+
+ZERO: dict[str, Any] = {"requests": 0, "gets": 0, "heads": 0, "puts": 0, "bytes_out": 0, "bytes_in": 0,
+                        "kinds": {}, "log": []}  # fmt: skip
+CHECKPOINT_S = 0.25  # a worker writes its counts to disk this often (when they changed), so a dead worker's are kept
+
+
+def _checkpoint(p: Proxy, path: str) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"n": p.n, "kinds": p.kinds, "log": p.log}, f)
+    os.replace(tmp, path)
+
+
 def _worker(sock: socket.socket, target: int, model: dict[str, float], total: Any, rate: Any, pipe: Any,
-            parent: int) -> None:  # fmt: skip
+            parent: int, ckpt: str = "") -> None:  # fmt: skip
     """One proxy process: accepts on the shared listening socket and answers the parent's commands on ``pipe``."""
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)  # a hangup of the launching terminal/shell is not ours
+    with contextlib.suppress(OSError):
+        os.setsid()  # and the process group of that shell is not ours either
 
     async def main() -> None:
         p = Proxy(target, model, _Clock(total), _Clock(rate))
         loop = asyncio.get_running_loop()
+        if ckpt:
+            _checkpoint(p, ckpt)
 
         def cmd() -> None:
-            reset, m, log = pipe.recv()
-            pipe.send(p.command(reset, m, log))
+            try:
+                reset, m, log = pipe.recv()
+            except EOFError:  # the parent closed its end: it is gone, or has replaced us
+                os._exit(0)
+            out = p.command(reset, m, log)
+            if ckpt and reset:
+                _checkpoint(p, ckpt)  # a reset must not be undone by a stale checkpoint after a crash
+            pipe.send(out)
 
         loop.add_reader(pipe.fileno(), cmd)
         srv = await asyncio.start_server(p.handle, sock=sock, limit=1 << 22)
@@ -280,15 +316,36 @@ def _worker(sock: socket.socket, target: int, model: dict[str, float], total: An
                 await asyncio.sleep(2)
             os._exit(0)
 
-        await asyncio.gather(srv.serve_forever(), watch())
+        async def flush() -> None:
+            last: tuple[int, ...] = ()
+            while True:
+                await asyncio.sleep(CHECKPOINT_S)
+                sig = (*p.n.values(), len(p.log))
+                if ckpt and sig != last:
+                    last = sig
+                    _checkpoint(p, ckpt)
+
+        await asyncio.gather(srv.serve_forever(), watch(), flush())
 
     asyncio.run(main())
 
 
+RESTARTS = (
+    int(os.environ.get("TRACE_DB_PROXY_MAX_RESTARTS", "10")),
+    60.0,
+)  # more than this many restarts within this many seconds: give up (exit, free the port)
+
+
 def serve_proxy(port: int, model: dict[str, float] | None = None, workers: int = WORKERS, target: int = PORT) -> None:
     """The proxy: ``workers`` processes accept on one socket (so one process is not the ceiling), share the total
-    throughput and request-rate buckets, and count separately; the counts on ``port + 1`` are their sums."""
+    throughput and request-rate buckets, and count separately; the counts on ``port + 1`` are their sums.
+
+    The parent supervises the workers: a dead one is reaped and replaced (its last checkpointed counts are banked, so
+    the sums stay right), each restart is logged to stderr with the exit code or signal, and if restarts keep
+    happening the parent exits non-zero so that the port is freed instead of staying claimed with no one serving."""
     import multiprocessing as mp
+    import shutil
+    import tempfile
 
     model = dict(MODEL if model is None else model)
     ctx = mp.get_context("spawn")
@@ -297,30 +354,90 @@ def serve_proxy(port: int, model: dict[str, float] | None = None, workers: int =
     sock.bind((HOST, port))
     sock.listen(2048)
     total, rate = ctx.Value("d", 0.0), ctx.Value("d", 0.0)
-    pipes, procs = [], []
-    for _ in range(workers):
+    ckdir = tempfile.mkdtemp(prefix="s3proxy-")
+    state: dict[str, Any] = {"fatal": False, "gen": 0}
+    slots: list[dict[str, Any]] = []
+    banked: list[dict[str, Any]] = []  # checkpoints of dead workers since the last reset
+    restarts: list[float] = []
+    lock = threading.RLock()
+    main_thread = threading.current_thread() is threading.main_thread()
+    if main_thread:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+    def spawn(i: int) -> None:
+        state["gen"] += 1
         mine, theirs = ctx.Pipe()
-        pr = ctx.Process(target=_worker, args=(sock, target, model, total, rate, theirs, os.getpid()), daemon=True)
+        ck = os.path.join(ckdir, f"w{i}-{state['gen']}.json")
+        pr = ctx.Process(target=_worker, args=(sock, target, model, total, rate, theirs, os.getpid(), ck), daemon=True)
         pr.start()
-        pipes.append(mine)
-        procs.append(pr)
-    if threading.current_thread() is threading.main_thread():
-        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # daemon workers are stopped at exit
-    lock = threading.Lock()
+        theirs.close()
+        slots[i] = {"proc": pr, "pipe": mine, "ck": ck}
+
+    def salvage(sl: dict[str, Any]) -> None:
+        try:
+            with open(sl["ck"]) as f:
+                banked.append(json.load(f))
+        except (OSError, ValueError):
+            pass  # died before its first checkpoint: it had counted nothing
+        sl["pipe"].close()
+
+    def supervise() -> None:
+        with lock:
+            for i in range(len(slots)):
+                sl = slots[i]
+                pr = sl["proc"]
+                if pr.is_alive():
+                    continue
+                pr.join(0)
+                code = pr.exitcode
+                why = f"signal {signal.Signals(-code).name}" if code is not None and code < 0 else f"exit code {code}"
+                now = time.monotonic()
+                restarts[:] = [t for t in restarts if now - t < RESTARTS[1]] + [now]
+                print(f"s3local proxy {port}: worker {i} (pid {pr.pid}) died: {why}; restarting", file=sys.stderr,
+                      flush=True)  # fmt: skip
+                salvage(sl)
+                if len(restarts) > RESTARTS[0]:
+                    print(f"s3local proxy {port}: workers keep dying; giving up", file=sys.stderr, flush=True)
+                    state["fatal"] = True
+                    if main_thread:
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    return
+                spawn(i)
+
+    for i in range(workers):
+        slots.append({})
+        spawn(i)
+    if main_thread:
+
+        def term(*_: Any) -> None:  # daemon workers are stopped at exit
+            sys.exit(1 if state["fatal"] else 0)
+
+        signal.signal(signal.SIGTERM, term)
+
+    def watch() -> None:
+        while not state["fatal"]:
+            time.sleep(0.5)
+            supervise()
+
+    threading.Thread(target=watch, daemon=True).start()
 
     def ask(reset: bool, m: dict[str, float] | None, log: bool) -> dict[str, Any]:
         with lock:
-            for c in pipes:
-                c.send((reset, m, log))
-            rs = [c.recv() for c in pipes]
-        out: dict[str, Any] = {k: sum(r[k] for r in rs) for k in rs[0] if k not in ("kinds", "log")}
-        kinds: dict[str, list[int]] = {}
-        for r in rs:
-            for k, v in r["kinds"].items():
-                t = kinds.setdefault(k, [0, 0])
-                t[0] += v[0]
-                t[1] += v[1]
-        return out | {"kinds": kinds, "log": sorted(x for r in rs for x in r["log"])}
+            supervise()
+            rs: list[dict[str, Any]] = []
+            for sl in list(slots):
+                try:
+                    sl["pipe"].send((reset, m, log))
+                    if not sl["pipe"].poll(10):
+                        raise TimeoutError
+                    rs.append(sl["pipe"].recv())
+                except (OSError, EOFError, TimeoutError):  # died just now: its checkpoint is banked by the next look
+                    sl["proc"].join(0.2)
+            supervise()
+            dead = [{**b["n"], "kinds": b["kinds"], "log": b["log"] if log else []} for b in banked]
+            if reset:
+                banked.clear()
+            return _combine(rs + dead or [ZERO])
 
     async def control(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
         """One line of JSON resets the counts or changes the model; answers with the counts until then."""
@@ -344,7 +461,10 @@ def serve_proxy(port: int, model: dict[str, float] | None = None, workers: int =
         srv = await asyncio.start_server(control, HOST, port + 1)
         await srv.serve_forever()
 
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    finally:
+        shutil.rmtree(ckdir, ignore_errors=True)
 
 
 def counts(reset: bool = False, delay_ms: float | None = None, port: int = PROXY,
@@ -357,6 +477,27 @@ def counts(reset: bool = False, delay_ms: float | None = None, port: int = PROXY
         s.sendall((json.dumps(ask) + "\n").encode())
         out: dict[str, Any] = json.loads(s.makefile().readline())
     return out
+
+
+def healthy(port: int = PROXY, timeout: float = 3.0, tries: int = 3) -> bool:
+    """Does the proxy on ``port`` answer a data request (any HTTP status) and the counts port, within ``timeout`` s?
+    Several tries, since each request goes to one of the workers."""
+    import http.client
+
+    try:
+        counts(port=port)
+        for _ in range(tries):
+            c = http.client.HTTPConnection(HOST, port, timeout=timeout)
+            try:
+                c.request("HEAD", "/")
+                c.getresponse().read()
+            except (http.client.RemoteDisconnected, ConnectionResetError):
+                pass  # a worker answered by closing: the server behind the proxy is down, the proxy is not
+            finally:
+                c.close()
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+    return True
 
 
 # ------------------------------------------------------------------------ server

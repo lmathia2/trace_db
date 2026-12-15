@@ -17,6 +17,7 @@ One experiment = one candidate store/reader configuration ("arm"), measured the 
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -128,16 +129,82 @@ def _proxy(owner: str, port: int, *, strict: bool = False) -> tuple[subprocess.P
     if reuse:
         return None, port
     p = subprocess.Popen([sys.executable, "-m", "trace_db.bench.s3local", "proxy", "--port", str(port)],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # fmt: skip
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)  # fmt: skip
+    if not _wait_up(port):
+        p.kill()
+        ports.release(port, owner)
+        raise SystemExit(f"proxy on {port} did not start")
+    return p, port
+
+
+def _wait_up(port: int) -> bool:
     for _ in range(50):
         try:
             s3local.counts(port=port)
-            return p, port
+            return True
         except OSError:
             time.sleep(0.2)
-    p.kill()
-    ports.release(port, owner)
-    raise SystemExit(f"proxy on {port} did not start")
+    return False
+
+
+def _stop_proxy(proxy: subprocess.Popen[bytes] | None, port: int) -> None:
+    """Stop whatever serves ``port`` (our handle, or by listener when the proxy was left by an earlier run)."""
+    if proxy is not None:
+        proxy.terminate()
+        try:
+            proxy.wait(5)
+        except subprocess.TimeoutExpired:
+            proxy.kill()
+            proxy.wait()
+    out = subprocess.run(["lsof", "-t", "-a", f"-iTCP:{port}-{port + 1}", "-sTCP:LISTEN"], capture_output=True,
+                         text=True).stdout  # fmt: skip
+    for pid in out.split():  # a parent whose workers died, or workers that outlived it
+        with contextlib.suppress(OSError):
+            os.kill(int(pid), 9)
+    for _ in range(50):
+        if not ports.listening(port):
+            return
+        time.sleep(0.2)
+
+
+def ensure_proxy(proxy: subprocess.Popen[bytes] | None, port: int, owner: str,
+                 log: ledger.Arm | None = None) -> tuple[subprocess.Popen[bytes] | None, bool]:  # fmt: skip
+    """Check the proxy with a cheap request (a few seconds); if it does not answer, restart it on the same port (we
+    own the claim) and record a ``proxy_restart`` event. Returns the proxy process and whether it was restarted."""
+    if s3local.healthy(port):
+        return proxy, False
+    t0 = time.time()
+    _stop_proxy(proxy, port)
+    p = subprocess.Popen([sys.executable, "-m", "trace_db.bench.s3local", "proxy", "--port", str(port)],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)  # fmt: skip
+    ok = _wait_up(port) and s3local.healthy(port)
+    if log is not None:
+        log.event("proxy_restart", port=port, ok=ok, seconds=round(time.time() - t0, 1), pid=p.pid)
+    if not ok:
+        p.kill()
+        raise SystemExit(f"proxy on {port} could not be restarted")
+    return p, True
+
+
+def _requeue_if_proxy_died(proxy: subprocess.Popen[bytes] | None, port: int, owner: str, log: ledger.Arm, rep: int,
+                           chunk: list[dict[str, Any]], a: dict[str, Any],
+                           limits: guarded.Limits) -> subprocess.Popen[bytes] | None:  # fmt: skip
+    """After a job: if the proxy is down now, the failed queries of the job failed because of it, not the reader's:
+    mark them transient (a resume reruns them), restart the proxy, and run them again once."""
+    if s3local.healthy(port):
+        return proxy
+    qids = {q["qid"] for q in chunk}
+    bad = [r for r in ledger.dedupe(log.rows()) if r.get("rep") == rep and r["qid"] in qids and r.get("error")
+           and not ledger.transient(r)]  # fmt: skip
+    for r in bad:
+        log.query({"qid": r["qid"], "class": r["class"], "variant": r.get("variant"), "rep": rep, "s": None,
+                   "right": False, "digest": None,
+                   "error": f"TimeoutError: simulated S3 proxy was down ({r['error'][:100]})"})  # fmt: skip
+    proxy, _ = ensure_proxy(proxy, port, owner, log)
+    again = [q for q in chunk if q["qid"] in {r["qid"] for r in bad}]
+    if again:
+        _guarded(guarded.Job(f"{owner}-{rep}-redo", a | {"queries": again}, int(13 * GB)), limits)
+    return proxy
 
 
 def _peaks(arm: ledger.Arm) -> dict[str, float]:
@@ -225,16 +292,19 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
             for i in range(0, len(todo), CHUNK):
                 chunk = todo[i : i + CHUNK]
                 a = {"exp": exp_id, "arm": arm, "spec": spec, "port": port, "rep": rep}
+                proxy, _ = ensure_proxy(proxy, port, exp_id, log)
                 est = _estimate(seen, chunk[0]["qid"], i if len(todo) == len(qs) else -1)  # same split only
                 r = _guarded(guarded.Job(f"{exp_id}-{rep}-{i}", a | {"queries": chunk}, est), limits)
                 log.event("job", rep=rep, chunk=i, first=chunk[0]["qid"], status=r.status,
                           peak_gb=round(r.peak / GB, 2), reserved_gb=round(est / GB, 1),
                           load=round(os.getloadavg()[0], 1), port=port,
                           instrument=s3local.INSTRUMENT, exclusive=ports.holds(port, exp_id))  # fmt: skip
+                proxy = _requeue_if_proxy_died(proxy, port, exp_id, log, rep, chunk, a, limits)
                 if r.status == "ok":
                     continue
                 have = {x["qid"] for x in ledger.dedupe(log.rows()) if x.get("rep") == rep and not ledger.transient(x)}
                 for q in (q for q in chunk if q["qid"] not in have):
+                    proxy, _ = ensure_proxy(proxy, port, exp_id, log)
                     r1 = _guarded(guarded.Job(q["qid"], a | {"queries": [q]}, int(13 * GB)), limits)
                     log.event("job", rep=rep, qid=q["qid"], status=r1.status, peak_gb=round(r1.peak / GB, 2),
                               port=port, instrument=s3local.INSTRUMENT,
@@ -249,7 +319,7 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
     finally:
         slot.unlink(missing_ok=True)
         if proxy:
-            proxy.terminate()
+            proxy.terminate()  # the proxy may have been restarted: this is the current one
             ports.release(port, exp_id)  # a reused proxy keeps its claim (stale once we exit): the next resume takes it
     return port
 
