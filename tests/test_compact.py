@@ -11,7 +11,7 @@ np = pytest.importorskip("numpy")
 pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")
 
-from trace_db.bench import compact, compact_build
+from trace_db.bench import compact, compact_build  # noqa: E402
 
 pytestmark = pytest.mark.engines
 

@@ -93,7 +93,7 @@ class Blocks:
     """Writes the front-coded blocks of one part."""
 
     def __init__(self, path: Path, part: int) -> None:
-        self.fh = open(path, "wb")
+        self.fh = open(path, "wb")  # noqa: SIM115 - closed by the caller
         self.part, self.off, self.start = part, 0, 0
         self.terms: list[bytes] = []
         self.rows: list[tuple[Any, ...]] = []
@@ -218,9 +218,11 @@ def reverse_vocab(mem_gb: float = 6.0, threads: int = 4) -> None:
     spill.mkdir(parents=True, exist_ok=True)
     con.execute(f"SET temp_directory = '{spill}'")
     con.execute("SET preserve_insertion_order = false")
-    con.execute(f"""COPY (SELECT reverse(term) AS term, tid::UINTEGER AS tid FROM read_parquet('{DST}/scratch/fwd/*.parquet')
-                          ORDER BY 1)
-                    TO '{out}.tmp' (FORMAT parquet, COMPRESSION zstd, COMPRESSION_LEVEL {ZSTD}, ROW_GROUP_SIZE 60000)""")
+    src = f"read_parquet('{DST}/scratch/fwd/*.parquet')"
+    opts = f"FORMAT parquet, COMPRESSION zstd, COMPRESSION_LEVEL {ZSTD}, ROW_GROUP_SIZE 60000"
+    con.execute(
+        f"COPY (SELECT reverse(term) AS term, tid::UINTEGER AS tid FROM {src} ORDER BY 1) TO '{out}.tmp' ({opts})"
+    )
     con.close()
     shutil.rmtree(spill, ignore_errors=True)
     os.replace(f"{out}.tmp", out)
