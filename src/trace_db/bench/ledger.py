@@ -512,6 +512,18 @@ def _resampled(rnd: Any, xs: list[float]) -> float:
     return _med([rnd.choice(xs) for _ in xs]) or 0.0
 
 
+STOP_ONLY = ("p50_time",)  # measured for the stop rule only, never part of the keep decision
+STOP_BAR = 0.90  # a round is progress if a kept arm reaches p50, p95 or store <= 0.90x the best (whole interval)
+
+
+def progress(v: dict[str, Any]) -> list[str]:
+    """Stop rule (user, 2026-12-15): the metrics on which a kept candidate moved the best by at least 10% with its
+    whole 95% interval: median query time (p50), tail (p95) or store size. A round with none of these ends the loop."""
+    return [
+        k for k in ("p50_time", "p95_time", "store_gb") if (v.get("metrics", {}).get(k) or {}).get("hi", 9) <= STOP_BAR
+    ]
+
+
 def compare(best_rows: list[dict[str, Any]], cand_rows: list[dict[str, Any]], best_card: dict[str, Any],
             cand_card: dict[str, Any], seed: int = 7) -> dict[str, Any]:  # fmt: skip
     """Every scorecard metric of the candidate against the best, as a ratio (candidate / best, lower is better; for
@@ -545,6 +557,7 @@ def compare(best_rows: list[dict[str, Any]], cand_rows: list[dict[str, Any]], be
             "time_lookup": math.exp(sum(lk) / len(lk)) if lk else 1.0,
             "time_scan": math.exp(sum(sc) / len(sc)) if sc else 1.0,
             "p95_time": (_q(tc, 0.95) or 0) / max(_q(tb, 0.95) or 1e-3, 1e-3),
+            "p50_time": (_q(tc, 0.5) or 0) / max(_q(tb, 0.5) or 1e-3, 1e-3),  # for the stop rule; not judged
             "over5": float(sum(t > SLOW_S for t in tc) - sum(t > SLOW_S for t in tb)),
         }
         if counted_ok:  # counts that are not valid (shared proxy) are left out, not compared
@@ -608,7 +621,7 @@ def compare(best_rows: list[dict[str, Any]], cand_rows: list[dict[str, Any]], be
             if x["verdict"] == "worse":
                 x["verdict"] = "traded"
                 trades.append(f"class {k} x{x['value']} accepted for the smaller store")
-    worse = [k for k in metrics if metrics[k]["verdict"] == "worse"] + [
+    worse = [k for k in metrics if metrics[k]["verdict"] == "worse" and k not in STOP_ONLY] + [
         f"class {k}" for k in cls if cls[k]["verdict"] == "worse"
     ]
     counted = [k for k in HEADLINE if k in metrics and metrics[k]["verdict"] != "traded"]
