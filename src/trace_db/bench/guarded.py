@@ -33,6 +33,48 @@ from typing import Any
 from trace_db.bench import memory
 from trace_db.bench.memory import GB
 
+MACHINE_GB = float(os.environ.get("TRACE_DB_MACHINE_GB", "32"))  # all guarded jobs on this machine together
+SHARED = Path(os.environ.get("TRACE_DB_MEMORY_DIR", str(Path.home() / ".cache" / "trace_db" / "memory")))
+
+
+def _register(pid: int, reserved: int, owner: int) -> None:
+    SHARED.mkdir(parents=True, exist_ok=True)
+    (SHARED / f"{pid}.json").write_text(f'{{"pid": {pid}, "reserved": {reserved}, "owner": {owner}}}')
+
+
+def _unregister(pid: int) -> None:
+    (SHARED / f"{pid}.json").unlink(missing_ok=True)
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def machine_use(exclude_owner: int | None = None) -> int:
+    """Memory held by guarded jobs of other runs on this machine: for each registered job still alive, the larger
+    of its reservation and its measured footprint. Entries of dead processes are removed."""
+    import json
+
+    total = 0
+    for f in SHARED.glob("*.json") if SHARED.exists() else []:
+        try:
+            e = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if not _alive(int(e["pid"])):
+            f.unlink(missing_ok=True)
+            continue
+        if e.get("owner") == exclude_owner:
+            continue
+        total += max(int(e["reserved"]), memory.footprint(int(e["pid"])))
+    return total
+
 
 class LowMemory(RuntimeError):
     """The system ran short of memory; all jobs were stopped."""
@@ -146,6 +188,8 @@ def run(target: Callable[[Any], Any], jobs: list[Job], limits: Limits | None = N
         used = own + sum(max(r.reserved, r.use) for r in running)
         pending = sum(max(0, r.reserved - r.use) for r in running)
         spare = memory.available() - pending - lim.min_free
+        # the machine-wide budget, shared with every other guarded run (other experiments, builds, pilots)
+        spare = min(spare, int(MACHINE_GB * GB) - machine_use(exclude_owner=me) - used)
         large_running = any(r.large for r in running)
         # Hold room for the next large job, so a stream of small ones cannot starve it.
         hold = todo[0][0] if is_large(todo[0][0]) and not large_running else 0
@@ -170,11 +214,14 @@ def run(target: Callable[[Any], Any], jobs: list[Job], limits: Limits | None = N
                 proc = ctx.Process(target=_child, args=(target, job.payload, send, me), daemon=True)
                 proc.start()
                 send.close()
+                _register(proc.pid or 0, need, me)
                 running.append(_Running(job, proc, recv, need, is_large(need)))
                 idle_since = None
             elif not running:
                 now = time.monotonic()
                 idle_since = idle_since or now
+                if machine_use(exclude_owner=me) > 0:  # others hold the memory: wait for them, however long
+                    idle_since = now
                 if now - idle_since > lim.wait_s:
                     raise LowMemory(
                         f"{memory.available() / GB:.1f} GB available: no remaining job fits with "
@@ -211,6 +258,7 @@ def run(target: Callable[[Any], Any], jobs: list[Job], limits: Limits | None = N
                 elif r.proc.is_alive():
                     continue
                 r.proc.join()
+                _unregister(r.proc.pid)
                 r.peak = max(r.peak, r.use)
                 r.conn.close()
                 running.remove(r)
@@ -221,3 +269,4 @@ def run(target: Callable[[Any], Any], jobs: list[Job], limits: Limits | None = N
     finally:
         for r in running:
             _stop(r)
+            _unregister(r.proc.pid)
