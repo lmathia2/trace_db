@@ -182,6 +182,7 @@ class IndexedConn(parquet_pool.PoolConn):
                 missing = [b["dir"] for b in cat["batches"] if not (cache / b["dir"] / f".has-{k}").exists()]
                 if missing:
                     self.home[k] = root
+        self.batches: list[dict[str, Any]] = cat["batches"]
         self.shards: list[str] = [f"{b['dir']}/shards/{s:05d}" for b in cat["batches"] for s in b["shards"]]
         self.base = [0]  # number of the first shard of every batch
         for b in cat["batches"]:

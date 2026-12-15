@@ -9,7 +9,9 @@ JSON around the strings; it no longer matches the backslashes of the encoding.
 from __future__ import annotations
 
 import bisect
+import json
 import re
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -21,7 +23,7 @@ import pyarrow.parquet as pq
 from trace_db.bench.adapters import pool_search
 from trace_db.bench.adapters.base import Mode
 from trace_db.bench.adapters.parquet_indexed import POSTING_SHARE, IndexedConn, ParquetIndexed, literals, needles
-from trace_db.bench.indexed_build import LONG, MAX_TERM
+from trace_db.bench.indexed_build import LONG, MAX_TERM, TEXT_COLS
 from trace_db.unnest import join
 
 EDGE_GROUPS = 400  # row groups worth reading for a word of which only the beginning or the end is known
@@ -44,6 +46,33 @@ class UnnestedConn(IndexedConn):
     # kind (vocab, index, long, strings, records) -> a copy of the store on this machine to read that kind from;
     # the rest stays where the store is (S3). For experiments on what is worth keeping near the reader.
     LOCAL: ClassVar[dict[str, str]] = {}
+
+    def __init__(self, root: Path | str, mode: Mode, threads: int, memory_gb: float, port: int | None = None,
+                 cache: Path | None = None) -> None:  # fmt: skip
+        super().__init__(root, mode, threads, memory_gb, port, cache)
+        self._open_extras()
+
+    def _open_extras(self) -> None:
+        """The additive files of ``unnested_extras``, if a batch lists them in ``extras.json``: shard term lists, and
+        run hints (``rungroups.parquet``) that let the records and strings of a run be fetched together."""
+        self.has_terms = [False] * len(self.batches)
+        self.hint_files: list[str | None] = [None] * len(self.batches)
+        for b, batch in enumerate(self.batches):
+            raw, _ = self.place.get(f"{batch['dir']}/extras.json")
+            files = json.loads(raw)["files"] if raw else {}
+            self.has_terms[b] = "terms" in files
+            if "rungroups.parquet" in files:
+                self.hint_files[b] = f"{self.dirs[b]}/rungroups.parquet"
+        self.has_hints = all(self.hint_files)
+        self.hint_stats: dict[str, tuple[list[int], list[int]]] = {}
+        self.hint_pool = ThreadPoolExecutor(8) if self.has_hints else None
+        self.read_pool = ThreadPoolExecutor(8) if self.has_hints else None
+
+    def close(self) -> None:
+        for p in (self.hint_pool, self.read_pool):
+            if p is not None:
+                p.shutdown()
+        super().close()
 
     def _here(self, kind: str, d: str) -> str:
         """``d``, a batch directory of the store, in the local copy if ``kind`` is kept there."""
@@ -97,16 +126,24 @@ class UnnestedConn(IndexedConn):
             out.append((b, list(self._span(b, w, w + "\x7f" if after else w)), (w, after)))
         return out
 
+    def _words_file(self, shard: int) -> str | None:
+        """The shard's own list of words: the word lists on this machine, else the term lists in the store."""
+        path = self.path("words", shard)
+        if not path.startswith("s3:") and Path(path).exists():
+            return path
+        if self.has_terms[bisect.bisect_right(self.base, shard) - 1]:
+            return self.path("terms", shard)
+        return None
+
     def _has_words(self, shard: int) -> bool:
         if shard not in self.words_at:
-            path = self.path("words", shard)
-            self.words_at[shard] = not path.startswith("s3:") and Path(path).exists()
+            self.words_at[shard] = self._words_file(shard) is not None
         return self.words_at[shard]
 
     def _find_in_shards(self, w: str, shards: list[int]) -> list[tuple[int, list[int], Any]]:
         """``_find`` for a word that may sit anywhere inside a term, from the term column of these shards' word
         lists (``words.parquet``, the input of the merged index): the terms, then their row groups in the index."""
-        files = [self.path("words", s) for s in shards]
+        files = [str(self._words_file(s)) for s in shards]
         got = self.con.execute(
             f"SELECT DISTINCT filename, term FROM read_parquet({files}, filename = true) "
             f"WHERE contains(term, $1) AND term <> '{LONG}'",
@@ -249,6 +286,9 @@ class UnnestedConn(IndexedConn):
         return self.LOCAL[name] + p[len(self.place.root) :] if name in self.LOCAL else p
 
     def _read_texts(self, shard: int, ids: pa.Array) -> pa.Table:
+        got = self._hinted(shard, ids)
+        if got is not None:
+            return got
         path = self.path("records", shard)
         t = self.texts.read(path, self.texts.groups(path, ids))
         t = t.filter(pc.is_in(t.column("text"), ids))
@@ -256,10 +296,81 @@ class UnnestedConn(IndexedConn):
         want = pa.array(sorted({x for p in parts for x in p if x >= 0}), pa.int32())
         path = self.path("strings", shard)
         got = self.texts.read(path, self.texts.groups(path, want))
-        got = got.filter(pc.is_in(got.column("text"), want))
-        at = dict(zip(got.column("text").to_pylist(), got.column("t").to_pylist(), strict=True))
+        return self._assemble(t, got.filter(pc.is_in(got.column("text"), want)))
+
+    @staticmethod
+    def _assemble(records: pa.Table, strings: pa.Table) -> pa.Table:
+        """(text, t): every record put together from its strings."""
+        parts = records.column("parts").to_pylist()
+        at = dict(zip(strings.column("text").to_pylist(), strings.column("t").to_pylist(), strict=True))
         texts = [at[p[1]] if p[0] < 0 else join(at[p[0]], [at[x] for x in p[1:]]) for p in parts]
-        return pa.table({"text": t.column("text"), "t": pa.array(texts, pa.large_string())})
+        return pa.table({"text": records.column("text"), "t": pa.array(texts, pa.large_string())})
+
+    # ------------------------------------------------------------------- run hints
+
+    _pre: dict[int, list[Future[Any]]] | None = None
+
+    def run_rel(self, sql: str, p: dict[str, Any]) -> Any:
+        """As in ``parquet_indexed``; when the run's texts are wanted (or will be, in the window query), their row
+        groups are fetched while the steps are."""
+        wants = any(re.search(rf"\b{c}\b", sql) for c in TEXT_COLS) or "SELECT *" in sql or self.memo is not None
+        self._pre = {} if self.has_hints and wants else None
+        try:
+            return super().run_rel(sql, p)
+        finally:
+            self._pre = None
+
+    def _future(self, shard: int, run: int) -> Future[Any]:
+        assert self.hint_pool is not None
+        if self.memo is None:
+            return self.hint_pool.submit(self._prefetch, shard, run)
+        if ("pre", shard, run) not in self.memo:
+            self.memo["pre", shard, run] = self.hint_pool.submit(self._prefetch, shard, run)
+        return self.memo["pre", shard, run]  # type: ignore[no-any-return]
+
+    def _prefetch(self, shard: int, run: int) -> tuple[pa.Table, pa.Table] | None:
+        """(records, strings) of the row groups the run's steps name, both read at once; None if there is no hint."""
+        b = bisect.bisect_right(self.base, shard) - 1
+        path = self.hint_files[b]
+        assert path is not None and self.read_pool is not None
+        k = ((shard - self.base[b]) << 32) | run
+        if path not in self.hint_stats:
+            md = self.texts.meta(path)
+            st = [md.row_group(i).column(0).statistics for i in range(md.num_row_groups)]
+            self.hint_stats[path] = ([x.min for x in st], [x.max for x in st])
+        lo, hi = self.hint_stats[path]
+        g = bisect.bisect_left(hi, k)
+        if g >= len(hi) or lo[g] > k:
+            return None
+        t = self.texts.read(path, [g])
+        i = int(np.searchsorted(t.column("key").to_numpy(), k))
+        if i >= t.num_rows or t.column("key")[i].as_py() != k:
+            return None
+        rec, strs = t.column("rec")[i].as_py(), t.column("strs")[i].as_py()
+        more = self.read_pool.submit(self.texts.read, self.path("strings", shard), strs)
+        return self.texts.read(self.path("records", shard), rec), more.result()
+
+    def _hinted(self, shard: int, ids: pa.Array) -> pa.Table | None:
+        """``_read_texts`` from what was fetched with the steps; None if that does not cover these texts."""
+        futures = (self._pre or {}).get(shard)
+        if not futures:
+            return None
+        got = [f.result() for f in futures]
+        if any(x is None for x in got):
+            return None
+        rec = pa.concat_tables([x[0] for x in got if x])
+        text = rec.column("text").to_numpy()
+        _, first = np.unique(text, return_index=True)  # runs of one shard may share groups
+        rec = rec.take(pa.array(first)).filter(pc.is_in(rec.take(pa.array(first)).column("text"), ids))
+        if rec.num_rows != len(set(ids.to_pylist())):
+            return None
+        strings = pa.concat_tables([x[1] for x in got if x])
+        _, first = np.unique(strings.column("text").to_numpy(), return_index=True)
+        strings = strings.take(pa.array(first))
+        need = {x for p in rec.column("parts").to_pylist() for x in p if x >= 0}
+        if not need <= set(strings.column("text").to_pylist()):
+            return None
+        return self._assemble(rec, strings)
 
     def _search_run(self, variant: str, p: dict[str, Any]) -> list[list[Any]]:
         """As in ``parquet_indexed``, except that the records around a step are put together only for the steps of
@@ -291,6 +402,10 @@ class UnnestedConn(IndexedConn):
         return self.memo["where", trace_id]  # type: ignore[no-any-return]
 
     def _run_steps(self, shard: int, run: int) -> pa.Table:
+        if self._pre is not None:
+            fut = self._future(shard, run)
+            if fut not in self._pre.setdefault(shard, []):
+                self._pre[shard].append(fut)
         if self.memo is None:
             return super()._run_steps(shard, run)
         if ("steps", shard, run) not in self.memo:
