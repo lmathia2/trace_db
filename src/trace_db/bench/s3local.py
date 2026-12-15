@@ -2,8 +2,9 @@
 
 The server runs in a macOS sandbox that only allows loopback connections, with credentials that exist only here;
 the host's cloud credentials are never looked up. The proxy stands between a reader and the server, waits a fixed
-time before it passes a request on, and counts requests and bytes. The delay is an assumption, not a measurement
-of S3; results are reported together with it.
+time before it passes a request on, limits bandwidth and request rate by an explicit model (``MODEL``, instrument
+``s3-v5``), and counts requests and bytes. The model is an assumption, not a measurement of S3; results are
+reported together with it.
 
     python -m trace_db.bench.s3local serve DIR [--delay-ms 30]
 """
@@ -109,12 +110,29 @@ DUCK = {"autoinstall_known_extensions": "false", "autoload_known_extensions": "f
 # ------------------------------------------------------------------------ proxy
 
 
+INSTRUMENT = "s3-v5"  # version of the simulated S3 (the model below); experiments are only comparable within one
+# The bandwidth model of the simulated S3, in one place (sources and reasoning: docs/BENCHMARK.md, "Simulated S3").
+MODEL: dict[str, float] = {
+    "first_byte_ms": 30.0,  # wait before each request is passed on (S3 first-byte latency, assumed)
+    "conn_mb_s": 90.0,  # one connection: ~85-100 MB/s per S3 GET (AWS performance guidance)
+    "total_mb_s": 2000.0,  # all connections: what this machine sustains; a 100 Gbit/s NIC would be 10000
+    "gets_per_s": 5500.0,  # GET/HEAD requests per second per prefix (AWS documented)
+}
+WORKERS = int(os.environ.get("TRACE_DB_PROXY_WORKERS", "6"))
+
+
 class Proxy:
-    def __init__(self, target: int, delay_ms: float, mbps: float = 0) -> None:
-        self.target, self.delay_ms, self.mbps = target, delay_ms, mbps
-        self.free_at = 0.0  # when the shared link can send again; 0 Mbit/s: no limit
+    """One worker of the proxy. Bytes go through three token buckets, each a "free at" time that the next reservation
+    starts from, so the result is deterministic: per connection (local), and for all connections and the GET rate
+    (``total`` and ``rate``, shared by every worker process, as ``multiprocessing.Value`` of a monotonic time)."""
+
+    def __init__(self, target: int, model: dict[str, float] | None = None, total: Any = None, rate: Any = None) -> None:
+        self.target, self.model = target, dict(MODEL if model is None else model)
+        self.total, self.rate = total or _Clock(), rate or _Clock()
         self.n = {"requests": 0, "gets": 0, "heads": 0, "puts": 0, "bytes_out": 0, "bytes_in": 0}
         self.kinds: dict[str, list[int]] = {}  # file kind (name without digits and suffix): [requests, bytes out]
+        self.log: list[list[Any]] = []  # per request since the last reset: [start ms, end ms, bytes out, file kind]
+        self.t0 = time.monotonic()
 
     @staticmethod
     def kind(head: bytes) -> str:
@@ -127,14 +145,18 @@ class Proxy:
         name = "".join(c for c in parts[-1].split(".", 1)[0] if not c.isdigit()).strip("-_")
         return name or (parts[-2] if len(parts) > 1 else "other")
 
-    async def _up(self, r: asyncio.StreamReader, w: asyncio.StreamWriter, cur: list[str] | None = None) -> None:
+    async def _up(self, r: asyncio.StreamReader, w: asyncio.StreamWriter, cur: list[Any] | None = None) -> None:
         """Client to server, one request at a time: headers, then the body they announce."""
         while head := await r.readuntil(b"\r\n\r\n"):
             verb = head.split(b" ", 1)[0].decode()
             fk = self.kind(head)
             self.kinds.setdefault(fk, [0, 0])[0] += 1
+            now = time.monotonic()
+            rec: list[Any] = [round((now - self.t0) * 1000), round((now - self.t0) * 1000), 0, fk]
+            self.log.append(rec)
             if cur is not None:
                 cur[0] = fk
+                cur[1:] = [rec]
             size, chunked = 0, False
             for line in head.split(b"\r\n")[1:]:
                 k, _, v = line.partition(b":")
@@ -145,7 +167,10 @@ class Proxy:
             kind = {"GET": "gets", "HEAD": "heads", "PUT": "puts"}.get(verb)
             if kind:
                 self.n[kind] += 1
-            await asyncio.sleep(self.delay_ms / 1000)
+            wait = self.model["first_byte_ms"] / 1000
+            if verb in ("GET", "HEAD"):  # the request rate of the prefix: each request takes the next free slot
+                wait = max(wait, self.rate.take(1 / self.model["gets_per_s"]) - 1 / self.model["gets_per_s"])
+            await asyncio.sleep(wait)
             w.write(head)
             while chunked:  # every chunk: its size in hex, the bytes; the last is empty, then trailers
                 line = await r.readuntil(b"\r\n")
@@ -170,17 +195,24 @@ class Proxy:
                 await w.drain()
             await w.drain()
 
-    async def _down(self, r: asyncio.StreamReader, w: asyncio.StreamWriter, cur: list[str] | None = None) -> None:
+    async def _down(self, r: asyncio.StreamReader, w: asyncio.StreamWriter, cur: list[Any] | None = None) -> None:
+        conn = _Clock()  # this connection's own bucket
         while data := await r.read(1 << 20):
             self.n["bytes_out"] += len(data)
             if cur is not None:  # one request at a time on a connection: the bytes belong to its last request
                 self.kinds.setdefault(cur[0], [0, 0])[1] += len(data)
-            if self.mbps:  # one link for all readers: bytes wait their turn
-                now = time.monotonic()
-                self.free_at = max(now, self.free_at) + len(data) * 8 / (self.mbps * 1e6)
-                await asyncio.sleep(self.free_at - now)
+                if len(cur) > 1:
+                    cur[1][2] += len(data)
+            m = self.model
+            wait = max(
+                conn.take(len(data) / (m["conn_mb_s"] * 1e6)), self.total.take(len(data) / (m["total_mb_s"] * 1e6))
+            )
+            if wait > 0.001:  # shorter debts are carried by the buckets, not slept
+                await asyncio.sleep(wait)
             w.write(data)
             await w.drain()
+            if cur is not None and len(cur) > 1:
+                cur[1][1] = round((time.monotonic() - self.t0) * 1000)
 
     async def handle(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
         try:
@@ -188,7 +220,7 @@ class Proxy:
         except OSError:
             w.close()
             return
-        cur = ["other"]
+        cur: list[Any] = ["other"]
         tasks = [asyncio.create_task(self._up(r, uw, cur)), asyncio.create_task(self._down(ur, w, cur))]
         _done, rest = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for t in rest:
@@ -197,31 +229,130 @@ class Proxy:
         for x in (w, uw):
             x.close()
 
-    async def control(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
-        """One line of JSON sets the delay or resets the counts; answers with the counts until then."""
-        ask = json.loads(await r.readline())
-        out = {**self.n, "delay_ms": self.delay_ms, "mbps": self.mbps, "kinds": self.kinds}
-        w.write((json.dumps(out) + "\n").encode())
-        if ask.get("reset"):
+    def command(self, reset: bool, model: dict[str, float] | None, log: bool = False) -> dict[str, Any]:
+        out = {**self.n, "kinds": self.kinds, "log": self.log if log else []}
+        if reset:
             self.n = dict.fromkeys(self.n, 0)
             self.kinds = {}
-        self.delay_ms = float(ask.get("delay_ms", self.delay_ms))
-        self.mbps = float(ask.get("mbps", self.mbps))
+            self.log = []
+            self.t0 = time.monotonic()
+        if model:
+            self.model |= model
+        return out
+
+
+class _Clock:
+    """A token bucket as a time: ``take(cost)`` books ``cost`` seconds of the resource and returns how long until the
+    booking is done. Local to a process unless ``value`` is a shared ``multiprocessing.Value``."""
+
+    def __init__(self, value: Any = None) -> None:
+        self.v = value
+        self.local = 0.0
+
+    def take(self, cost: float) -> float:
+        now = time.monotonic()  # one clock for all processes of the machine
+        if self.v is None:
+            start, self.local = max(now, self.local), max(now, self.local) + cost
+            return start + cost - now
+        with self.v.get_lock():
+            start = max(now, self.v.value)
+            self.v.value = start + cost
+        return float(start + cost - now)
+
+
+def _worker(sock: socket.socket, target: int, model: dict[str, float], total: Any, rate: Any, pipe: Any,
+            parent: int) -> None:  # fmt: skip
+    """One proxy process: accepts on the shared listening socket and answers the parent's commands on ``pipe``."""
+
+    async def main() -> None:
+        p = Proxy(target, model, _Clock(total), _Clock(rate))
+        loop = asyncio.get_running_loop()
+
+        def cmd() -> None:
+            reset, m, log = pipe.recv()
+            pipe.send(p.command(reset, m, log))
+
+        loop.add_reader(pipe.fileno(), cmd)
+        srv = await asyncio.start_server(p.handle, sock=sock, limit=1 << 22)
+
+        async def watch() -> None:  # the parent is gone (killed): so are we
+            while os.getppid() == parent:
+                await asyncio.sleep(2)
+            os._exit(0)
+
+        await asyncio.gather(srv.serve_forever(), watch())
+
+    asyncio.run(main())
+
+
+def serve_proxy(port: int, model: dict[str, float] | None = None, workers: int = WORKERS, target: int = PORT) -> None:
+    """The proxy: ``workers`` processes accept on one socket (so one process is not the ceiling), share the total
+    throughput and request-rate buckets, and count separately; the counts on ``port + 1`` are their sums."""
+    import multiprocessing as mp
+
+    model = dict(MODEL if model is None else model)
+    ctx = mp.get_context("spawn")
+    sock = socket.socket()
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((HOST, port))
+    sock.listen(2048)
+    total, rate = ctx.Value("d", 0.0), ctx.Value("d", 0.0)
+    pipes, procs = [], []
+    for _ in range(workers):
+        mine, theirs = ctx.Pipe()
+        pr = ctx.Process(target=_worker, args=(sock, target, model, total, rate, theirs, os.getpid()), daemon=True)
+        pr.start()
+        pipes.append(mine)
+        procs.append(pr)
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # daemon workers are stopped at exit
+    lock = threading.Lock()
+
+    def ask(reset: bool, m: dict[str, float] | None, log: bool) -> dict[str, Any]:
+        with lock:
+            for c in pipes:
+                c.send((reset, m, log))
+            rs = [c.recv() for c in pipes]
+        out: dict[str, Any] = {k: sum(r[k] for r in rs) for k in rs[0] if k not in ("kinds", "log")}
+        kinds: dict[str, list[int]] = {}
+        for r in rs:
+            for k, v in r["kinds"].items():
+                t = kinds.setdefault(k, [0, 0])
+                t[0] += v[0]
+                t[1] += v[1]
+        return out | {"kinds": kinds, "log": sorted(x for r in rs for x in r["log"])}
+
+    async def control(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        """One line of JSON resets the counts or changes the model; answers with the counts until then."""
+        req = json.loads(await r.readline())
+        m = req.get("model") or {}
+        if "delay_ms" in req:
+            m = m | {"first_byte_ms": float(req["delay_ms"])}
+        got = await asyncio.get_running_loop().run_in_executor(
+            None, ask, bool(req.get("reset")), m or None, bool(req.get("log"))
+        )
+        model.update(m)
+        w.write(
+            (
+                json.dumps(got | {"delay_ms": model["first_byte_ms"], "model": model, "instrument": INSTRUMENT}) + "\n"
+            ).encode()
+        )
         await w.drain()
         w.close()
 
-    async def serve(self, port: int) -> None:
-        a = await asyncio.start_server(self.handle, HOST, port, limit=1 << 22)
-        b = await asyncio.start_server(self.control, HOST, port + 1)
-        await asyncio.gather(a.serve_forever(), b.serve_forever())
+    async def main() -> None:
+        srv = await asyncio.start_server(control, HOST, port + 1)
+        await srv.serve_forever()
+
+    asyncio.run(main())
 
 
 def counts(reset: bool = False, delay_ms: float | None = None, port: int = PROXY,
-           mbps: float | None = None) -> dict[str, Any]:  # fmt: skip
+           model: dict[str, float] | None = None, log: bool = False) -> dict[str, Any]:  # fmt: skip
     import socket
 
-    ask: dict[str, Any] = {"reset": reset, **({} if delay_ms is None else {"delay_ms": delay_ms}),
-                           **({} if mbps is None else {"mbps": mbps})}  # fmt: skip
+    ask: dict[str, Any] = {"reset": reset, "log": log, **({} if delay_ms is None else {"delay_ms": delay_ms}),
+                           **({} if model is None else {"model": model})}  # fmt: skip
     with socket.create_connection((HOST, port + 1), timeout=10) as s:
         s.sendall((json.dumps(ask) + "\n").encode())
         out: dict[str, Any] = json.loads(s.makefile().readline())
@@ -268,7 +399,7 @@ def serve(directory: Path, delay_ms: float) -> None:
             else:
                 raise SystemExit("server did not answer")
             print(f"ready: s3 on {PORT}, delayed by {delay_ms} ms on {PROXY}", flush=True)
-            asyncio.run(Proxy(PORT, delay_ms).serve(PROXY))
+            serve_proxy(PROXY, MODEL | {"first_byte_ms": delay_ms})
         finally:
             server.terminate()
             try:
@@ -420,21 +551,23 @@ class Place:
             return sum(ex.map(one, files))
 
 
-def proxy(port: int, delay_ms: float, mbps: float = 0, owner: str | None = None) -> None:
-    """One more delaying, counting proxy in front of the running server, on ``port`` (counts on ``port + 1``).
+def proxy(port: int, delay_ms: float, owner: str | None = None, model: dict[str, float] | None = None) -> None:
+    """One more delaying, counting, bandwidth-limited proxy in front of the running server, on ``port`` (counts on
+    ``port + 1``).
 
     Each benchmark job gets its own, so jobs that run at the same time do not mix their counts. With ``owner`` the
     port is claimed in the machine-wide registry (``ports``) for as long as the proxy runs; a port someone else holds
     is refused."""
+    m = (MODEL if model is None else model) | {"first_byte_ms": delay_ms}
     if owner is None:
-        asyncio.run(Proxy(PORT, delay_ms, mbps).serve(port))
+        serve_proxy(port, m)
         return
     from trace_db.bench import ports
 
     if not ports.claim(port, owner):
         raise SystemExit(f"port {port} is claimed by someone else")
     try:
-        asyncio.run(Proxy(PORT, delay_ms, mbps).serve(port))
+        serve_proxy(port, m)
     finally:
         ports.release(port, owner)
 
@@ -443,13 +576,20 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["serve", "proxy"])
     ap.add_argument("directory", type=Path, nargs="?")
-    ap.add_argument("--delay-ms", type=float, default=30.0)
+    ap.add_argument("--delay-ms", type=float, default=MODEL["first_byte_ms"])
     ap.add_argument("--port", type=int, default=PROXY)
-    ap.add_argument("--mbps", type=float, default=0)
+    ap.add_argument("--conn-mb-s", type=float, default=MODEL["conn_mb_s"])
+    ap.add_argument("--total-mb-s", type=float, default=MODEL["total_mb_s"])
+    ap.add_argument("--gets-per-s", type=float, default=MODEL["gets_per_s"])
     ap.add_argument("--owner", help="claim the port in the port registry under this name (experiment id or tool)")
     a = ap.parse_args()
     if a.cmd == "proxy":
-        proxy(a.port, a.delay_ms, a.mbps, a.owner)
+        proxy(
+            a.port,
+            a.delay_ms,
+            a.owner,
+            MODEL | {"conn_mb_s": a.conn_mb_s, "total_mb_s": a.total_mb_s, "gets_per_s": a.gets_per_s},
+        )
     elif a.directory is None:
         raise SystemExit("serve needs a directory")
     else:
