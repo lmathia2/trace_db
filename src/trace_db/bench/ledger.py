@@ -270,9 +270,29 @@ def _med(xs: list[float]) -> float | None:
     return xs[m] if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2
 
 
+TRANSIENT = ("Timeout was reached", "retry quota", "Connection reset", "Connection refused", "HTTP 50")
+
+
+def transient(r: dict[str, Any]) -> bool:
+    """A failure of the simulated S3 or the machine (timeout, refused connection), not of the reader: the query is
+    run again on resume, and the row is replaced."""
+    return any(t in (r.get("error") or "") for t in TRANSIENT)
+
+
+def dedupe(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The last row of each (query, repetition): a query run again after a transient failure replaces it."""
+    last: dict[tuple[str, Any], dict[str, Any]] = {}
+    for r in rows:
+        last[(r["qid"], r.get("rep", 0))] = r
+    # a transient failure not run again is left out when the query has a real result in another repetition
+    real = {r["qid"] for r in last.values() if not transient(r)}
+    return [r for r in last.values() if not (transient(r) and r["qid"] in real)]
+
+
 def per_query(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Per query over repetitions: median seconds (a failed run counts as infinitely slow), right in every
     repetition, median requests and MB, and the seconds of each repetition."""
+    rows = dedupe(rows)
     by: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
         by.setdefault(r["qid"], []).append(r)
@@ -294,9 +314,11 @@ def per_query(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 
 
 def _arm_card(rows: list[dict[str, Any]], events: list[dict[str, Any]]) -> dict[str, Any]:
+    rows = dedupe(rows)
     pq_ = per_query(rows)
     reps = sorted({r.get("rep", 0) for r in rows})
-    over = [sum(1 for q in pq_.values() if q["reps"].get(k, math.inf) > SLOW_S) for k in reps]
+    full = [k for k in reps if all(k in q["reps"] for q in pq_.values())] or reps  # a stopped repetition is partial
+    over = [sum(1 for q in pq_.values() if q["reps"].get(k, math.inf) > SLOW_S) for k in full]
     fin = [q["s"] for q in pq_.values() if q["s"] is not None and math.isfinite(q["s"])]
     by: dict[str, list[dict[str, Any]]] = {}
     for q in pq_.values():
@@ -339,6 +361,7 @@ REGRESS_TOL = 0.05  # a metric regresses only if its whole interval is more than
 FIXED_TOL = {"store_gb": 0.01, "index_gb": 0.01, "peak_gb": 0.10}  # single numbers, no interval: change beyond this
 SPACE_TIME = 1 / 3  # exchange rate: 1% of time is worth 3% of store bytes, in both directions
 DECISIVE_TIME = 0.8  # a whole-interval time ratio at or below this (20% faster) is a decisive win
+DECISIVE_SPACE = 0.75  # a store at least 25% smaller is a decisive win: time costs are accepted (user, 2026-12-14)
 TIME_KEYS = ("time_all", "time_lookup", "time_scan", "p95_time")
 MOST = 0.5  # KEEP needs significant improvement on more than this share of the headline metrics
 BOOTS = 1000
@@ -348,7 +371,7 @@ HEADLINE = ("time_all", "time_lookup", "time_scan", "p95_time", "over5", "gb_rea
 
 def _byq(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
-    for r in rows:
+    for r in dedupe(rows):
         q = out.setdefault(r["qid"], {"class": r["class"], "s": [], "mb": [], "req": []})
         if r.get("s") is not None and not r.get("error"):
             q["s"].append(r["s"])
@@ -433,12 +456,24 @@ def compare(best_rows: list[dict[str, Any]], cand_rows: list[dict[str, Any]], be
                           "verdict": "better" if r < 1 - tol else "worse" if r > 1 + tol else "same"}  # fmt: skip
     trades = _trade(metrics)
     better = [k for k in HEADLINE if metrics.get(k, {}).get("verdict") == "better"]
+    st = metrics.get("store_gb")
+    if st and st["value"] <= DECISIVE_SPACE:  # the space win pays for slower time and slower classes
+        for k in TIME_KEYS:
+            if metrics.get(k, {}).get("verdict") == "worse":
+                metrics[k]["verdict"] = "traded"
+                trades.append(f"{k} x{metrics[k]['value']} accepted for a {1 - st['value']:.0%} smaller store")
+        for k, x in cls.items():
+            if x["verdict"] == "worse":
+                x["verdict"] = "traded"
+                trades.append(f"class {k} x{x['value']} accepted for the smaller store")
     worse = [k for k in metrics if metrics[k]["verdict"] == "worse"] + [
         f"class {k}" for k in cls if cls[k]["verdict"] == "worse"
     ]
     counted = [k for k in HEADLINE if k in metrics and metrics[k]["verdict"] != "traded"]
-    decisive = [k for k in ("over5", "time_all", "time_scan", "p95_time") if k in metrics and (
+    decisive: list[str] = [k for k in ("over5", "time_all", "time_scan", "p95_time") if k in metrics and (
         metrics[k]["hi"] < 0 if k == "over5" else metrics[k]["hi"] <= DECISIVE_TIME)]  # fmt: skip
+    if st and st["value"] <= DECISIVE_SPACE:
+        decisive.append("store_gb")
     return {
         "paired": n,
         "metrics": metrics,
@@ -757,3 +792,24 @@ def stale() -> list[dict[str, Any]]:
         if not pid or not alive(int(pid)):
             out.append(e)
     return out
+
+
+MIN_REPS = 3
+
+
+def enough(eid: str, arm: str = "main") -> bool:
+    """After MIN_REPS repetitions, are more needed? No if there is no best to compare with yet, or if the comparison
+    with the current best is already settled: KEEP, or some metric or class significantly worse (more repetitions
+    narrow intervals, so they could only confirm it). Otherwise run up to the full count."""
+    cur = best()
+    if cur is None or cur == eid:
+        return True
+    exp, b = load(eid), load(cur)
+    bp = b.dir / "scorecard.json"
+    if not bp.exists() or not b.arms():
+        return True
+    bc = next(iter(json.loads(bp.read_text())["arms"].values()))
+    rows = exp.arm(arm).rows()
+    c = _arm_card(rows, []) | {k: exp.meta.get("arms", {}).get(arm, {}).get(k) for k in ("store_gb", "index_gb")}
+    v = compare(b.arm(b.arms()[0]).rows(), rows, bc, c)
+    return bool(v["keep"] or v["worse"])

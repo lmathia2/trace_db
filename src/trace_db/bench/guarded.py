@@ -17,6 +17,7 @@ Each job gets a fresh process, so its memory returns to the system when it ends.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import multiprocessing as mp
 import os
@@ -149,6 +150,10 @@ def _exit_with_parent(parent: int) -> None:
 
 
 def _child(target: Callable[[Any], Any], payload: Any, conn: Connection, parent: int) -> None:
+    # Timed benchmark runs keep the CPU first: every other guarded job (builds, pilots) runs at low priority.
+    # trace_db.bench.suite sets TRACE_DB_NICE=0 for its own jobs.
+    with contextlib.suppress(OSError):
+        os.nice(max(0, int(os.environ.get("TRACE_DB_NICE", "10")) - os.nice(0)))
     threading.Thread(target=_exit_with_parent, args=(parent,), daemon=True).start()
     try:
         out = ("ok", target(payload))

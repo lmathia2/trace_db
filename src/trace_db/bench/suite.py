@@ -19,6 +19,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 from trace_db.bench import guarded, ledger, paths, s3local
@@ -57,19 +58,26 @@ def _job(a: dict[str, Any]) -> int:
     for q in a["queries"]:
         row: dict[str, Any] = {"qid": q["qid"], "class": q["class"], "variant": q["params"].get("variant"),
                                "rep": a["rep"], "error": None}  # fmt: skip
-        times: list[float] = []
-        n: dict[str, Any] = {}
-        for _ in range(2):
+
+        def once(q: dict[str, Any] = q) -> tuple[float, str | None, str | None]:
             s3local.counts(reset=True, port=port)
             t0 = time.perf_counter()
             try:
                 raw = conn.run(q)
-                times.append(round(time.perf_counter() - t0, 4))
-                row["digest"] = digest(workload_pool.normalize(q["class"], raw))
+                return round(time.perf_counter() - t0, 4), digest(workload_pool.normalize(q["class"], raw)), None
             except Exception as e:  # an engine's own error is a result
-                times.append(round(time.perf_counter() - t0, 4))
-                row |= {"digest": None, "error": f"{type(e).__name__}: {e}"[:200]}
+                return round(time.perf_counter() - t0, 4), None, f"{type(e).__name__}: {e}"[:200]
+
+        first, _, _ = once()  # warm-up run; the second counts, as in the report
+        retries = 0
+        while True:  # a transient S3 failure is retried (twice), not counted
+            t, d, err = once()
             n = s3local.counts(port=port)
+            if err is None or not ledger.transient({"error": err}) or retries == 2:
+                break
+            retries += 1
+        row |= {"digest": d, "error": err, "retries": retries}
+        times = [first, t]
         row |= {
             "s": times[1],
             "s_first": times[0],
@@ -129,17 +137,54 @@ def _guarded(job: guarded.Job, limits: guarded.Limits) -> guarded.Result:
             time.sleep(60)
 
 
+TIMED = 2  # timed runs (suites, pilots) at once on this machine
+
+
+def _timed_others() -> set[int]:
+    """Processes of other timed runs: registered ones, plus suite processes started before registration existed."""
+    d = guarded.SHARED / "timed"
+    pids = set()
+    for f in d.glob("*") if d.exists() else []:
+        pid = int(f.name)
+        if pid != os.getpid() and guarded._alive(pid):
+            pids.add(pid)
+        elif pid != os.getpid():
+            f.unlink(missing_ok=True)
+    out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
+    mains = set()
+    for line in out.splitlines():
+        p, _, cmd = line.strip().partition(" ")
+        exe, _, rest = cmd.partition(" ")
+        if "python" in exe.rsplit("/", 1)[-1] and rest.startswith("-m trace_db.bench.suite"):
+            mains.add(int(p))
+    mains -= {os.getpid()}
+    return pids | {p for p in mains if not (d / str(p)).exists()}
+
+
+def _take_timed_slot() -> Path:
+    """Wait until fewer than TIMED other timed runs are going, then hold a slot (released by ``unlink``)."""
+    d = guarded.SHARED / "timed"
+    d.mkdir(parents=True, exist_ok=True)
+    while len(_timed_others()) >= TIMED:
+        time.sleep(30)
+    f = d / str(os.getpid())
+    f.write_text("")
+    return f
+
+
 def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, port: int = 8400,
         only: list[str] | None = None) -> None:  # fmt: skip
     """Run the suite into the experiment's arm (``ledger.start`` must have made the experiment)."""
     exp = ledger.load(exp_id)
     qs = [q for q in queries() if not only or q["qid"] in only]
+    os.environ["TRACE_DB_NICE"] = "0"  # timed: normal CPU priority, never paused by the governor
+    slot = _take_timed_slot()
     proxy = _proxy(port)
     limits = guarded.Limits(budget=int(PROCESS_GB * GB), min_free=8 * GB, workers=1)
     log = exp.arm(arm)
     try:
         for rep in range(reps):
-            done = {r["qid"] for r in log.rows() if r.get("rep") == rep}
+            done = {r["qid"] for r in ledger.dedupe(log.rows()) if r.get("rep") == rep and not ledger.transient(r)}
             todo = [q for q in qs if q["qid"] not in done]
             log.event("rep", rep=rep, todo=len(todo), load=os.getloadavg()[0])
             seen = _peaks(log)
@@ -153,7 +198,7 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
                           load=round(os.getloadavg()[0], 1))  # fmt: skip
                 if r.status == "ok":
                     continue
-                have = {x["qid"] for x in log.rows() if x.get("rep") == rep}
+                have = {x["qid"] for x in ledger.dedupe(log.rows()) if x.get("rep") == rep and not ledger.transient(x)}
                 for q in (q for q in chunk if q["qid"] not in have):
                     r1 = _guarded(guarded.Job(q["qid"], a | {"queries": [q]}, int(13 * GB)), limits)
                     log.event("job", rep=rep, qid=q["qid"], status=r1.status, peak_gb=round(r1.peak / GB, 2))
@@ -161,7 +206,11 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
                         log.query({"qid": q["qid"], "class": q["class"], "variant": q["params"].get("variant"),
                                    "rep": rep, "s": None, "right": False, "digest": None,
                                    "error": f"{r1.status}: {str(r1.value)[:150]}"})  # fmt: skip
+            if rep + 1 >= ledger.MIN_REPS and rep + 1 < reps and not only and ledger.enough(exp_id, arm):
+                log.event("stop", after_reps=rep + 1, why="comparison settled or nothing to compare with")
+                break
     finally:
+        slot.unlink(missing_ok=True)
         if proxy:
             proxy.terminate()
 
@@ -189,6 +238,8 @@ def launch(exp_id: str, title: str, question: str, spec: dict[str, Any], *, pare
 
 def main() -> None:
     import argparse
+
+    os.environ["TRACE_DB_NICE"] = "0"  # timed runs keep normal priority; builds and pilots run below them
 
     ap = argparse.ArgumentParser(description="run the v4 suite for one queued experiment")
     ap.add_argument("exp")

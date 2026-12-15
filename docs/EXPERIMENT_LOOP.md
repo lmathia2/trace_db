@@ -51,6 +51,10 @@ g/3 %; a time metric that is worse by d% is not counted worse if the store shrin
 follows the store. A traded metric is marked "traded": it no longer blocks KEEP and leaves the count of metrics.
 Correctness, queries over 5 s and per-class regressions are never traded.
 
+**Decisive space win.** A store at least 25% smaller (`DECISIVE_SPACE` = 0.75) is kept even if slower: its time
+and per-class regressions are accepted and recorded as "traded". Correctness, memory and queries over 5 s still
+must not get worse.
+
 **Decisive wins.** The report's goals are every query under 5 s and fast queries from S3. A candidate with fewer
 queries over 5 s (whole interval below 0), or a time ratio (all, other, or p95) whose whole interval is at or below
 0.8, is kept without the majority rule, as long as nothing is worse.
@@ -100,7 +104,24 @@ time), so a suite typically holds 1-2 GB and only its text-search chunks hold mo
 So at all times: up to three suites (CPU: 16 cores; ports 8400, 8420, 8440, ... one block of 20 each), plus
 implementers building and piloting the next candidates. Pilots use their own ledger root
 (`TRACE_DB_RUNS=runs/pilots`) so they stay off the leaderboard. Each chunk's event records the load average, since
-experiments that overlap add timing noise; bytes and requests are unaffected.
+experiments that overlap add timing noise; bytes and requests are unaffected. CPU: guarded jobs run at nice 10
+unless started by a suite (`TRACE_DB_NICE`), so builds and pilots fill idle cores without slowing timed runs.
+At most two timed runs (suites and pilots) go at once; a third waits for a slot. A CPU governor
+(`python -m trace_db.bench.governor --high 11 --low 8`, keep it running) pauses the busiest low-priority job when
+the whole machine uses more than 11 of its 16 cores, and resumes it below 8, which leaves the timed runs and the
+person using the machine their CPU. After a suite, compare its per-repetition times with the logged load; a repetition run under heavy load can be
+run again when the machine is quieter.
+
+## Storage
+
+Every queue entry lists the files it creates (`artifacts`: local paths or globs under the main checkout, and
+`s3://` keys or prefixes). After every decision the loop runs `python -m trace_db.bench.cleanup` (dry run) and
+`--apply`: it removes the artifacts of discarded, crashed and dropped experiments unless the experiment holds the
+best p95 of some query class, is the current best, or a queued entry depends on it; and pilot ledgers and raw pilot
+outputs once the experiment is decided. Source data, unlisted stores and the ledger folders are never removed. If a
+new kind of output is created, add it to the entry's `artifacts` when the entry is queued. Check `df` each
+iteration; SeaweedFS refuses writes when the disk is nearly full (compact it with
+`curl "http://127.0.0.1:9333/vol/vacuum?garbageThreshold=0.05"` after deleting from it).
 
 ## Tracker steps (Sonnet, low effort)
 
