@@ -71,6 +71,10 @@ candidate that wins only some metrics or classes can be combined with others lat
 
 ## Stopping and resuming
 
+Transient failures (S3 timeouts, refused connections, and DuckDB's own "Out of Memory Error", which it hits
+nondeterministically) are rerun once on resume in a fresh process, for every experiment alike; the rerun's result counts.
+
+
 Each query run is written the moment it finishes, so stopping loses at most the queries in flight. To resume, run
 `python -m trace_db.bench.suite <id>` again: repetitions and queries already written are skipped, a half-written
 last line is ignored (that query runs again), and a proxy left on the experiment's port is reused. Each run writes
