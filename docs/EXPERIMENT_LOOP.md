@@ -69,6 +69,11 @@ Each decision and its reasons go to `runs/experiments/decisions.jsonl`, and the 
 experiment's `vs_best.json`. `ledger.pareto` keeps, for each query class, the experiment with the lowest p95, so a
 candidate that wins only some metrics or classes can be combined with others later.
 
+**All experiments stay comparable** (user, 2026-12-15). Propose a change to the instrument (simulated S3,
+proxy, suite) or to how a metric is computed only if it can be recomputed for every past experiment from its
+replay folder (rows, per-kind counts, per-request timing), or if the proposal includes re-measuring every
+affected experiment. Scores from different instrument versions are never compared.
+
 **Small class slowdowns.** A query class counts as regressed only if its interval is more than 5% worse *and* its
 median slows by at least 10 ms (`CLASS_MIN_S`; set by the user on 2026-12-15). Smaller slowdowns are shown as
 "minor" and do not block a KEEP.
