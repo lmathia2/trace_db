@@ -88,6 +88,20 @@ The queue is `runs/experiments/queue.json`, one entry per candidate: priority, m
 When an experiment finishes: score it, decide, run the reviewer, then start the highest-priority candidates that
 fit in 32 GB for all experiments together (keeping 8 GB free). Two suites fit at once.
 
+## Parallelism
+
+Keep the 32 GB busy. Every data job (suite chunks, builds, pilots) runs through `trace_db.bench.guarded`, which
+shares one machine-wide budget (`TRACE_DB_MACHINE_GB`, 32): each job registers its reservation in
+`~/.cache/trace_db/memory/`, and a job starts only if its estimate fits beside the larger of every other job's
+reservation and its measured use, with 8 GB of the system kept free. A job that does not fit waits; nothing has to
+be scheduled by hand. Suite chunks reserve 1.5x what the same chunk used in an earlier repetition (13 GB the first
+time), so a suite typically holds 1-2 GB and only its text-search chunks hold more.
+
+So at all times: up to three suites (CPU: 16 cores; ports 8400, 8420, 8440, ... one block of 20 each), plus
+implementers building and piloting the next candidates. Pilots use their own ledger root
+(`TRACE_DB_RUNS=runs/pilots`) so they stay off the leaderboard. Each chunk's event records the load average, since
+experiments that overlap add timing noise; bytes and requests are unaffected.
+
 ## Tracker steps (Sonnet, low effort)
 
 Run from `/Users/mathiasl/src/trace_db-worktrees/leaderboard` with
