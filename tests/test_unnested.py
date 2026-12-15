@@ -74,3 +74,41 @@ def test_same_answers_and_readable_text(plain: Path, tmp_path: Path) -> None:  #
             assert got[0.0] == got[1.0], t
     old.close()
     new.close()
+
+
+def test_projected_run_reads(plain: Path, tmp_path: Path) -> None:  # noqa: F811
+    """Run reads that decode only the named steps columns answer as whole-row reads do, and every SQL has a column set."""
+    _whole(plain, tmp_path / "old")
+    new_home = tmp_path / "new"
+    unnested_build.run(tmp_path / "old/batches/00000", new_home / "batches/00000", max_gb=3, workers=2)
+    cat = json.loads((tmp_path / "old/catalog.json").read_text())
+    (new_home / "catalog.json").write_text(json.dumps({"batches": [{**cat["batches"][0], "dir": "batches/00000"}]}))
+    plain_conn = UnnestedConn(new_home, "warm", 2, 1.0)
+    qs: list[dict[str, Any]] = []
+    for t, s in plain_conn.con.execute(
+        "SELECT trace_id, span_id FROM spans WHERE gen_ai_operation_name = 'chat'"
+    ).fetchall():
+        qs.append({"class": "Q2_call_input", "params": {"trace_id": t, "span_id": s}})
+        qs.append({"class": "Q11_window", "params": {"variant": "around", "trace_id": t, "span_id": s, "k": 2}})
+        qs.append({"class": "Q14_chain", "params": {"variant": "tool_result", "trace_id": t, "span_id": s}})
+    for (t,) in plain_conn.con.execute("SELECT DISTINCT trace_id FROM spans").fetchall():
+        qs += [{"class": c, "params": {"trace_id": t}} for c in ("Q1_trace_open", "Q5_retry_chain", "Q7_reconstruct")]
+    want = {i: normalize(q["class"], plain_conn.run(q)) for i, q in enumerate(qs)}
+    plain_conn.close()
+    UnnestedConn.PROJECT = UnnestedConn.EAGER_INPUT = True
+    try:
+        conn = UnnestedConn(new_home, "warm", 2, 1.0)
+        for i, q in enumerate(qs):
+            assert normalize(q["class"], conn.run(q)) == want[i], q["class"]
+        names = set(conn._names or [])
+        assert names
+        every = [*unnested.parquet_pool.SQL_POOL.values(), *unnested.pool_search.SQL.values()]
+        for sql in every:
+            cols = conn.step_columns(sql)
+            if "SELECT *" in sql:
+                assert cols is None
+            else:
+                assert cols is not None and set(cols) <= names and {"trace_id", "span_id", "run"} <= set(cols), sql
+        conn.close()
+    finally:
+        UnnestedConn.PROJECT = UnnestedConn.EAGER_INPUT = False
