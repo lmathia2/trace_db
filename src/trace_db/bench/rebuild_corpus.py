@@ -144,13 +144,14 @@ def make_layout(store: Path, corpus: Path, out: Path) -> dict[str, Any]:
 
     root = batch_dir(store)
     con = duckdb.connect(config={"memory_limit": "6GB", "threads": 4})
-    cols = "{'trace_id': 'VARCHAR', 'canonical_bytes': 'BIGINT', 'sha256': 'VARCHAR', 'file': 'VARCHAR', 'offset': 'BIGINT'}"  # noqa: E501
+    cols = "{'trace_id': 'VARCHAR', 'canonical_bytes': 'BIGINT', 'sha256': 'VARCHAR', 'file': 'VARCHAR', 'offset': 'BIGINT', 'length': 'BIGINT'}"  # noqa: E501
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(".tmp")
     con.execute(f"""COPY (
         SELECT replace(i.file, 'shards/', '') AS file,
                (row_number() OVER (PARTITION BY i.file ORDER BY i.offset) - 1)::INTEGER AS line,
-               i.trace_id, r.shard::INTEGER AS shard, r.run::INTEGER AS run, i.sha256, i.canonical_bytes
+               i.trace_id, r.shard::INTEGER AS shard, r.run::INTEGER AS run, i.sha256, i.canonical_bytes,
+               i.offset, i.length
         FROM read_json('{corpus}/index/*.jsonl', format = 'newline_delimited', columns = {cols},
                        maximum_object_size = 67108864) i
         LEFT JOIN read_parquet('{root}/runs.parquet') r USING (trace_id)
@@ -368,23 +369,27 @@ def _export_one(a: dict[str, Any]) -> dict[str, Any]:
             if len(seen) != len(todo):
                 raise ValueError(f"{name}: {len(todo) - len(seen)} runs of store shard {s} not found")
         sp.flush()
-        h, total = hashlib.sha256(), 0
+        h, total, frames_equal, at = hashlib.sha256(), 0, 0, 0
+        cctx = zstandard.ZstdCompressor(level=int(a.get("level", 3)))
         with contextlib.ExitStack() as stack:
-            w: Any = None
+            dst = None
             if out is not None:
                 Path(out).mkdir(parents=True, exist_ok=True)
                 tmp = Path(out) / f"{name}.tmp"
                 dst = stack.enter_context(tmp.open("wb"))
-                w = stack.enter_context(zstandard.ZstdCompressor(level=int(a.get("level", 3))).stream_writer(dst))
             for j in range(n):
                 data = os.pread(sp.fileno(), int(ln[j]), int(off[j]))
                 h.update(data)
                 total += len(data)
-                if w is not None:
-                    w.write(data)
+                if dst is not None:  # one frame per line, as the pool writes them: the index offsets stay valid
+                    frame = cctx.compress(data)
+                    dst.write(frame)
+                    frames_equal += int(lay["offset"][j] == at and lay["length"][j] == len(frame))
+                    at += len(frame)
         if out is not None:
             os.replace(tmp, Path(out) / name)
     return {"file": name, "sha256": h.hexdigest(), "bytes": total, "lines": n, "line_digest_mismatches": mismatch,
+            "frames_equal_index": frames_equal if out is not None else None,
             "zst_bytes": os.path.getsize(Path(out) / name) if out is not None else None,
             "seconds": round(time.time() - t0, 1)}  # fmt: skip
 

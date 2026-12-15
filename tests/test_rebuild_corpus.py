@@ -92,6 +92,8 @@ def test_export_is_byte_exact(built: tuple[Path, Path], tmp_path: Path) -> None:
     for n in rc.corpus_files(corpus):
         want, got = _decompressed(corpus / "shards" / n), _decompressed(tmp_path / "out" / n)
         assert got == want and want.endswith(b"\n")
+        assert manifest[n]["frames_equal_index"] == manifest[n]["lines"]  # the index offsets stay valid
+        assert (tmp_path / "out" / n).read_bytes() == (corpus / "shards" / n).read_bytes()
         assert manifest[n]["sha256"] == hashlib.sha256(want).hexdigest() and manifest[n]["bytes"] == len(want)
         assert manifest[n]["lines"] == want.count(b"\n") and manifest[n]["line_digest_mismatches"] == 0
         big += len(want) > 200_000
