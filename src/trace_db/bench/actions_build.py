@@ -55,6 +55,15 @@ def _write(rows: list[dict[str, Any]], out: Path) -> None:
     os.replace(tmp, out)
 
 
+def _setup(a: dict[str, Any]) -> dict[str, Any]:
+    """The setup recorded on the root span; the task is the part of ``trace_db.task_id`` after the benchmark."""
+    st = {k: a.get(f"trace_db.setup.{k}") for k in SETUP_KEYS}
+    tid, b = a.get("trace_db.task_id"), st.get("benchmark")
+    if st.get("task") is None and isinstance(tid, str):
+        st["task"] = tid[len(b) + 1 :] if isinstance(b, str) and tid.startswith(b + "/") else tid
+    return st
+
+
 def _stats(stats: dict[str, Counter[str]], harness: str, a: actions.Action) -> None:
     s = stats[harness]
     s["actions"] += 1
@@ -78,7 +87,7 @@ def board_part(job: dict[str, Any]) -> dict[str, Any]:
         for tid, name, step, rec, attrs in zip(*cols, strict=True):
             if name == "trajectory":
                 a = dict(attrs or [])
-                setup[tid] = {k: a.get(f"trace_db.setup.{k}") for k in SETUP_KEYS}
+                setup[tid] = _setup(a)
             elif name == "message agent" and rec:
                 try:
                     steps[tid].append((step, json.loads(rec)))
@@ -209,6 +218,41 @@ def run(workers: int = 3, budget_gb: float = 8.0) -> dict[str, Any]:
     return built
 
 
+def _task_ids(_: Any) -> dict[str, str]:
+    import duckdb
+
+    con = duckdb.connect(config={"memory_limit": "2GB", "threads": 4})
+    rows = con.execute(f"""SELECT trace_id, map_extract(attributes, 'trace_db.task_id')[1]
+        FROM read_parquet('{BOARD}/date=*/*.parquet') WHERE name = 'trajectory'""").fetchall()
+    return dict(rows)
+
+
+def refinish(budget_gb: float = 8.0) -> dict[str, Any]:
+    """Take the setups again from the root spans (``_setup``) and redo ``finish``; the parsed parts are kept."""
+    t0 = time.time()
+    lim = guarded.Limits(budget=int(budget_gb * GB), min_free=8 * GB, workers=1, large=0.5)
+    (ids,) = guarded.run(_task_ids, [guarded.Job("task_ids", None, int(3 * GB))], lim)
+    if ids.status != "ok":
+        raise RuntimeError(f"task ids: {ids.status} {ids.value}")
+    runs = [json.loads(x) for x in (OUT / "runs.jsonl").read_text().splitlines()]
+    for r in runs:
+        a = {"trace_db.task_id": ids.value[r["trace_id"]], "trace_db.setup.benchmark": r["benchmark"]}
+        r["task"] = _setup(a)["task"]
+    (OUT / "runs.jsonl").write_text("".join(json.dumps(x) + "\n" for x in runs))
+    (fin,) = guarded.run(finish, [guarded.Job("finish", {"out": str(OUT), "mem": 4, "threads": 4}, int(5.5 * GB))], lim)
+    if fin.status != "ok":
+        raise RuntimeError(f"finish: {fin.status} {fin.value}")
+    built: dict[str, Any] = json.loads((OUT / "built.json").read_text())
+    sizes = {p.name: p.stat().st_size for p in (OUT / "actions.parquet", OUT / "runs.parquet")}
+    built |= {"refinished": datetime.now(UTC).isoformat(timespec="seconds"),
+              "refinish_minutes": round((time.time() - t0) / 60, 2), "finish_gb": round(fin.peak / GB, 2),
+              "rows": fin.value["rows"], "bytes": sizes,
+              "share_of_store": round(sum(sizes.values()) / built["store_bytes"], 4),
+              "tasks": len({(r["benchmark"], r["task"]) for r in runs})}  # fmt: skip
+    (OUT / "built.json").write_text(json.dumps(built, indent=1))
+    return built
+
+
 def build_marked(lim: guarded.Limits) -> dict[str, Any]:
     import duckdb
 
@@ -231,4 +275,6 @@ def build_marked(lim: guarded.Limits) -> dict[str, Any]:
 
 
 if __name__ == "__main__":
-    print(json.dumps(run(), indent=1))
+    import sys
+
+    print(json.dumps(refinish() if "--refinish" in sys.argv else run(), indent=1))
