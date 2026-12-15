@@ -239,7 +239,8 @@ def _merge(a: dict[str, Any]) -> dict[str, Any]:
     con.execute("SET preserve_insertion_order = true")
     q = "'{}'".format  # a pair of words may hold quotes and control characters
     where = f"term >= {q(a['lo'].replace(chr(39), chr(39) * 2))}" + (
-        f" AND term < {q(a['hi'].replace(chr(39), chr(39) * 2))}" if a["hi"] else "")
+        f" AND term < {q(a['hi'].replace(chr(39), chr(39) * 2))}" if a["hi"] else ""
+    )
     files = f"{a['root']}/shards/*/{a.get('name', 'words')}.parquet"
     reader = con.sql(f"SELECT term, shard, n, ids FROM read_parquet('{files}') WHERE {where} "
                      "ORDER BY term, shard").to_arrow_reader(20_000)  # fmt: skip
@@ -264,7 +265,9 @@ def _merge(a: dict[str, Any]) -> dict[str, Any]:
 
         for b in reader:
             if a.get("vocab", True):
-                words.append(pa.table({"term": b.column(0), "n": b.column(2)}).group_by("term").aggregate([("n", "sum")]))
+                words.append(
+                    pa.table({"term": b.column(0), "n": b.column(2)}).group_by("term").aggregate([("n", "sum")])
+                )
             rows += b.num_rows
             total = pc.cumulative_sum(b.column(2).cast(pa.int64())).to_numpy()
             at = 0

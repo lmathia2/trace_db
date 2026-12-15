@@ -62,7 +62,7 @@ def _expected(store: Path, opt: dict[str, Any]) -> set[tuple[str, int, int]]:
                 continue
             x = fold(s)
             ms = list(re.finditer(WORD, x))
-            for m, n in zip(ms, ms[1:]):
+            for m, n in zip(ms, ms[1:], strict=False):
                 a, b = (w.group() if len(w.group()) <= MAX_TERM else LONG for w in (m, n))
                 if common is not None and not (a in common and b in common):
                     continue

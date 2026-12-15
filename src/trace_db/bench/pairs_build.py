@@ -101,8 +101,8 @@ def _shard(a: dict[str, Any]) -> dict[str, Any]:
             con.execute(f"CREATE TEMP TABLE cw AS SELECT term FROM read_parquet('{opt['common']}')")
         key = (f"l[i] || chr({ord(SEP)}) || p[i + 1] || chr({ord(SEP)}) || l[i + 1]" if opt.get("sep")
                else "l[i] || ' ' || l[i + 1]")  # fmt: skip
-        parts = (f"split_part(term, chr({ord(SEP)}), 1)", f"split_part(term, chr({ord(SEP)}), 3)") if opt.get("sep") else (
-            "split_part(term, ' ', 1)", "split_part(term, ' ', 2)")  # fmt: skip
+        cut, last = (f"chr({ord(SEP)})", 3) if opt.get("sep") else ("' '", 2)
+        parts = (f"split_part(term, {cut}, 1)", f"split_part(term, {cut}, {last})")
     else:
         con.execute("CREATE TEMP TABLE w (term VARCHAR, text INTEGER, pos INTEGER[])")
     tokens = 0
@@ -110,7 +110,8 @@ def _shard(a: dict[str, Any]) -> dict[str, Any]:
         hi = min(hi, a["searched"])
         if lo >= hi:
             continue
-        folded = f"(SELECT text, {FOLD_SQL} AS f FROM read_parquet('{d}/strings.parquet') WHERE text >= {lo} AND text < {hi})"
+        folded = (f"(SELECT text, {FOLD_SQL} AS f FROM read_parquet('{d}/strings.parquet') "
+                  f"WHERE text >= {lo} AND text < {hi})")  # fmt: skip
         seps = f", {SEPS} AS p" if kind == "pairs" and opt.get("sep") else ""
         some = f"(SELECT text, {TOKENS} AS l{seps} FROM {folded})"
         con.execute(f"CREATE OR REPLACE TEMP TABLE s AS {some}")
@@ -133,7 +134,9 @@ def _shard(a: dict[str, Any]) -> dict[str, Any]:
     if kind == "pairs" and opt.get("blocks"):  # strings -> their blocks
         import pyarrow as pa
 
-        con.register("blk", pa.table({"lo": pa.array(ends[:-1], pa.int32()), "b": pa.array(range(len(ends) - 1), pa.int32())}))
+        con.register(
+            "blk", pa.table({"lo": pa.array(ends[:-1], pa.int32()), "b": pa.array(range(len(ends) - 1), pa.int32())})
+        )
         con.execute("CREATE TEMP TABLE w2 AS SELECT DISTINCT term, b AS text FROM w ASOF JOIN blk ON w.text >= blk.lo")
         con.execute("DROP TABLE w")
         con.execute("ALTER TABLE w2 RENAME TO w")
@@ -195,7 +198,9 @@ def run(src: Path, root: Path, kind: str = "pairs", only: list[int] | None = Non
             if not (bd / "common.parquet").exists():
                 common_words(Path(opt.get("vocab") or bd / "vocab.parquet"), bd / "common.parquet", opt["min_n"])
             sopt["common"] = str(bd / "common.parquet")
-        (bd / f"{kind}.json").write_text(json.dumps({k: opt.get(k) for k in ("sep", "blocks", "min_n")} | {"sep_max": SEP_MAX}))
+        (bd / f"{kind}.json").write_text(
+            json.dumps({k: opt.get(k) for k in ("sep", "blocks", "min_n")} | {"sep_max": SEP_MAX})
+        )
         by = {v["shard"]: v for v in map(json.loads, (bd / "shards.jsonl").read_text().splitlines())}
         log = bd / f"{kind}-shards.jsonl"
         jobs = []
@@ -211,9 +216,9 @@ def run(src: Path, root: Path, kind: str = "pairs", only: list[int] | None = Non
                 f.write(json.dumps(r) + "\n")
                 f.flush()
         done = {v["shard"]: v for v in map(json.loads, log.read_text().splitlines())}
-        stats: dict[str, Any] = {
-            "dir": b["dir"], "shards": len(done), **{k: sum(v[k] for v in done.values()) for k in ("tokens", "postings", "bytes")},
-            "shard_seconds": round(sum(v["seconds"] for v in done.values()), 1)}  # fmt: skip  # noqa: E501
+        stats: dict[str, Any] = {"dir": b["dir"], "shards": len(done),
+                                 **{k: sum(v[k] for v in done.values()) for k in ("tokens", "postings", "bytes")},
+                                 "shard_seconds": round(sum(v["seconds"] for v in done.values()), 1)}  # fmt: skip
         if merge and kind == "pairs":
             (bd / "pairs").mkdir(exist_ok=True)
             ready = bd / "pairs" / "parts.json"
@@ -235,8 +240,11 @@ def run(src: Path, root: Path, kind: str = "pairs", only: list[int] | None = Non
             names = ("part", "grp", "lo", "hi", "rows", "postings")
             t = pa.table({k: [g[i] for g in groups] for i, k in enumerate(names)})
             n = t.num_rows  # how the pairs were made, for the reader
-            t = t.append_column("sep", pa.array([bool(opt.get("sep"))] * n)).append_column(
-                "blocks", pa.array([bool(opt.get("blocks"))] * n)).append_column("min_n", pa.array([int(opt.get("min_n") or 0)] * n))
+            t = (
+                t.append_column("sep", pa.array([bool(opt.get("sep"))] * n))
+                .append_column("blocks", pa.array([bool(opt.get("blocks"))] * n))
+                .append_column("min_n", pa.array([int(opt.get("min_n") or 0)] * n))
+            )
             pq.write_table(t, bd / "pairs.parquet", compression="zstd")
             stats |= {"index_bytes": sum(p["bytes"] for p in got), "rows": sum(p["rows"] for p in got),
                       "groups": len(groups)}  # fmt: skip

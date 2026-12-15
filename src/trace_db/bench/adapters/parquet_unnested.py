@@ -32,6 +32,7 @@ EDGE_GROUPS = 400  # row groups worth reading for a word of which only the begin
 Word = tuple[str, bool, bool]
 Found = list[tuple[int, list[int], Any]]  # per batch: row groups of the index, and how to tell the wanted terms
 FINGERPRINT_ABOVE = 2000  # strings with very long words left after all other words: fewer are simply looked at
+SHARD_BLOCKS = 256  # blocks of strings in a shard, about, when not known
 PAIR_KEYS = 50_000  # pairs of words worth looking up for one pair of a phrase whose ends are open
 
 
@@ -50,7 +51,6 @@ class UnnestedConn(IndexedConn):
     # the rest stays where the store is (S3). For experiments on what is worth keeping near the reader.
     LOCAL: ClassVar[dict[str, str]] = {}
     PAIRS: ClassVar[bool] = True  # use the word pairs if the store has them
-
 
     def _here(self, kind: str, d: str) -> str:
         """``d``, a batch directory of the store, in the local copy if ``kind`` is kept there."""
@@ -77,15 +77,24 @@ class UnnestedConn(IndexedConn):
         self.common: list[tuple[list[str], set[str], pa.Array] | None] = []
         if "pairs" in self.ix:
             d = self.ix["pairs"][0][0]
-            names = [r[0] for r in self.con.execute(f"DESCRIBE SELECT * FROM read_parquet('{d}/pairs.parquet')").fetchall()]
+            names = [
+                r[0] for r in self.con.execute(f"DESCRIBE SELECT * FROM read_parquet('{d}/pairs.parquet')").fetchall()
+            ]
             if "sep" in names:
-                row = self.con.execute(f"SELECT sep, blocks, min_n FROM read_parquet('{d}/pairs.parquet') LIMIT 1").fetchall()[0]
+                row = self.con.execute(
+                    f"SELECT sep, blocks, min_n FROM read_parquet('{d}/pairs.parquet') LIMIT 1"
+                ).fetchall()[0]
                 self.pair_opt = {"sep": bool(row[0]), "blocks": bool(row[1]), "min_n": int(row[2])}
             for d in self.ix["pairs"][0]:
                 if not self.pair_opt.get("min_n"):
                     self.common.append(None)
                     continue
-                words = [r[0] for r in self.con.execute(f"SELECT term FROM read_parquet('{d}/common.parquet') ORDER BY 1").fetchall()]
+                words = [
+                    r[0]
+                    for r in self.con.execute(
+                        f"SELECT term FROM read_parquet('{d}/common.parquet') ORDER BY 1"
+                    ).fetchall()
+                ]
                 self.common.append((words, set(words), pa.array(words, pa.string())))
         vdirs = [self._here("vocab", d) for d in dirs]
         sizes = np.ones(len(self.shards), np.int64)
@@ -283,7 +292,8 @@ class UnnestedConn(IndexedConn):
             use(np.concatenate([keys, more]), count)
         self.allowed: dict[int, Any] = {}
         if "pairs" in self.ix and len(order) >= 2 and alive.any():
-            self._narrow(phrase, order, alive, find)
+            per = np.bincount((cur[known[cur >> 32]] >> 32).astype(np.int64), minlength=len(self.shards))
+            self._narrow(phrase, order, alive, find, np.where(known, np.minimum(per, SHARD_BLOCKS), SHARD_BLOCKS))
         out: dict[int, pa.Array | None] = {}
         cur.sort()
         for s in shards:
@@ -296,21 +306,26 @@ class UnnestedConn(IndexedConn):
                 out[s] = None
         return out
 
-    def _narrow(self, phrase: str, order: list[Word], alive: Any, find: Any) -> None:
+    def _narrow(self, phrase: str, order: list[Word], alive: Any, find: Any, blocks: Any) -> None:
         """``self.allowed``: per shard the blocks of ``strings`` that hold every pair of adjacent words of the phrase;
-        a shard without such a block is no longer ``alive``."""
+        a shard without such a block is no longer ``alive``. ``blocks``: per shard the blocks left to read, at most.
+
+        Cheapest pairs first; a pair whose row groups outnumber the blocks still to be read is not worth reading."""
         f = fold(phrase)
         at = [m.span() for m in re.finditer(WORD, f)]
         seps = [separator(f[at[i][1] : at[i + 1][0]]) for i in range(len(at) - 1)]
-        seen = set()
+        todo = []
+        for key in dict.fromkeys(zip(order, seps, order[1:], strict=False)):
+            got = self._pair(*key, find)
+            if got is not None and self._cost(got[0]) + self._cost(got[1]) <= EDGE_GROUPS:
+                todo.append(got)
+        todo.sort(key=lambda g: self._cost(g[0]) + self._cost(g[1]))
         self.pairs_used = 0
-        for i in range(len(order) - 1):
-            if (order[i], seps[i], order[i + 1]) in seen or not alive.any():
-                continue
-            seen.add((order[i], seps[i], order[i + 1]))
-            got = self._pair(order[i], seps[i], order[i + 1], find)
-            if got is None or self._cost(got[0]) + self._cost(got[1]) > EDGE_GROUPS:
-                continue
+        for got in todo:
+            left = sum(len(self.allowed[s]) if s in self.allowed else int(blocks[s])
+                       for s in np.flatnonzero(alive).tolist())  # fmt: skip
+            if not left or self._cost(got[0]) + self._cost(got[1]) > left:
+                break
             self.pairs_used += 1
             keys, _ = self._load(got[0], alive, False, "pairs")
             more = self._load(got[1], alive, False)[0] if got[1] else np.empty(0, np.int64)
