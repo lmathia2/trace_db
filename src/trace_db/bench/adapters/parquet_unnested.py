@@ -4,11 +4,16 @@ person reads it, and one word index serves all shards.
 Steps, runs and every query on them are those of ``parquet_indexed``. A search finds strings, then the records that
 hold them (``records``), then the steps that name those records. A phrase is looked for inside one string, or in the
 JSON around the strings; it no longer matches the backslashes of the encoding.
+
+If the store has word pairs (``trace_db.bench.pairs_build``), a phrase of several words is looked for only in the
+blocks of strings that hold every two adjacent words of it as a pair (with the characters between them, if the pairs
+have them). Pairs of common words only: a rarer word of a pair stands for itself, by its own strings.
 """
 
 from __future__ import annotations
 
 import bisect
+import re
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -19,12 +24,15 @@ import pyarrow.parquet as pq
 
 from trace_db.bench.adapters.base import Mode
 from trace_db.bench.adapters.parquet_indexed import POSTING_SHARE, IndexedConn, ParquetIndexed, literals, needles
-from trace_db.bench.indexed_build import LONG, MAX_TERM
+from trace_db.bench.indexed_build import LONG, MAX_TERM, WORD, fold
+from trace_db.bench.pairs_build import SEP, pair, separator
 from trace_db.unnest import join
 
 EDGE_GROUPS = 400  # row groups worth reading for a word of which only the beginning or the end is known
 Word = tuple[str, bool, bool]
+Found = list[tuple[int, list[int], Any]]  # per batch: row groups of the index, and how to tell the wanted terms
 FINGERPRINT_ABOVE = 2000  # strings with very long words left after all other words: fewer are simply looked at
+PAIR_KEYS = 50_000  # pairs of words worth looking up for one pair of a phrase whose ends are open
 
 
 def isin(a: Any, b: Any) -> Any:
@@ -41,25 +49,47 @@ class UnnestedConn(IndexedConn):
     # kind (vocab, index, long, strings, records) -> a copy of the store on this machine to read that kind from;
     # the rest stays where the store is (S3). For experiments on what is worth keeping near the reader.
     LOCAL: ClassVar[dict[str, str]] = {}
+    PAIRS: ClassVar[bool] = True  # use the word pairs if the store has them
+
 
     def _here(self, kind: str, d: str) -> str:
         """``d``, a batch directory of the store, in the local copy if ``kind`` is kept there."""
         return self.LOCAL[kind] + d[len(self.place.root) :] if kind in self.LOCAL else d
 
     def _open_words(self, dirs: list[str]) -> None:
-        self.dirs = [self._here("index", d) for d in dirs]
+        # kind (index, pairs) -> per batch: its directory, and of every row group the first and last term and where
+        # it is (file, row group, postings)
+        self.ix: dict[str, tuple[list[str], list[list[str]], list[list[str]], list[list[tuple[int, int, int]]]]] = {}
+        for kind in ("index", "pairs") if self.PAIRS else ("index",):
+            ds = [self._here(kind, d) for d in dirs]
+            try:
+                rows = [self.con.execute(f"SELECT lo, hi, part, grp, postings FROM read_parquet('{d}/{kind}.parquet') "
+                                         "ORDER BY part, grp").fetchall() for d in ds]  # fmt: skip
+            except Exception:  # noqa: BLE001  (a store without pairs)
+                if kind == "index":
+                    raise
+                continue
+            self.ix[kind] = (ds, [[r[0] for r in x] for x in rows], [[r[1] for r in x] for x in rows],
+                             [[(r[2], r[3], r[4]) for r in x] for x in rows])  # fmt: skip
+        self.dirs, self.lo, self.hi, self.at = self.ix["index"]
+        # how the pairs were made; per batch the common words (sorted, and as a set), if only their pairs are listed
+        self.pair_opt: dict[str, Any] = {}
+        self.common: list[tuple[list[str], set[str], pa.Array] | None] = []
+        if "pairs" in self.ix:
+            d = self.ix["pairs"][0][0]
+            names = [r[0] for r in self.con.execute(f"DESCRIBE SELECT * FROM read_parquet('{d}/pairs.parquet')").fetchall()]
+            if "sep" in names:
+                row = self.con.execute(f"SELECT sep, blocks, min_n FROM read_parquet('{d}/pairs.parquet') LIMIT 1").fetchall()[0]
+                self.pair_opt = {"sep": bool(row[0]), "blocks": bool(row[1]), "min_n": int(row[2])}
+            for d in self.ix["pairs"][0]:
+                if not self.pair_opt.get("min_n"):
+                    self.common.append(None)
+                    continue
+                words = [r[0] for r in self.con.execute(f"SELECT term FROM read_parquet('{d}/common.parquet') ORDER BY 1").fetchall()]
+                self.common.append((words, set(words), pa.array(words, pa.string())))
         vdirs = [self._here("vocab", d) for d in dirs]
-        self.lo: list[list[str]] = []
-        self.hi: list[list[str]] = []
-        self.at: list[list[tuple[int, int, int]]] = []  # file, row group, postings
         sizes = np.ones(len(self.shards), np.int64)
         for d, base in zip(self.dirs, self.base, strict=False):
-            rows = self.con.execute(
-                f"SELECT lo, hi, part, grp, postings FROM read_parquet('{d}/index.parquet') ORDER BY part, grp"
-            ).fetchall()
-            self.lo.append([r[0] for r in rows])
-            self.hi.append([r[1] for r in rows])
-            self.at.append([(r[2], r[3], r[4]) for r in rows])
             for s, n in self.con.execute(f"SELECT shard, searched FROM read_parquet('{d}/sizes.parquet')").fetchall():
                 sizes[base + s] = max(1, n)
         self.sizes = sizes
@@ -68,7 +98,7 @@ class UnnestedConn(IndexedConn):
 
     # ------------------------------------------------------------------- the word index
 
-    def _find(self, word: Word) -> list[tuple[int, list[int], Any]]:
+    def _find(self, word: Word) -> Found:
         """Per batch: the row groups that may hold terms ``word`` is part of, and how to tell those terms."""
         w, before, after = word
         out = []
@@ -86,26 +116,89 @@ class UnnestedConn(IndexedConn):
             out.append((b, list(self._span(b, w, w + "\x7f" if after else w)), (w, after)))
         return out
 
-    def _span(self, b: int, lo: str, hi: str) -> range:
-        return range(bisect.bisect_left(self.hi[b], lo), bisect.bisect_right(self.lo[b], hi))
+    def _span(self, b: int, lo: str, hi: str, kind: str = "index") -> range:
+        _, los, his, _ = self.ix[kind]
+        return range(bisect.bisect_left(his[b], lo), bisect.bisect_right(los[b], hi))
 
-    def _load(self, found: list[tuple[int, list[int], Any]], alive: Any, share: bool) -> tuple[Any, Any]:
+    def _pair(self, first: Word, sep: str, second: Word, find: Any) -> tuple[Found, Found] | None:
+        """For one pair of adjacent words of a phrase: per batch the row groups of the pair index that may hold it, and
+        those of the word index for the rare words that may stand in it (pairs of common words only). None: not
+        worth it (a rare word, which is cheaper by itself, or too many words for an open end)."""
+        a, a_open, _ = first
+        b, _, b_open = second
+        if len(b) > MAX_TERM:
+            b, b_open = LONG, False
+        cut = sep if self.pair_opt.get("sep") else None
+        pairs: Found = []
+        rare: Found = []
+        for k in range(len(self.dirs)):
+            common = self.common[k] if self.common else None
+            if len(a) > MAX_TERM:
+                firsts = [LONG]
+            elif a_open:
+                firsts = [*find(first)[k][2].to_pylist(), LONG]
+                if len(firsts) > PAIR_KEYS:
+                    return None
+            elif common and a not in common[1]:
+                return None
+            else:
+                firsts = [a]
+            few = [x for x in firsts if x not in common[1]] if common else []
+            firsts = [x for x in firsts if x in common[1]] if common else firsts
+            if few:
+                g = sorted({i for x in few for i in self._span(k, x, x)})
+                rare.append((k, g, pa.array(few, pa.string())))
+            if not b_open and common and b not in common[1]:
+                return None
+            if b_open and common:  # every common word that starts so; the rare ones by the word index
+                words, _, arr = common
+                seconds = [*words[bisect.bisect_left(words, b) : bisect.bisect_left(words, b + "\x7f")], LONG]
+                rare.append((k, list(self._span(k, b, b + "\x7f")), ("rare", b, arr)))
+            else:
+                seconds = [b]
+            if len(firsts) * len(seconds) > PAIR_KEYS:
+                return None
+            groups: set[int] = set()
+            if b_open and not common:  # any pair whose second word starts so
+                for x in firsts:
+                    groups.update(self._span(k, pair(x, cut, b), pair(x, cut, b + "\x7f"), "pairs"))
+                    groups.update(self._span(k, pair(x, cut, LONG), pair(x, cut, LONG), "pairs"))
+                how: Any = {"firsts": pa.array(sorted(set(firsts)), pa.string()), "sep": cut, "second": b, "open": True}
+            else:
+                keys = sorted({pair(x, cut, y) for x in firsts for y in seconds})
+                for key in keys:
+                    groups.update(self._span(k, key, key, "pairs"))
+                how = pa.array(keys, pa.string())
+            pairs.append((k, sorted(groups), how))
+        return pairs, rare
+
+    def _load(self, found: Found, alive: Any, share: bool, kind: str = "index") -> tuple[Any, Any]:
         """(strings as shard << 32 | number, postings per shard) for the shards marked in ``alive``.
 
         With ``share``, a shard in which the word is too common to be worth it keeps its count but no strings."""
+        dirs, _, _, at = self.ix[kind]
         jobs = []
         for b, groups, how in found:
             files: dict[int, list[int]] = {}
             for g in groups:
-                part, grp, _ = self.at[b][g]
+                part, grp, _ = at[b][g]
                 files.setdefault(part, []).append(grp)
             jobs += [(b, p, gs[i : i + 16], how) for p, gs in files.items() for i in range(0, len(gs), 16)]
 
         def read(job: tuple[int, int, list[int], Any]) -> tuple[Any, Any, Any, Any]:
             b, part, gs, how = job
-            t = self.texts.read(f"{self.dirs[b]}/index/{part:03d}.parquet", gs)
+            t = self.texts.read(f"{dirs[b]}/{kind}/{part:03d}.parquet", gs)
             term = t.column("term")
-            if isinstance(how, tuple):
+            if isinstance(how, dict):  # pairs whose second word starts so
+                parts = pc.split_pattern(term, " " if how["sep"] is None else SEP)
+                second = pc.list_element(parts, 1 if how["sep"] is None else 2)
+                keep = pc.and_(pc.is_in(pc.list_element(parts, 0), how["firsts"].cast(term.type)),
+                               pc.or_(pc.starts_with(second, how["second"]), pc.equal(second, LONG)))  # fmt: skip
+                if how["sep"] is not None:
+                    keep = pc.and_(keep, pc.equal(pc.list_element(parts, 1), how["sep"]))
+            elif isinstance(how, tuple) and how[0] == "rare":  # rare words that start so
+                keep = pc.and_(pc.starts_with(term, how[1]), pc.invert(pc.is_in(term, how[2].cast(term.type))))
+            elif isinstance(how, tuple):
                 keep = pc.starts_with(term, how[0]) if how[1] else pc.equal(term, how[0])
             else:
                 keep = pc.is_in(term, how.cast(term.type))
@@ -130,7 +223,7 @@ class UnnestedConn(IndexedConn):
             keys.append(k)
         return (np.concatenate(keys) if keys else np.empty(0, np.int64)), count
 
-    def _cost(self, found: list[tuple[int, list[int], Any]]) -> int:
+    def _cost(self, found: Found) -> int:
         return sum(len(g) for _b, g, _h in found)
 
     def candidates(self, phrase: str, shards: list[int]) -> dict[int, pa.Array | None]:
@@ -139,9 +232,17 @@ class UnnestedConn(IndexedConn):
         alive[shards] = True
         known = np.zeros(len(self.shards), bool)  # shards with a candidate list
         cur = np.empty(0, np.int64)
-        ws = sorted(set(needles(phrase)), key=lambda w: (w[1] or w[2], w[1] and w[2], -len(w[0])))
+        order = needles(phrase)
+        ws = sorted(set(order), key=lambda w: (w[1] or w[2], w[1] and w[2], -len(w[0])))
         inner = [w for w in ws if not (w[1] or w[2]) and len(w[0]) <= MAX_TERM]
-        found = sorted(((self._find(w), w) for w in inner), key=lambda x: self._cost(x[0]))
+        memo: dict[Word, Found] = {}  # what the vocabulary said, for the words of which only one end is known
+
+        def find(w: Word) -> Found:
+            if w not in memo:
+                memo[w] = self._find(w)
+            return memo[w]
+
+        found = sorted(((find(w), w) for w in inner), key=lambda x: self._cost(x[0]))
         edge = [w for w in ws if w[1] or w[2] or len(w[0]) > MAX_TERM]
 
         def use(keys: Any, count: Any) -> None:
@@ -169,17 +270,20 @@ class UnnestedConn(IndexedConn):
         for w in edge:
             if not alive.any() or (alive <= known).all() and len(cur) < 2000:
                 break
-            f = self._find(w)
+            f = find(w)
             some = bool((alive & ~known).any())
             if not some and self._cost(f) > EDGE_GROUPS:
                 continue
             keys, count = self._load(f, alive, True)
-            more, _ = self._load(self._find((LONG, False, False)), alive, False)
+            more, _ = self._load(find((LONG, False, False)), alive, False)
             if not some:
                 more = more[isin(more, cur)]
             if len(more) > FINGERPRINT_ABOVE:
                 more = self._fingerprints(more[~isin(more, keys)], w)
             use(np.concatenate([keys, more]), count)
+        self.allowed: dict[int, Any] = {}
+        if "pairs" in self.ix and len(order) >= 2 and alive.any():
+            self._narrow(phrase, order, alive, find)
         out: dict[int, pa.Array | None] = {}
         cur.sort()
         for s in shards:
@@ -191,6 +295,43 @@ class UnnestedConn(IndexedConn):
             else:
                 out[s] = None
         return out
+
+    def _narrow(self, phrase: str, order: list[Word], alive: Any, find: Any) -> None:
+        """``self.allowed``: per shard the blocks of ``strings`` that hold every pair of adjacent words of the phrase;
+        a shard without such a block is no longer ``alive``."""
+        f = fold(phrase)
+        at = [m.span() for m in re.finditer(WORD, f)]
+        seps = [separator(f[at[i][1] : at[i + 1][0]]) for i in range(len(at) - 1)]
+        seen = set()
+        self.pairs_used = 0
+        for i in range(len(order) - 1):
+            if (order[i], seps[i], order[i + 1]) in seen or not alive.any():
+                continue
+            seen.add((order[i], seps[i], order[i + 1]))
+            got = self._pair(order[i], seps[i], order[i + 1], find)
+            if got is None or self._cost(got[0]) + self._cost(got[1]) > EDGE_GROUPS:
+                continue
+            self.pairs_used += 1
+            keys, _ = self._load(got[0], alive, False, "pairs")
+            more = self._load(got[1], alive, False)[0] if got[1] else np.empty(0, np.int64)
+            have: dict[int, Any] = {}
+            for arr, blocks in ((keys, self.pair_opt.get("blocks", False)), (more, False)):
+                if not len(arr):
+                    continue
+                arr = np.sort(arr)
+                shard, first = np.unique(arr >> 32, return_index=True)
+                if not blocks:  # numbers of strings: their blocks
+                    list(self.pool.map(lambda s: self.texts.first(self.path("strings", s)), shard.tolist()))
+                for s, ids in zip(shard.tolist(), np.split(arr & 0xFFFFFFFF, first[1:]), strict=True):
+                    if not blocks:
+                        ids = np.searchsorted(self.texts.first(self.path("strings", s)), ids, side="right") - 1
+                    have[s] = np.union1d(have[s], ids) if s in have else np.unique(ids)
+            for s in np.flatnonzero(alive).tolist():
+                b = have.get(s, np.empty(0, np.int64))
+                b = np.intersect1d(self.allowed[s], b) if s in self.allowed else b
+                self.allowed[s] = b
+                if not len(b):
+                    alive[s] = False
 
     def _fingerprints(self, keys: Any, word: Word) -> Any:
         """Of these strings with very long words, those in which ``word`` may be part of one."""
@@ -231,6 +372,7 @@ class UnnestedConn(IndexedConn):
         shards = list(range(len(self.shards))) if shards is None else shards
         keys = [phrase] if phrase is not None else literals(regex or "")
         cand = self.candidates(max(keys, key=len, default=""), shards)
+        allowed = self.allowed
 
         def check(job: tuple[int, list[int], pa.Array | None]) -> tuple[int, pa.Array]:
             s, groups, ids = job
@@ -252,6 +394,9 @@ class UnnestedConn(IndexedConn):
                 groups = groups[: len(self.texts.first(path)) - 1]
             else:
                 groups = self.texts.groups(path, ids)
+            if s in allowed:
+                ok = set(allowed[s].tolist())
+                groups = [g for g in groups if g in ok]
             self.looked_at += len(groups)
             jobs += [(s, groups[i : i + 8], ids) for i in range(0, len(groups), 8)]
         found: dict[int, list[pa.Array]] = {}

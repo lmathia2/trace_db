@@ -227,7 +227,9 @@ def _long(con: Any, tmp: Path, word: str) -> None:
 
 
 def _merge(a: dict[str, Any]) -> dict[str, Any]:
-    """One file of the merged index: the words from ``lo`` up to ``hi``, of all shards."""
+    """One file of the merged index: the words from ``lo`` up to ``hi``, of all shards.
+
+    ``name``: the shards' lists to merge (``words``; ``pairs`` for ``pairs_build``); ``vocab``: also list the words."""
     import pyarrow as pa
     import pyarrow.compute as pc
     import pyarrow.parquet as pq
@@ -235,8 +237,11 @@ def _merge(a: dict[str, Any]) -> dict[str, Any]:
     out = Path(a["out"])
     con = _con(a["mem"], a["threads"], out.with_suffix(".spill"))
     con.execute("SET preserve_insertion_order = true")
-    where = f"term >= {a['lo']!r}" + (f" AND term < {a['hi']!r}" if a["hi"] else "")
-    reader = con.sql(f"SELECT term, shard, n, ids FROM read_parquet('{a['root']}/shards/*/words.parquet') WHERE {where} "  # noqa: E501
+    q = "'{}'".format  # a pair of words may hold quotes and control characters
+    where = f"term >= {q(a['lo'].replace(chr(39), chr(39) * 2))}" + (
+        f" AND term < {q(a['hi'].replace(chr(39), chr(39) * 2))}" if a["hi"] else "")
+    files = f"{a['root']}/shards/*/{a.get('name', 'words')}.parquet"
+    reader = con.sql(f"SELECT term, shard, n, ids FROM read_parquet('{files}') WHERE {where} "
                      "ORDER BY term, shard").to_arrow_reader(20_000)  # fmt: skip
     schema = pa.schema([("term", pa.string()), ("shard", pa.int32()), ("n", pa.int32()), ("ids", pa.list_(pa.int32()))])
     rows = posts = 0
@@ -258,7 +263,8 @@ def _merge(a: dict[str, Any]) -> dict[str, Any]:
                 held = held_rows = 0
 
         for b in reader:
-            words.append(pa.table({"term": b.column(0), "n": b.column(2)}).group_by("term").aggregate([("n", "sum")]))
+            if a.get("vocab", True):
+                words.append(pa.table({"term": b.column(0), "n": b.column(2)}).group_by("term").aggregate([("n", "sum")]))
             rows += b.num_rows
             total = pc.cumulative_sum(b.column(2).cast(pa.int64())).to_numpy()
             at = 0
@@ -296,13 +302,13 @@ def _finish(a: dict[str, Any]) -> int:
     return (root / "vocab.parquet").stat().st_size
 
 
-def _bounds(root: Path, parts: int) -> list[str]:
+def _bounds(root: Path, parts: int, name: str = "words") -> list[str]:
     """Words that cut the index into parts of about equal work, from the statistics of the shards' files."""
     import duckdb
 
     con = duckdb.connect(config={"memory_limit": "4GB"})
     rows = con.execute(f"""SELECT stats_min_value AS t, sum(row_group_bytes) AS b
-        FROM parquet_metadata('{root}/shards/*/words.parquet') WHERE path_in_schema = 'term' GROUP BY 1 ORDER BY 1""").fetchall()  # noqa: E501
+        FROM parquet_metadata('{root}/shards/*/{name}.parquet') WHERE path_in_schema = 'term' GROUP BY 1 ORDER BY 1""").fetchall()  # noqa: E501
     total, out, acc = sum(r[1] for r in rows), [""], 0
     for t, b in rows:
         if acc >= total * len(out) / parts and t > out[-1]:
