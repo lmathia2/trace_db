@@ -190,6 +190,8 @@ def launch(exp_id: str, title: str, question: str, spec: dict[str, Any], *, pare
 def main() -> None:
     import argparse
 
+    os.environ["TRACE_DB_NICE"] = "0"  # timed runs keep normal priority; builds and pilots run below them
+
     ap = argparse.ArgumentParser(description="run the v4 suite for one queued experiment")
     ap.add_argument("exp")
     ap.add_argument("--port", type=int, default=8400)
