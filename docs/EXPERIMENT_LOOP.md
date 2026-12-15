@@ -102,7 +102,10 @@ implementers building and piloting the next candidates. Pilots use their own led
 (`TRACE_DB_RUNS=runs/pilots`) so they stay off the leaderboard. Each chunk's event records the load average, since
 experiments that overlap add timing noise; bytes and requests are unaffected. CPU: guarded jobs run at nice 10
 unless started by a suite (`TRACE_DB_NICE`), so builds and pilots fill idle cores without slowing timed runs.
-After a suite, compare its per-repetition times with the logged load; a repetition run under heavy load can be
+At most two timed runs (suites and pilots) go at once; a third waits for a slot. A CPU governor
+(`python -m trace_db.bench.governor --high 11 --low 8`, keep it running) pauses the busiest low-priority job when
+the whole machine uses more than 11 of its 16 cores, and resumes it below 8, which leaves the timed runs and the
+person using the machine their CPU. After a suite, compare its per-repetition times with the logged load; a repetition run under heavy load can be
 run again when the machine is quieter.
 
 ## Tracker steps (Sonnet, low effort)
