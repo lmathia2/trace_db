@@ -181,7 +181,13 @@ from trace_db.bench.workload import digest  # noqa: E402
 
 
 def _answers(home: Path, qs: list[dict[str, Any]], **flags: Any) -> list[str]:
-    old = (UnnestedConn.BLOCKED, UnnestedConn.PIPELINE, IndexedConn.ERRTEXT, UnnestedConn.PREFILTER, UnnestedConn.OVERLAP)
+    old = (
+        UnnestedConn.BLOCKED,
+        UnnestedConn.PIPELINE,
+        IndexedConn.ERRTEXT,
+        UnnestedConn.PREFILTER,
+        UnnestedConn.OVERLAP,
+    )
     UnnestedConn.BLOCKED = flags.get("blocked", False)
     UnnestedConn.PIPELINE = flags.get("pipeline", False)
     UnnestedConn.PREFILTER = flags.get("prefilter", False)

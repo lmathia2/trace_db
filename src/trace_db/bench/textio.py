@@ -97,7 +97,8 @@ def scan(items: Iterable[Any], path_of: Callable[[Any], str], plan: Callable[[An
          decode: Callable[[Any, pa.Table], Any], fetch: Callable[[str, int, int], bytes], io: Executor,
          cpu: Executor, *, budget: int = BUDGET_BYTES, window: int = WINDOW, planners: int = 4,
          unit: int = UNIT, gap: int = GAP_BYTES, cap: int = SPAN_MAX,
-         finish: Callable[[Any, list[Any]], Any] | None = None, after: Executor | None = None) -> list[Any]:  # fmt: skip
+         finish: Callable[[Any, list[Any]], Any] | None = None,
+         after: Executor | None = None) -> list[Any]:  # fmt: skip
     """Run ``decode(item, table)`` over the wanted row groups of every item; the list of its results.
 
     With ``finish``, the results of an item are not listed: when its last block is decoded, ``finish(item, results)``

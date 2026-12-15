@@ -79,6 +79,7 @@ def block_test(phrase: str | None, regex: str | None, ignore_case: bool) -> Any:
     a block pass that has none, never the other way, so skipping the blocks that fail changes no answer. None if
     there is nothing to look for (no literal, or inline flags that could change what a literal means)."""
     if phrase is not None:
+
         def test(chunk: Any) -> bool:
             v = _view(chunk)
             return v is None or bool(pc.match_substring(v, phrase)[0].as_py())
@@ -515,10 +516,8 @@ class UnnestedConn(IndexedConn):
         shards = np.unique(keys >> 32).tolist()
 
         def one(s: int) -> Any:
-            if self.PIPELINE:  # one read of the table serves every edge word of this call
-                found = self._words_of(s, word)
-            else:
-                found = self._long(s, word)
+            # with the pipeline one read of the table serves every edge word of this call
+            found = self._words_of(s, word) if self.PIPELINE else self._long(s, word)
             ids = found.to_numpy().astype(np.int64) | (s << 32)
             return ids[isin(ids, keys)]
 
@@ -544,7 +543,7 @@ class UnnestedConn(IndexedConn):
         got = fut.result()
         if word not in got:  # not an edge word of this call: read again
             got = {word: self._long_from(self._long_table(shard), word)}
-        return got[word]  # type: ignore[no-any-return]
+        return got[word]
 
     def _ahead(self, found: list[tuple[int, list[int], Any]], alive: Any, edge: list[Word]) -> Any:
         """The postings of the strings with long words (shard << 32 | number) for the shards in ``alive``; as soon as

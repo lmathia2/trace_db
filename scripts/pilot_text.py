@@ -22,8 +22,8 @@ def main() -> None:
     os.environ["TRACE_DB_NICE"] = "0"
     os.environ["TRACE_DB_PHASES"] = "1"
     spec = {"reader": "unnested", "root": "s3://traces/unnested", "settings": json.loads(open(settings).read())}
-    exp = ledger.start(name, "pilot", {"main": spec}, parent=None, queries=suite.QUERIES, exp_id=name, total=len(qids),
-                       command=["pilot"])  # fmt: skip
+    exp = ledger.start(name, "pilot", {"main": spec}, parent=None, queries=suite.QUERIES, exp_id=name,
+                       total=len(qids), command=["pilot"])  # fmt: skip
     proxy, p = suite._proxy(name, int(port), strict=True)
     limits = guarded.Limits(budget=int(suite.PROCESS_GB * GB), min_free=8 * GB, workers=1)
     log = exp.arm("main")
@@ -44,9 +44,12 @@ def main() -> None:
             proxy.terminate()
             ports.release(p, name)
     rows = ledger.dedupe(log.rows())
-    for r in sorted(rows, key=lambda r: r["qid"]):
-        print(f"{r['qid']:8} {r['s']:7.2f}s right={r['right']} req={r['requests']:6} mb={r['mb']:9.1f} "
-              f"peak={r['peak_gb']:5.2f}", {k: round(v, 1) for k, v in r.get("phase_s", {}).items()})
+    for x in sorted(rows, key=lambda x: x["qid"]):
+        print(
+            f"{x['qid']:8} {x['s']:7.2f}s right={x['right']} req={x['requests']:6} mb={x['mb']:9.1f} "
+            f"peak={x['peak_gb']:5.2f}",
+            {k: round(v, 1) for k, v in x.get("phase_s", {}).items()},
+        )
     time.sleep(0)
 
 
