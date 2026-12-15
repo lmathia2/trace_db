@@ -152,7 +152,11 @@ Run from `/Users/mathiasl/src/trace_db-worktrees/leaderboard` with
 
 0. (Opus 5.5, medium effort, as its own agent: the user's choice) Precompute the explanations, once per
    decided experiment, into its queue entry (the page only reads them):
-   - `adds`: one plain sentence, what this configuration changes (`adds_by: "inferred"` if you wrote it).
+   - `summary`: 2-3 self-contained sentences a newcomer understands without experiment IDs: what the system is
+     and its headline result.
+   - `system`: {storage, indexes, query_engine, s3_access, compute, new_vs_parent}, each 1-2 concrete sentences
+     (formats, engines, file kinds and sizes, settings and what they mean).
+   - `adds`: one self-contained sentence, what this configuration changes (`adds_by: "inferred"` if you wrote it).
    - `notes_base`: 2-4 short bullets, the key differences from the baseline X0001 and why they help or hurt.
    - `notes_parent`: 2-4 short bullets reflecting on this experiment against its parent: what changed, and
      which scorecard differences (ratios with intervals in its scorecard.json `vs_parent`) it explains.

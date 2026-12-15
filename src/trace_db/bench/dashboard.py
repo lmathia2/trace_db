@@ -217,6 +217,8 @@ def leaders() -> dict[str, list[dict[str, Any]]]:
     return {"top": top, "pareto": sorted(front, key=lambda r: r["total_s"]), "all": rows}
 
 
+SYSTEM_LABELS = {"storage": "Storage", "indexes": "Indexes", "query_engine": "Query engine", "s3_access": "S3 access",
+                 "compute": "Compute", "new_vs_parent": "New compared with its parent"}  # fmt: skip
 RATIOS = (("time_all", "All queries (time)"), ("time_scan", "Scan queries (time)"), ("time_lookup", "Look-ups (time)"),
           ("p95_s", "p95 time"), ("requests", "S3 requests"), ("gb_read", "GB read"), ("peak_gb", "Peak memory"),
           ("store_gb", "Store size"), ("index_gb", "Index size"))  # fmt: skip
@@ -240,6 +242,11 @@ def _explain(r: dict[str, Any], b: dict[str, Any] | None, queue: dict[str, dict[
     e = queue.get(r["id"], {})
     r["adds"] = e.get("adds", "")
     r["adds_by"] = e.get("adds_by", "recorded") if r["adds"] else ""  # "inferred": written by the tracker LLM
+    r["summary"] = e.get("summary", "")  # self-contained, written by the tracker LLM (EXPERIMENT_LOOP.md step 0)
+    sysd = e.get("system") or {}
+    r["system"] = json.dumps(
+        [{"k": k, "label": SYSTEM_LABELS[k], "text": sysd[k]} for k in SYSTEM_LABELS if sysd.get(k)]
+    )
     r["decision_why"] = m.get("decision_why", "")
     r["cfg_base"] = json.dumps(_cfg_diff(BASELINE, r["id"]))
     r["cfg_parent"] = json.dumps(_cfg_diff(m.get("parent") or "", r["id"]))
