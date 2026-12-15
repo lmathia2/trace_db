@@ -3,7 +3,9 @@
 One experiment = one candidate store/reader configuration ("arm"), measured the same way every time:
 
 - the S3 server must be running (``s3local serve``); each experiment starts its own proxy (30 ms per request, no
-  bandwidth limit, as in the report) on its own port, so experiments that run at the same time do not mix counts;
+  bandwidth limit, as in the report) on its own port, claimed machine-wide (``ports``) for the experiment, so
+  experiments that run at the same time never share a proxy and do not mix counts; each job event records whether
+  the proxy was still exclusively ours (``exclusive``), and counts of a shared one are scored as n/a;
 - ``reps`` repetitions (default 5); every repetition runs the queries in chunks, each chunk a fresh guarded process
   with the report's tuned S3 settings (12 threads, DuckDB 5 GB, process limit 14.4 GB);
 - every query runs twice in a row and the second run counts, as in the report; the first is kept as ``s_first``;
@@ -22,7 +24,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from trace_db.bench import guarded, ledger, paths, s3local
+from trace_db.bench import guarded, ledger, paths, ports, s3local
 from trace_db.bench.memory import GB
 
 QUERIES = paths.SHARED / "workload" / "v3-full" / "queries.json"
@@ -91,22 +93,23 @@ def _job(a: dict[str, Any]) -> int:
     return len(a["queries"])
 
 
-def _proxy(port: int) -> subprocess.Popen[bytes] | None:
-    """Start the experiment's proxy; reuse one a stopped run left on the port (it only forwards and counts)."""
-    try:
-        s3local.counts(port=port)
-        return None
-    except OSError:
-        pass
+def _proxy(owner: str, port: int, *, strict: bool = False) -> tuple[subprocess.Popen[bytes] | None, int]:
+    """Claim a proxy port for ``owner`` (the experiment) and make sure a proxy runs on it. Returns the proxy process
+    (None if one this experiment left behind is reused) and the port actually used: the first free unclaimed port
+    from ``port`` on. A proxy someone else claimed, or that nobody claimed, is never shared (``strict``: an error)."""
+    port, reuse = ports.acquire(owner, port, strict=strict)
+    if reuse:
+        return None, port
     p = subprocess.Popen([sys.executable, "-m", "trace_db.bench.s3local", "proxy", "--port", str(port)],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # fmt: skip
     for _ in range(50):
         try:
             s3local.counts(port=port)
-            return p
+            return p, port
         except OSError:
             time.sleep(0.2)
     p.kill()
+    ports.release(port, owner)
     raise SystemExit(f"proxy on {port} did not start")
 
 
@@ -173,13 +176,17 @@ def _take_timed_slot() -> Path:
 
 
 def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, port: int = 8400,
-        only: list[str] | None = None) -> None:  # fmt: skip
-    """Run the suite into the experiment's arm (``ledger.start`` must have made the experiment)."""
+        only: list[str] | None = None, strict: bool = False) -> int:  # fmt: skip
+    """Run the suite into the experiment's arm (``ledger.start`` must have made the experiment). Returns the proxy
+    port used (the first free one from ``port``; also written to run.json)."""
     exp = ledger.load(exp_id)
     qs = [q for q in queries() if not only or q["qid"] in only]
     os.environ["TRACE_DB_NICE"] = "0"  # timed: normal CPU priority, never paused by the governor
     slot = _take_timed_slot()
-    proxy = _proxy(port)
+    proxy, port = _proxy(exp_id, port, strict=strict)
+    rj = ledger.ROOT / exp_id / ("run.json" if arm == "main" else f"run-{arm}.json")
+    rj.write_text(json.dumps((json.loads(rj.read_text()) if rj.exists() else {"pid": os.getpid(), "at": time.time()})
+                             | {"port": port, "arm": arm}))  # fmt: skip
     limits = guarded.Limits(budget=int(PROCESS_GB * GB), min_free=8 * GB, workers=1)
     log = exp.arm(arm)
     try:
@@ -195,13 +202,15 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
                 r = _guarded(guarded.Job(f"{exp_id}-{rep}-{i}", a | {"queries": chunk}, est), limits)
                 log.event("job", rep=rep, chunk=i, first=chunk[0]["qid"], status=r.status,
                           peak_gb=round(r.peak / GB, 2), reserved_gb=round(est / GB, 1),
-                          load=round(os.getloadavg()[0], 1))  # fmt: skip
+                          load=round(os.getloadavg()[0], 1), port=port,
+                          exclusive=ports.holds(port, exp_id))  # fmt: skip
                 if r.status == "ok":
                     continue
                 have = {x["qid"] for x in ledger.dedupe(log.rows()) if x.get("rep") == rep and not ledger.transient(x)}
                 for q in (q for q in chunk if q["qid"] not in have):
                     r1 = _guarded(guarded.Job(q["qid"], a | {"queries": [q]}, int(13 * GB)), limits)
-                    log.event("job", rep=rep, qid=q["qid"], status=r1.status, peak_gb=round(r1.peak / GB, 2))
+                    log.event("job", rep=rep, qid=q["qid"], status=r1.status, peak_gb=round(r1.peak / GB, 2),
+                              port=port, exclusive=ports.holds(port, exp_id))  # fmt: skip
                     if r1.status != "ok":
                         log.query({"qid": q["qid"], "class": q["class"], "variant": q["params"].get("variant"),
                                    "rep": rep, "s": None, "right": False, "digest": None,
@@ -213,6 +222,8 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
         slot.unlink(missing_ok=True)
         if proxy:
             proxy.terminate()
+            ports.release(port, exp_id)  # a reused proxy keeps its claim (stale once we exit): the next resume takes it
+    return port
 
 
 def launch(exp_id: str, title: str, question: str, spec: dict[str, Any], *, parent: str | None, store_gb: float,
@@ -226,7 +237,7 @@ def launch(exp_id: str, title: str, question: str, spec: dict[str, Any], *, pare
                            command=[sys.executable, "-m", "trace_db.bench.suite", exp_id])  # fmt: skip
     (ledger.ROOT / exp_id / "run.json").write_text(json.dumps({"pid": os.getpid(), "port": port, "at": time.time()}))
     ledger.set_status(exp_id, "running", started=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-    run(exp_id, spec, reps=reps, port=port)
+    run(exp_id, spec, reps=reps, port=port)  # run.json gets the port actually claimed
     while parent and not (ledger.ROOT / parent / "scorecard.json").exists():  # decide only against a decided parent
         time.sleep(60)
     card = ledger.score(exp)
@@ -234,6 +245,18 @@ def launch(exp_id: str, title: str, question: str, spec: dict[str, Any], *, pare
     exp.finish(f"{d['status']}: {d['why']}")
     ledger.set_status(exp_id, "done", finished=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), decision=d["status"])
     return card
+
+
+def run_arm(exp_id: str, arm: str, reps: int, port: int) -> int:
+    """Measure an extra arm of a finished experiment (same store and reader as ``main``), for example one only to
+    count requests and bytes on a proxy of its own. Not scored or decided here: ``ledger.use_counts`` does that."""
+    exp = ledger.load(exp_id)
+    meta = exp.meta
+    own = meta["arms"].get(arm) or meta["arms"]["main"]
+    spec = {k: v for k, v in own.items() if k not in ("store_gb", "index_gb")}
+    if arm not in meta["arms"]:
+        exp._write_meta(meta | {"arms": meta["arms"] | {arm: meta["arms"]["main"]}})
+    return run(exp_id, spec, arm=arm, reps=reps, port=port)
 
 
 def main() -> None:
@@ -245,7 +268,11 @@ def main() -> None:
     ap.add_argument("exp")
     ap.add_argument("--port", type=int, default=8400)
     ap.add_argument("--reps", type=int, default=5)
+    ap.add_argument("--arm", default="main", help="an extra arm of a finished experiment (run only, not decided)")
     a = ap.parse_args()
+    if a.arm != "main":
+        run_arm(a.exp, a.arm, a.reps, a.port)
+        return
     e = next(x for x in ledger.queue() if x["id"] == a.exp)
     launch(a.exp, e["title"], e["question"], e["spec"], parent=e.get("parent"), store_gb=e["store_gb"],
            index_gb=e["index_gb"], reps=a.reps, port=a.port)  # fmt: skip

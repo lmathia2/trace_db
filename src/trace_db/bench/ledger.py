@@ -164,6 +164,15 @@ class Experiment:
         d = self.dir / "arms"
         return sorted(p.name for p in d.iterdir() if p.is_dir()) if d.exists() else []
 
+    def scored_arms(self) -> list[str]:
+        """Arms that make the scorecard: all but the arm only used for counts (``counts_from``)."""
+        src = self.meta.get("counts_from")
+        return [a for a in self.arms() if a != src]
+
+    def primary(self) -> str:
+        arms = self.scored_arms()
+        return "main" if "main" in arms else arms[0]
+
     def attach(self, *files: Path | str) -> None:
         """Copy logs and other outputs into the experiment folder (never moves or deletes the originals)."""
         (self.dir / "files").mkdir(exist_ok=True)
@@ -313,7 +322,36 @@ def per_query(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return out
 
 
-def _arm_card(rows: list[dict[str, Any]], events: list[dict[str, Any]]) -> dict[str, Any]:
+def counts_valid(exp: Experiment, arm: str) -> bool:
+    """Were the requests and bytes of ``arm`` (or of its counts arm) read through a proxy only that run used? False
+    if any job of the trace is marked ``exclusive: false`` (the proxy was shared; its counters were reset by others).
+    Older traces have no mark and count as valid."""
+    src = exp.meta.get("counts_from") or arm
+    if src != arm and src not in exp.arms():
+        return False
+    events = _jsonl(exp.arm(src).dir / "trace.jsonl")
+    return not any(e.get("kind") == "job" and e.get("exclusive") is False for e in events)
+
+
+def effective_rows(exp: Experiment, arm: str) -> list[dict[str, Any]]:
+    """The arm's query rows with the counts that count: from the experiment's counts arm if it has one (median per
+    query over its repetitions, requests and bytes do not depend on timing), and None when they are not valid."""
+    rows = exp.arm(arm).rows()
+    src = exp.meta.get("counts_from")
+    if not src and counts_valid(exp, arm):
+        return rows
+    fix: dict[str, dict[str, Any]] = {}
+    if src and counts_valid(exp, arm):
+        for qid, q in per_query(exp.arm(src).rows()).items():
+            fix[qid] = {"requests": q["requests"], "mb": q["mb"]}
+    out = []
+    for r in rows:
+        c = fix.get(r["qid"], {"requests": None, "mb": None})
+        out.append({**r, "requests": c["requests"], "mb": c["mb"], "kinds": None})
+    return out
+
+
+def _arm_card(rows: list[dict[str, Any]], events: list[dict[str, Any]], valid: bool = True) -> dict[str, Any]:
     rows = dedupe(rows)
     pq_ = per_query(rows)
     reps = sorted({r.get("rep", 0) for r in rows})
@@ -349,8 +387,9 @@ def _arm_card(rows: list[dict[str, Any]], events: list[dict[str, Any]]) -> dict[
         "p95_s": _q(fin, 0.95),
         "max_s": max(fin, default=None),
         "lookup_median_s": _med(look),
-        "requests_total": sum(q["requests"] or 0 for q in pq_.values()),
-        "gb_read_total": round(sum(q["mb"] or 0 for q in pq_.values()) / 1e3, 2),
+        "counts_valid": valid,
+        "requests_total": sum(q["requests"] or 0 for q in pq_.values()) if valid else None,
+        "gb_read_total": round(sum(q["mb"] or 0 for q in pq_.values()) / 1e3, 2) if valid else None,
         "peak_gb": max((e["peak_gb"] for e in events if e.get("kind") == "job" and e.get("peak_gb")), default=None),
         "by_class": classes,
         "slowest": [{"qid": k, "class": v["class"], "s": v["s"] if math.isfinite(v["s"]) else None} for k, v in worst],
@@ -391,6 +430,7 @@ def compare(best_rows: list[dict[str, Any]], cand_rows: list[dict[str, Any]], be
     import random
 
     b, c = _byq(best_rows), _byq(cand_rows)
+    counted_ok = best_card.get("counts_valid", True) and cand_card.get("counts_valid", True)
     qs = sorted(q for q in c if q in b and b[q]["s"] and c[q]["s"])
     if not qs:
         return {"paired": 0, "metrics": {}, "classes": {}, "better": [], "worse": [], "keep": False}
@@ -412,9 +452,10 @@ def compare(best_rows: list[dict[str, Any]], cand_rows: list[dict[str, Any]], be
             "time_scan": math.exp(sum(sc) / len(sc)) if sc else 1.0,
             "p95_time": (_q(tc, 0.95) or 0) / max(_q(tb, 0.95) or 1e-3, 1e-3),
             "over5": float(sum(t > SLOW_S for t in tc) - sum(t > SLOW_S for t in tb)),
-            "gb_read": sum(mb_c[i] for i in idx) / max(sum(mb_b[i] for i in idx), 1e-6),
-            "requests": sum(rq_c[i] for i in idx) / max(sum(rq_b[i] for i in idx), 1e-6),
         }
+        if counted_ok:  # counts that are not valid (shared proxy) are left out, not compared
+            out["gb_read"] = sum(mb_c[i] for i in idx) / max(sum(mb_b[i] for i in idx), 1e-6)
+            out["requests"] = sum(rq_c[i] for i in idx) / max(sum(rq_b[i] for i in idx), 1e-6)
         per: dict[int, list[float]] = {}
         for x, i in zip(logs, idx, strict=True):
             per.setdefault(cls_of[i], []).append(x)
@@ -540,18 +581,23 @@ def _events(arm: Arm) -> list[dict[str, Any]]:
 def score(exp: Experiment) -> dict[str, Any]:
     m = exp.meta
     card: dict[str, Any] = {"id": exp.id, "scored": _now(), "version": 4, "slow_s": SLOW_S, "arms": {}}
-    for a in exp.arms():
+    if m.get("counts_from"):
+        card["counts_from"] = m["counts_from"]
+    for a in exp.scored_arms():
         arm = exp.arm(a)
-        c = _arm_card(arm.rows(), _events(arm))
+        c = _arm_card(effective_rows(exp, a), _events(arm), counts_valid(exp, a))
         c |= {k: m.get("arms", {}).get(a, {}).get(k) for k in ("store_gb", "index_gb")}
+        if m.get("counts_from"):
+            c["counts_from"] = m["counts_from"]
         card["arms"][a] = c
     parent = m.get("parent")
     if parent and (ROOT / parent / "experiment.json").exists():
         p = load(parent)
         pc = json.loads((p.dir / "scorecard.json").read_text()) if (p.dir / "scorecard.json").exists() else None
         if pc and p.arms():
-            prow, pcard = p.arm(p.arms()[0]).rows(), next(iter(pc["arms"].values()))
-            card["vs_parent"] = {a: compare(prow, exp.arm(a).rows(), pcard, card["arms"][a]) for a in exp.arms()}
+            prow, pcard = effective_rows(p, p.primary()), next(iter(pc["arms"].values()))
+            card["vs_parent"] = {a: compare(prow, effective_rows(exp, a), pcard, card["arms"][a])
+                                 for a in exp.scored_arms()}  # fmt: skip
     card["headline"] = {a: {k: c.get(k) for k in ("right", "queries", "over5_median", "over5_min", "over5_max",
                                                    "lookup_median_s", "gb_read_total", "store_gb")}
                         for a, c in card["arms"].items()}  # fmt: skip
@@ -568,7 +614,25 @@ def markdown(card: dict[str, Any], meta: dict[str, Any]) -> str:
         out += [f"Parent: {meta['parent']}", ""]
     out += ["| arm | " + " | ".join(cols) + " |", "|---" * (len(cols) + 1) + "|"]
     for a, c in card["arms"].items():
-        out.append(f"| {a} | " + " | ".join("" if c.get(k) is None else str(c.get(k)) for k in cols) + " |")
+        out.append(
+            f"| {a} | "
+            + " | ".join(
+                ("n/a" if k in ("requests_total", "gb_read_total") and not c.get("counts_valid", True) else "")
+                if c.get(k) is None
+                else str(c.get(k))
+                for k in cols
+            )
+            + " |"
+        )
+    if card.get("counts_from"):
+        out += [
+            "",
+            f"Requests and GB read: counts from arm {card['counts_from']} (its proxy was used by this "
+            "experiment alone); times are from the main arm.",
+        ]
+    for a, c in card["arms"].items():
+        if not c.get("counts_valid", True):
+            out += ["", f"Requests and GB read of arm {a} are n/a: its proxy was shared with another run."]
     for a, v in card.get("vs_parent", {}).items():
         out += ["", f"**{a} against {meta['parent']}** ({v['paired']} queries; ratio candidate/parent, lower is "
                 "better; 95% interval over queries and repetitions):", "",
@@ -741,7 +805,7 @@ def decide(eid: str) -> dict[str, Any]:
     else:
         b = load(cur)
         bc = next(iter(json.loads((b.dir / "scorecard.json").read_text())["arms"].values()))
-        v = compare(b.arm(b.arms()[0]).rows(), exp.arm(exp.arms()[0]).rows(), bc, c)
+        v = compare(effective_rows(b, b.primary()), effective_rows(exp, exp.primary()), bc, c)
         status, why = ("KEEP" if v["keep"] else "DISCARD"), _why(v)
         (exp.dir / "vs_best.json").write_text(json.dumps({"best": cur} | v, indent=1))
     if status == "KEEP":
@@ -809,7 +873,17 @@ def enough(eid: str, arm: str = "main") -> bool:
     if not bp.exists() or not b.arms():
         return True
     bc = next(iter(json.loads(bp.read_text())["arms"].values()))
-    rows = exp.arm(arm).rows()
-    c = _arm_card(rows, []) | {k: exp.meta.get("arms", {}).get(arm, {}).get(k) for k in ("store_gb", "index_gb")}
-    v = compare(b.arm(b.arms()[0]).rows(), rows, bc, c)
+    rows = effective_rows(exp, arm)
+    c = _arm_card(rows, [], counts_valid(exp, arm)) | {
+        k: exp.meta.get("arms", {}).get(arm, {}).get(k) for k in ("store_gb", "index_gb")}  # fmt: skip
+    v = compare(effective_rows(b, b.primary()), rows, bc, c)
     return bool(v["keep"] or v["worse"])
+
+
+def use_counts(eid: str, arm: str) -> dict[str, Any]:
+    """Take requests and GB read of experiment ``eid`` from its extra ``arm`` (measured on a proxy of its own); times
+    and answers stay with the main arm. Rescores the experiment and, if it was already decided, re-evaluates the
+    decision against the best then (a KEEP is not changed unless the gates fail)."""
+    exp = load(eid)
+    exp._write_meta(exp.meta | {"counts_from": arm})
+    return score(exp)
