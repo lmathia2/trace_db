@@ -50,8 +50,11 @@ def _build(a: dict[str, Any]) -> dict[str, Any]:
 
     rows: dict[str, list[Any]] = {"shard": [], "kind": [], "size": [], "footer": []}
     for s in a["shards"]:
-        for k in KINDS:
-            size, tail = tail_of(Path(a["batch"]) / "shards" / f"{s:05d}" / f"{k}.parquet")
+        for k in (*KINDS, "chunks"):  # ``chunks``: the shared chunks of a compact store's shard, if it has any
+            f = Path(a["batch"]) / "shards" / f"{s:05d}" / f"{k}.parquet"
+            if k == "chunks" and not f.exists():
+                continue
+            size, tail = tail_of(f)
             rows["shard"].append(s)
             rows["kind"].append(k)
             rows["size"].append(size)

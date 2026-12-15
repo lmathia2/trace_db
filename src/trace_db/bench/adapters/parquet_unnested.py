@@ -21,7 +21,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from trace_db.bench import peaks, runloc, skip_zones, textio
+from trace_db.bench import compact, peaks, runloc, skip_zones, textio
 from trace_db.bench.adapters import parquet_pool, pool_search
 from trace_db.bench.adapters.base import Mode
 from trace_db.bench.adapters.parquet_indexed import POSTING_SHARE, IndexedConn, ParquetIndexed, literals, needles
@@ -53,6 +53,15 @@ def isin(a: Any, b: Any) -> Any:
     return b[i] == a
 
 
+def _ranges(left: Any, right: Any) -> Any:
+    """The integers of every range left..right-1, together."""
+    n = np.maximum(right - left, 0)
+    total = int(n.sum())
+    if not total:
+        return np.empty(0, np.int64)
+    return np.repeat(left - np.concatenate([[0], np.cumsum(n)[:-1]]), n) + np.arange(total)
+
+
 class UnnestedConn(IndexedConn):
     # kind (vocab, index, long, strings, records) -> a copy of the store on this machine to read that kind from;
     # the rest stays where the store is (S3). For experiments on what is worth keeping near the reader.
@@ -70,10 +79,14 @@ class UnnestedConn(IndexedConn):
     # text fetch with its steps (``eager_input``)
     PROJECT: ClassVar[bool] = False
     EAGER_INPUT: ClassVar[bool] = False
+    # the compact store (``compact``): term ids in the index, one forward vocabulary, gap-coded id lists, strings put
+    # together from chunks; the store must carry ``compact.json`` in every batch
+    COMPACT: ClassVar[bool] = False
 
     def __init__(self, root: Path | str, mode: Mode, threads: int, memory_gb: float, port: int | None = None,
                  cache: Path | None = None) -> None:  # fmt: skip
         super().__init__(root, mode, threads, memory_gb, port, cache)
+        self._pool = compact.Pool(lambda path, groups: self.texts.read(path, groups)) if self.COMPACT else None
         self._open_extras()
         self._open_skip()
         self._lw: dict[int, dict[Word, Any]] = {}
@@ -241,8 +254,8 @@ class UnnestedConn(IndexedConn):
         self.dirs = [self._here("index", d) for d in dirs]
         vdirs = [self._here("vocab", d) for d in dirs]
         self.words_at: dict[int, bool] = {}
-        self.lo: list[list[str]] = []
-        self.hi: list[list[str]] = []
+        self.lo: list[list[Any]] = []  # per batch, first and last term (term ids in a compact store) of each row group
+        self.hi: list[list[Any]] = []
         self.at: list[list[tuple[int, int, int]]] = []  # file, row group, postings
         sizes = np.ones(len(self.shards), np.int64)
         for d, base in zip(self.dirs, self.base, strict=False):
@@ -255,6 +268,20 @@ class UnnestedConn(IndexedConn):
             for s, n in self.con.execute(f"SELECT shard, searched FROM read_parquet('{d}/sizes.parquet')").fetchall():
                 sizes[base + s] = max(1, n)
         self.sizes = sizes
+        if self.COMPACT:
+            self.fwd = []
+            fetch = textio.fetcher(self.place)
+            for batch, d in zip(self.batches, self.dirs, strict=True):
+                if self.place.get(f"{batch['dir']}/{compact.MARKER}")[0] is None:
+                    raise RuntimeError(f"{batch['dir']} is not a compact batch")
+                directory = pq.read_table(pa.BufferReader(self.place.fetch(f"{d}/vocab_dir.parquet", "0-"))
+                                          if self.place.s3 else f"{d}/vocab_dir.parquet")  # fmt: skip
+                self.fwd.append(compact.FwdVocab(directory, d, fetch))
+            self.his = [np.array(h, np.int64) for h in self.hi]
+            self.los = [np.array(x, np.int64) for x in self.lo]
+            self.con.execute("CREATE VIEW vocab AS " + " UNION ALL ".join(
+                f"SELECT term, tid, {b} AS batch FROM read_parquet('{d}/vocab.parquet')" for b, d in enumerate(vdirs)))  # fmt: skip  # noqa: E501
+            return
         self.con.execute("CREATE VIEW vocab AS " + " UNION ALL ".join(
             f"SELECT term, {b} AS batch FROM read_parquet('{d}/vocab.parquet')" for b, d in enumerate(vdirs)))  # fmt: skip  # noqa: E501
 
@@ -269,6 +296,8 @@ class UnnestedConn(IndexedConn):
         out = []
         if len(w) > MAX_TERM:
             return []
+        if self.COMPACT:
+            return self._find_ids(w, before, after)
         if before and after and shards is not None and 0 < shards.sum() <= len(self.shards) * OWN_LISTS_BELOW:
             asked = np.flatnonzero(shards).tolist()
             if all(self._has_words(s) for s in asked):
@@ -285,8 +314,32 @@ class UnnestedConn(IndexedConn):
             out.append((b, list(self._span(b, w, w + "\x7f" if after else w)), (w, after)))
         return out
 
+    def _find_ids(self, w: str, before: bool, after: bool) -> list[tuple[int, list[int], Any]]:
+        """``_find`` on a compact store: the same row groups and terms, as term ids. A word that may sit anywhere in
+        a term, or at its end, is looked up in the reversed vocabulary; one that starts a term, or is one, by the
+        forward vocabulary (a block of it)."""
+        out: list[tuple[int, list[int], Any]] = []
+        if before:
+            where = "contains(term, $1)" if after else "term >= $1 AND term < $1 || chr(127)"
+            got = self.con.execute(f"SELECT batch, tid FROM vocab WHERE {where}", [w[::-1]]).fetchnumpy()
+            for b in range(len(self.dirs)):
+                ids = np.sort(got["tid"][got["batch"] == b]).astype(np.int64)
+                long = self.fwd[b].exact(LONG)[0]
+                ids = ids[ids != long]
+                left = np.searchsorted(self.his[b], ids, "left")
+                right = np.searchsorted(self.los[b], ids, "right")
+                out.append((b, np.unique(_ranges(left, right)).tolist(), pa.array(ids, pa.int64())))
+            return out
+        for b in range(len(self.dirs)):
+            lo, hi = self.fwd[b].prefix(w) if after else self.fwd[b].exact(w)
+            first, last = bisect.bisect_left(self.hi[b], lo), bisect.bisect_right(self.lo[b], hi - 1)
+            out.append((b, list(range(first, last)) if lo < hi else [], (lo, hi)))
+        return out
+
     def _words_file(self, shard: int) -> str | None:
         """The shard's own list of words: the word lists on this machine, else the term lists in the store."""
+        if self.COMPACT:
+            return None  # a compact store has no shard word lists
         path = self.path("words", shard)
         if not path.startswith("s3:") and Path(path).exists():
             return path
@@ -340,11 +393,18 @@ class UnnestedConn(IndexedConn):
         def read(job: tuple[int, int, list[int], Any]) -> tuple[Any, Any, Any, Any]:
             b, part, gs, how = job
             t = self.texts.read(f"{self.dirs[b]}/index/{part:03d}.parquet", gs)
-            term = t.column("term")
-            if isinstance(how, tuple):
-                keep = pc.starts_with(term, how[0]) if how[1] else pc.equal(term, how[0])
+            if self.COMPACT:
+                term = t.column("tid")
+                if isinstance(how, tuple):
+                    keep = pc.and_(pc.greater_equal(term, how[0]), pc.less(term, how[1]))
+                else:
+                    keep = pc.is_in(term, how)
             else:
-                keep = pc.is_in(term, how.cast(term.type))
+                term = t.column("term")
+                if isinstance(how, tuple):
+                    keep = pc.starts_with(term, how[0]) if how[1] else pc.equal(term, how[0])
+                else:
+                    keep = pc.is_in(term, how.cast(term.type))
             t = t.filter(keep)
             shard = t.column("shard").to_numpy().astype(np.int64) + self.base[b]
             n = t.column("n").to_numpy()
@@ -352,11 +412,16 @@ class UnnestedConn(IndexedConn):
             if share:
                 ok &= n <= POSTING_SHARE * self.sizes[shard]
             kept = t.filter(pa.array(ok)).column("ids")
-            ids = (
-                np.concatenate([pc.list_flatten(c).to_numpy() for c in kept.chunks])
-                if kept.num_chunks
-                else np.empty(0, np.int32)
-            )
+            if self.COMPACT:
+                ids = np.concatenate([compact.ids_of(c.offsets.to_numpy() - c.offsets[0].as_py(),
+                                                     c.flatten().to_numpy()) for c in kept.chunks]
+                                     or [np.empty(0, np.int64)])  # fmt: skip
+            else:
+                ids = (
+                    np.concatenate([pc.list_flatten(c).to_numpy() for c in kept.chunks])
+                    if kept.num_chunks
+                    else np.empty(0, np.int32)
+                )
             rep = np.repeat(shard[ok].astype(np.int32), n[ok])
             if known is not None and len(ids):
                 cut = known[rep]
@@ -497,7 +562,13 @@ class UnnestedConn(IndexedConn):
         want = pa.array(sorted({x for p in parts for x in p if x >= 0}), pa.int32())
         path = self.path("strings", shard)
         got = self.texts.read(path, self.texts.groups(path, want))
-        return self._assemble(t, got.filter(pc.is_in(got.column("text"), want)))
+        return self._assemble(t, self._expand(shard, got.filter(pc.is_in(got.column("text"), want))))
+
+    def _expand(self, shard: int, t: pa.Table) -> pa.Table:
+        """A table of strings of the compact layout, with the strings cut in chunks put together again."""
+        if self._pool is None or "c" not in t.column_names:
+            return t
+        return compact.expand(t, self.path("chunks", shard), self._pool)
 
     @staticmethod
     def _assemble(records: pa.Table, strings: pa.Table) -> pa.Table:
@@ -559,7 +630,7 @@ class UnnestedConn(IndexedConn):
             if loc is None:
                 return None
             more = self.read_pool.submit(self.texts.read, self.path("strings", shard), loc[1])
-            return self.texts.read(self.path("records", shard), loc[0]), more.result()
+            return self.texts.read(self.path("records", shard), loc[0]), self._expand(shard, more.result())
         b = bisect.bisect_right(self.base, shard) - 1
         path = self.hint_files[b]
         if path is None:
@@ -579,7 +650,7 @@ class UnnestedConn(IndexedConn):
             return None
         rec, strs = t.column("rec")[i].as_py(), t.column("strs")[i].as_py()
         more = self.read_pool.submit(self.texts.read, self.path("strings", shard), strs)
-        return self.texts.read(self.path("records", shard), rec), more.result()
+        return self.texts.read(self.path("records", shard), rec), self._expand(shard, more.result())
 
     def _hinted(self, shard: int, ids: pa.Array) -> pa.Table | None:
         """``_read_texts`` from what was fetched with the steps; None if that does not cover these texts."""
@@ -738,6 +809,7 @@ class UnnestedConn(IndexedConn):
             ids = cand[s]
             if ids is not None:
                 t = t.filter(pc.is_in(t.column("text"), ids))
+            t = self._expand(s, t)
             m = (pc.match_substring(t.column("t"), phrase) if phrase is not None
                  else pc.match_substring_regex(t.column("t"), regex, ignore_case=ignore_case))  # fmt: skip
             return s, t.column("text").filter(m).combine_chunks()
@@ -764,6 +836,7 @@ class UnnestedConn(IndexedConn):
             t = self.texts.read(self.path("strings", s), groups)
             if ids is not None:
                 t = t.filter(pc.is_in(t.column("text"), ids))
+            t = self._expand(s, t)
             m = (pc.match_substring(t.column("t"), phrase) if phrase is not None
                  else pc.match_substring_regex(t.column("t"), regex, ignore_case=ignore_case))  # fmt: skip
             return s, t.column("text").filter(m).combine_chunks()

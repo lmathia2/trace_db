@@ -56,6 +56,7 @@ def _connect(spec: dict[str, Any], port: int) -> Any:
         UnnestedConn.PIPELINE = bool(st.get("pipeline", False))
         UnnestedConn.PROJECT = bool(st.get("steps_projection", False))
         UnnestedConn.EAGER_INPUT = bool(st.get("eager_input", False))
+        UnnestedConn.COMPACT = bool(st.get("compact", False))
         UnnestedConn.CPU = int(st.get("cpu_threads", 12))
         UnnestedConn.BUDGET = int(float(st.get("budget_mb", 256)) * (1 << 20))
         UnnestedConn.SPAN = int(float(st.get("span_mb", 8)) * (1 << 20))
