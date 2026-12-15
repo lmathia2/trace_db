@@ -182,7 +182,7 @@ def step_json(steps_path: Path, tmp: Path, per_column: bool) -> tuple[Any, list[
     whether casting the JSON back gives every original value."""
     import duckdb
 
-    con = duckdb.connect(config={"threads": 1, "memory_limit": "3GB", "temp_directory": str(tmp)})
+    con = duckdb.connect(config={"threads": 1, "memory_limit": "1500MB", "temp_directory": str(tmp)})
     f = str(steps_path).replace("'", "''")
     cols: list[str] = [
         r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{f}')").fetchall() if r[0] not in TEXT_IDS
@@ -209,11 +209,14 @@ def step_json(steps_path: Path, tmp: Path, per_column: bool) -> tuple[Any, list[
         names = ["j"]
     t = con.sql(sql).to_arrow_table()
     con.close()
-    return (
-        t.select(names),
-        names,
-        bool(t.column("ok").null_count == 0 and t.column("ok").combine_chunks().false_count == 0),
-    )
+    all_ok = bool(t.column("ok").null_count == 0 and t.column("ok").combine_chunks().false_count == 0)
+    cols_out = []
+    for n in names:  # one column at a time, so the copy never holds two of everything
+        cols_out.append(t.column(n).combine_chunks())
+        t = t.drop_columns([n])
+    import pyarrow as pa
+
+    return pa.table(cols_out, names=names), names, all_ok
 
 
 def pack_shard(a: dict[str, Any]) -> dict[str, Any]:
@@ -225,6 +228,8 @@ def pack_shard(a: dict[str, Any]) -> dict[str, Any]:
     d, layout, out_dir = Path(a["dir"]), a["layout"], a.get("out")
     blocks = a.get("blocks", BLOCKS)
     t0 = time.perf_counter()
+    # the JSON first: its peak inside DuckDB then does not add to the texts
+    meta_all, _, json_ok = step_json(d / "steps.parquet", Path(a["tmp"]), per_column=layout in ("b", "cf"))
     steps = pq.read_table(d / "steps.parquet", columns=["source", *KIND, *TEXT_IDS])
     tx = pq.read_table(d / "texts.parquet")
     if not (tx.column("text").to_numpy() == np.arange(tx.num_rows)).all():
@@ -232,17 +237,20 @@ def pack_shard(a: dict[str, Any]) -> dict[str, Any]:
     texts = tx.column("t").cast(pa.large_string()).combine_chunks()
     del tx
     tlen = pc.binary_length(texts).to_numpy(zero_copy_only=False).astype(np.int64)
-    meta_all, _, json_ok = step_json(d / "steps.parquet", Path(a["tmp"]), per_column=layout in ("b", "cf"))
     if meta_all.num_rows != steps.num_rows:
         raise ValueError("json rows")
     read_s = time.perf_counter() - t0
     src = steps.column("source").combine_chunks()
     res: dict[str, Any] = {}
-    for s in pc.unique(src).to_pylist():
+    sources = pc.unique(src).to_pylist()
+    for s in sources:
         t1 = time.perf_counter()
-        mask = pc.equal(src, s)
-        st = steps.filter(mask)
-        meta = [c.combine_chunks() for c in meta_all.filter(mask).columns]
+        if len(sources) == 1:  # no copy
+            st, meta = steps, [c.chunk(0) if c.num_chunks == 1 else c.combine_chunks() for c in meta_all.columns]
+        else:
+            mask = pc.equal(src, s)
+            st = steps.filter(mask)
+            meta = [c.combine_chunks() for c in meta_all.filter(mask).columns]  # a copy per source
         idcols = [st.column(c).combine_chunks() for c in TEXT_IDS]
         idnp = [pc.fill_null(x, -1).to_numpy().astype(np.int64) for x in idcols]
         per = np.zeros(st.num_rows, np.int64)
@@ -323,7 +331,8 @@ def shard_jobs(batch: Path, layouts: tuple[str, ...] = LAYOUTS) -> list[tuple[st
         d = batch / "shards" / f"{r['shard']:05d}"
         steps = (d / "steps.parquet").stat().st_size
         for lay in layouts:
-            est = 0.8 * GB + 3.0 * r["raw"] + 100 * steps
+            # measured: a/b about 0.5 GB + 1.5 x texts + 28 x steps file; c/cf hold the texts twice
+            est = 0.5 * GB + (2.6 if lay in ("c", "cf") else 1.5) * r["raw"] + 28 * steps
             out.append((f"{lay}-{r['shard']:05d}", {"dir": str(d), "layout": lay}, int(est)))
     return out
 
@@ -346,6 +355,28 @@ def totals(results: Iterator[dict[str, Any]] | list[dict[str, Any]]) -> dict[str
                     g["peak_gb"] = max(g["peak_gb"], r.get("peak_gb", 0.0))
                     g["shards"] += 1
     return {"|".join(k): v for k, v in sorted(agg.items())}
+
+
+def verdict(agg: dict[str, Any], margin: float = 0.25) -> list[dict[str, Any]]:
+    """Per source and block size, the raw-step layouts (a, b) against messages once (c) and the control (cf):
+    ratio = bytes / bytes of c; a win is a raw layout at most ``1 - margin`` of c (plan E9's rule)."""
+    out = []
+    keys = {(k.split("|")[0], k.split("|")[2]) for k in agg}
+    for src, b in sorted(keys):
+        g = {lay: agg.get(f"{src}|{lay}|{b}") for lay in LAYOUTS}
+        if any(v is None for v in g.values()):
+            continue
+        c = g["c"]["bytes"] or 1  # type: ignore[index]
+        r = {lay: g[lay]["bytes"] / c for lay in LAYOUTS}  # type: ignore[index]
+        best = min(("a", "b"), key=lambda x: r[x])
+        out.append({"source": src, "block": b, "given_raw": g["c"]["given_raw"],  # type: ignore[index]
+                    "gb": {lay: g[lay]["bytes"] / 1e9 for lay in LAYOUTS},  # type: ignore[index]
+                    "ratio": r, "best_raw": best, "win": r[best] <= 1 - margin,
+                    "win_vs_cf": g[best]["bytes"] <= (1 - margin) * g["cf"]["bytes"],  # type: ignore[index]
+                    "write_s": {lay: g[lay]["write_s"] for lay in LAYOUTS},  # type: ignore[index]
+                    "peak_gb": {lay: g[lay]["peak_gb"] for lay in LAYOUTS},  # type: ignore[index]
+                    "restored": all(g[lay]["restored"] for lay in LAYOUTS)})  # type: ignore[index]  # fmt: skip
+    return out
 
 
 # --------------------------------------------------------------------------- experiment driver (X0006)
