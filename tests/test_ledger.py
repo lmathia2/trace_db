@@ -22,7 +22,7 @@ def _suite(arm: ledger.Arm, scan_s: float, mb: float, *, seed: int = 1, fail: st
             s: float | None = (0.1 if i < 20 else scan_s * (1 + i / 40)) * rnd.uniform(0.95, 1.05)
             if qid == fail and rep == 0:
                 s = None
-            arm.query({"qid": qid, "class": cls, "rep": rep, "s": s, "right": s is not None,
+            arm.query({"qid": qid, "class": cls, "rep": rep, "s": s, "s_first": s, "right": s is not None,
                        "error": None if s is not None else "too_big", "requests": 10 if i < 20 else 100,
                        "mb": 1.0 if i < 20 else mb})  # fmt: skip
     arm.event("job", peak_gb=3.5)
@@ -85,23 +85,33 @@ def test_scorecard_compare_decide_board(root: Path) -> None:
 def test_torn_line_is_skipped_and_next_row_starts_fresh(root: Path) -> None:
     a = ledger.start("t", "q", {"main": {}}, exp_id="X0001")
     arm = a.arm("main")
-    arm.query({"qid": "Q1-0", "class": "Q1_trace_open", "rep": 0, "s": 0.1, "right": True})
+    arm.query({"qid": "Q1-0", "class": "Q1_trace_open", "rep": 0, "s": 0.1, "s_first": 0.1, "right": True})
     with (arm.dir / "queries.jsonl").open("a") as f:
         f.write('{"qid": "Q1-1", "cla')  # process stopped mid-write
-    arm.query({"qid": "Q1-2", "class": "Q1_trace_open", "rep": 0, "s": 0.1, "right": True})
+    arm.query({"qid": "Q1-2", "class": "Q1_trace_open", "rep": 0, "s": 0.1, "s_first": 0.1, "right": True})
     assert [r["qid"] for r in arm.rows()] == ["Q1-0", "Q1-2"]
 
 
 def test_transient_rows_are_replaced_and_enough(root: Path) -> None:
     a = ledger.start("a", "q", {"main": {}}, exp_id="X0001")
     arm = a.arm("main")
-    arm.query({"qid": "Q6-1", "class": "Q6_cohort", "rep": 3, "s": 30.0, "right": False,
+    arm.query({"qid": "Q6-1", "class": "Q6_cohort", "rep": 3, "s": 30.0, "s_first": 30.0, "right": False,
                "error": "IOException: IO Error: Timeout was reached error for HTTP GET"})  # fmt: skip
     assert ledger.transient(arm.rows()[0])
-    arm.query({"qid": "Q6-1", "class": "Q6_cohort", "rep": 3, "s": 1.0, "right": True, "error": None})
+    arm.query({"qid": "Q6-1", "class": "Q6_cohort", "rep": 3, "s": 1.0, "s_first": 1.0, "right": True, "error": None})
     assert ledger.per_query(arm.rows())["Q6-1"]["right"]
     assert ledger.enough("X0001")  # nothing to compare with yet
-    arm.query({"qid": "Q6-1", "class": "Q6_cohort", "rep": 4, "s": 9.0, "right": False, "error": "Timeout was reached"})
+    arm.query(
+        {
+            "qid": "Q6-1",
+            "class": "Q6_cohort",
+            "rep": 4,
+            "s": 9.0,
+            "s_first": 9.0,
+            "right": False,
+            "error": "Timeout was reached",
+        }
+    )
     assert ledger.per_query(arm.rows())["Q6-1"]["right"]  # transient, never run again: left out
 
 
@@ -123,7 +133,7 @@ def test_class_slower_by_under_10ms_is_not_a_regression() -> None:
         for rep in range(3):
             for i in range(40):  # 10 tiny filter queries, 30 text searches
                 qid, cls, s = (f"Q3-{i}", "Q3_filter", q1) if i < 10 else (f"Q4-{i}", "Q4_text_search", q4)
-                out.append({"qid": qid, "class": cls, "rep": rep, "s": s * (1 + rep / 100), "right": True,
+                out.append({"qid": qid, "class": cls, "rep": rep, "s": s * (1 + rep / 100), "s_first": s * (1 + rep / 100), "right": True,
                             "requests": 10, "mb": 1.0})  # fmt: skip
         return out
 

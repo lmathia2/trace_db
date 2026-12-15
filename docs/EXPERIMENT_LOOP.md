@@ -80,6 +80,47 @@ the first round that falls short ends the loop (counted from R006, the first rou
 proposes at most 2 arms; no full suite runs without a pilot that shows the decisive gain; no combination arm
 unless both parts were kept.
 
+**Goal** (user, 2026-12-15). The experiments look for a better use of databases (DuckDB, LanceDB, SQLite) with S3
+as the object backing store. Prefer DB-native configurations (the engine's own indexes, pruning, full-text search,
+layouts it exploits) to more custom reader code; a candidate that matches the scorecard with far less custom code
+is a win, and every proposal states how much custom code it adds or removes.
+
+**Dashboard** (user, 2026-12-15: help steer toward the goal; tables over visuals; no per-experiment detail beyond a
+sortable scorecard with what each experiment explored). The page has five tables, from ``exp dashboard``: goal
+(baseline / best / target), decisions for the user, what worked (approach, architecture area, measured effect,
+lesson), promising directions (expected effect, cost, evidence) and the scorecard (ov_*.json). The lessons,
+directions and decisions live in runs/experiments/overview_notes.json: the reviewer rewrites them each round from
+measured evidence only, and the tracker uploads the ov_*.json files with the other datasets.
+
+**Exploration and screening** (user, 2026-12-15: explore diverse candidates, escape local minima, use past
+experiments intelligently). Every review round:
+1. Builds a candidate pool of at least 6 ideas spanning at least 3 *system families* (store layout, engine/index
+   type, reader, I/O and caching, compression), not only refinements of the current best's reader. The archive is
+   kept per family and lever (patterns.json): families never tried, or tried only once, are favoured.
+2. Screens every idea offline before any build, by counterfactual replay: re-score the best's stored per-query rows
+   and per-request logs with the idea's predicted per-query effect (bytes, requests, CPU), giving a predicted
+   time_all / store interval and an upper bound. Ideas whose upper bound cannot clear the stop bar are cut here.
+3. Discounts predictions by the reviewer's own track record: every earlier prediction is compared with its pilot or
+   suite result (calibration table in the review), and the shrink factor is applied to new predictions.
+4. Screens a *Pareto merge* (user, 2026-12-15): the union of Pareto-optimal configurations, taking for each query
+   class (or each dimension: time, store, peak) the experiment that is best on it, as one candidate (e.g. a per-class
+   reader route). Score it from stored rows, deduplicated by code, with the winner picked on some repetitions and
+   scored on the held-out ones (cross-validation), so noise does not pass for a gain. Such a merge may combine parts
+   that were not kept, as an exception to the combination rule, if it passes this screen. A merge that passes is
+   built and run as a full suite with that configuration (user, 2026-12-15): its parts were already measured, so it
+   needs no separate pilot.
+5. Picks at most 2 arms: the best exploit (refines the best) and the best explore (another family), each pilot-gated.
+   A round counts towards the stop rule only if it included an explore arm, so the loop does not stop in a local
+   minimum.
+
+**First-run timing** (user, 2026-12-15). Each query is timed on its first run in its process (``s_first``); the
+repeat run re-executes the identical query and lets engine caches answer it, which is not a storage or retrieval
+gain. The first query of every process also pays the process start (opening the store, loading hint tables): it is
+timed on its repeat run and the start is reported once as ``startup_s``. Bytes, requests and peak are still
+counted on the repeat run. Every scorecard was recomputed from stored rows, and the keep chain was replayed on
+s3-v4 (runs/experiments/replay_first_run.json): X0009, X0011 and X0018 become DISCARD, the best is X0014. X0015+
+(look-up CPU cut) load hint tables at start: ~19-24 s per process against ~0.25 s before.
+
 **Small class slowdowns.** A query class counts as regressed only if its interval is more than 5% worse *and* its
 median slows by at least 10 ms (`CLASS_MIN_S`; set by the user on 2026-12-15). Smaller slowdowns are shown as
 "minor" and do not block a KEEP.

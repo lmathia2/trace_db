@@ -8,7 +8,8 @@ One experiment = one candidate store/reader configuration ("arm"), measured the 
   the proxy was still exclusively ours (``exclusive``), and counts of a shared one are scored as n/a;
 - ``reps`` repetitions (default 5); every repetition runs the queries in chunks, each chunk a fresh guarded process
   with the report's tuned S3 settings (12 threads, DuckDB 5 GB, process limit 14.4 GB);
-- every query runs twice in a row and the second run counts, as in the report; the first is kept as ``s_first``;
+- every query runs twice in a row; the first run is timed (``s_first``, ``ledger.TIMING``) with its own error and
+  S3 counts (``error_first``, ``requests_first``, ``mb_first``); the repeat run gives ``s``, the digest and the counts;
 - a chunk that is stopped (memory) is retried one query per process; a query that still fails is a failed row;
 - each row: qid, class, variant, rep, s, s_first, right (digest equals the frozen answer), digest, error, requests,
   mb and requests/MB by file kind for the counted run, and the process peak (peak_gb, sampled) during it.
@@ -92,7 +93,8 @@ def _job(a: dict[str, Any]) -> int:
             sample.update(sm.__dict__)
             return out
 
-        first, _, _ = once()  # warm-up run; the second counts, as in the report
+        first, _, err_first = once()  # the timed run (ledger.TIMING); a transient failure here reruns the row
+        n_first = s3local.counts(port=port)
         retries = 0
         while True:  # a transient S3 failure is retried (twice), not counted
             t, d, err = once()
@@ -100,7 +102,14 @@ def _job(a: dict[str, Any]) -> int:
             if err is None or not ledger.transient({"error": err}) or retries == 2:
                 break
             retries += 1
-        row |= {"digest": d, "error": err, "retries": retries}
+        row |= {
+            "digest": d,
+            "error": err,
+            "retries": retries,
+            "error_first": err_first,
+            "requests_first": n_first["requests"],
+            "mb_first": round(n_first["bytes_out"] / 1e6, 2),
+        }
         times = [first, t]
         row |= {
             "s": times[1],

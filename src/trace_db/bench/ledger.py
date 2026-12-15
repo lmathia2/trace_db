@@ -315,13 +315,28 @@ TRANSIENT = (
     "HTTP 50",
     "Out of Memory Error",
     "TimeoutError",  # a socket read timing out against the simulated S3
+    "RemoteDisconnected",  # the simulated S3 closing a connection without a response
+    "exit code -15",  # SIGTERM from outside the suite (the memory guard kills with SIGKILL, -9)
 )  # DuckDB hits its own limit nondeterministically; a failed rerun still fails
+
+
+TIMING = "s_first"  # the timed run: each query's first run in its process (user, 2026-12-15). The repeat run ("s")
+# re-executes the identical query and lets engine caches answer it, which is not a storage or retrieval gain.
+# Bytes, requests and peak are still counted on the repeat run (all past rows have only those).
+
+
+def secs(r: dict[str, Any]) -> float | None:
+    """The timed seconds of a row (``TIMING``), or None for a failed query. The first query of each fresh process
+    also pays the process's start (opening the store, loading hint tables): that cost is reported once as
+    ``startup_s`` and the query is timed on its repeat run, the same rule for every experiment."""
+    v = r.get("s") if r.get("process_first") else r.get(TIMING)
+    return None if v is None or r.get("error") else float(v)
 
 
 def transient(r: dict[str, Any]) -> bool:
     """A failure of the simulated S3 or the machine (timeout, refused connection), not of the reader: the query is
     run again on resume, and the row is replaced."""
-    return any(t in (r.get("error") or "") for t in TRANSIENT)
+    return any(t in (r.get("error") or "") or t in (r.get("error_first") or "") for t in TRANSIENT)
 
 
 def dedupe(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -343,13 +358,11 @@ def per_query(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         by.setdefault(r["qid"], []).append(r)
     out = {}
     for qid, rs in by.items():
-        secs = [r["s"] if r.get("s") is not None and not r.get("error") else math.inf for r in rs]
+        ts = [math.inf if (t := secs(r)) is None else t for r in rs]
         out[qid] = {
             "class": rs[0]["class"],
-            "reps": {
-                r.get("rep", 0): (r["s"] if r.get("s") is not None and not r.get("error") else math.inf) for r in rs
-            },
-            "s": _med(secs),
+            "reps": {r.get("rep", 0): (math.inf if secs(r) is None else secs(r)) for r in rs},
+            "s": _med(ts),
             "right": all(r.get("right") is True for r in rs),
             "error": any(r.get("error") for r in rs),
             "requests": _med([r["requests"] for r in rs if r.get("requests") is not None]),
@@ -369,10 +382,36 @@ def counts_valid(exp: Experiment, arm: str) -> bool:
     return not any(e.get("kind") == "job" and e.get("exclusive") is False for e in events)
 
 
+def process_firsts(exp: Experiment, arm: str) -> set[tuple[str, int]]:
+    """(qid, rep) of every query that ran first in its process, from the job events: their ``first`` query, or for
+    older events the query at the chunk's offset in suite order (and every query of a chunk retried one per
+    process)."""
+    from trace_db.bench import suite  # suite imports this module
+
+    order: list[str] | None = None
+    out: set[tuple[str, int]] = set()
+    for e in _events(exp.arm(arm)):
+        if e.get("kind") != "job":
+            continue
+        rep = e.get("rep", 0)
+        if e.get("first"):
+            out.add((e["first"], rep))
+        elif e.get("chunk") is not None:
+            order = order or [q["qid"] for q in suite.queries()]
+            c = int(e["chunk"])
+            if e.get("status") == "ok":
+                out.add((order[c], rep))
+            else:  # retried one query per process
+                out.update((q, rep) for q in order[c : c + suite.CHUNK])
+    return out
+
+
 def effective_rows(exp: Experiment, arm: str) -> list[dict[str, Any]]:
     """The arm's query rows with the counts that count: from the experiment's counts arm if it has one (median per
-    query over its repetitions, requests and bytes do not depend on timing), and None when they are not valid."""
-    rows = exp.arm(arm).rows()
+    query over its repetitions, requests and bytes do not depend on timing), and None when they are not valid.
+    Rows that ran first in their process are marked ``process_first``."""
+    firsts = process_firsts(exp, arm)
+    rows = [r | {"process_first": True} if (r["qid"], r.get("rep", 0)) in firsts else r for r in exp.arm(arm).rows()]
     src = exp.meta.get("counts_from")
     if not src and counts_valid(exp, arm):
         return rows
@@ -423,6 +462,17 @@ def _arm_card(rows: list[dict[str, Any]], events: list[dict[str, Any]], valid: b
         "p95_s": _q(fin, 0.95),
         "max_s": max(fin, default=None),
         "lookup_median_s": _med(look),
+        # a fresh process's start: its first query's first run minus its repeat run (median over processes)
+        "startup_s": _med(
+            [
+                r["s_first"] - r["s"]
+                for r in rows
+                if r.get("process_first")
+                and not r.get("error")
+                and r.get("s_first") is not None
+                and r.get("s") is not None
+            ]
+        ),
         "counts_valid": valid,
         "requests_total": sum(q["requests"] or 0 for q in pq_.values()) if valid else None,
         "gb_read_total": round(sum(q["mb"] or 0 for q in pq_.values()) / 1e3, 2) if valid else None,
@@ -449,8 +499,8 @@ def _byq(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for r in dedupe(rows):
         q = out.setdefault(r["qid"], {"class": r["class"], "s": [], "mb": [], "req": []})
-        if r.get("s") is not None and not r.get("error"):
-            q["s"].append(r["s"])
+        if (t := secs(r)) is not None:
+            q["s"].append(t)
         if r.get("mb") is not None:
             q["mb"].append(r["mb"])
             q["req"].append(r.get("requests") or 0)
@@ -632,7 +682,7 @@ def _events(arm: Arm) -> list[dict[str, Any]]:
 def score(exp: Experiment) -> dict[str, Any]:
     m = exp.meta
     card: dict[str, Any] = {"id": exp.id, "scored": _now(), "version": 4, "slow_s": SLOW_S, "arms": {},
-                            "instrument": instrument_of(m)}  # fmt: skip
+                            "instrument": instrument_of(m), "timing": TIMING}  # fmt: skip
     if m.get("counts_from"):
         card["counts_from"] = m["counts_from"]
     for a in exp.scored_arms():
