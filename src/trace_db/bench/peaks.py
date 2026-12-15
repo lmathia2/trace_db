@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from types import TracebackType
 
 from trace_db.bench import memory
@@ -23,6 +24,8 @@ class Sampler:
         self.start_bytes = 0
         self.peak_bytes = 0
         self.phases: dict[str, int] = {}
+        self.seconds: dict[str, float] = {}
+        self._t = time.perf_counter()
         self._phase_peak = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -41,6 +44,7 @@ class Sampler:
     def __enter__(self) -> Sampler:
         global CURRENT
         self.start_bytes = self.peak_bytes = self._phase_peak = memory.footprint(self.pid)
+        self._t = time.perf_counter()
         CURRENT = self
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -58,6 +62,9 @@ class Sampler:
     def mark(self, name: str) -> None:
         self._sample()
         self.phases[name] = max(self.phases.get(name, 0), self._phase_peak)
+        now = time.perf_counter()
+        self.seconds[name] = self.seconds.get(name, 0.0) + now - self._t
+        self._t = now
         self._phase_peak = memory.footprint(self.pid)
 
 

@@ -113,6 +113,7 @@ def _job(a: dict[str, Any]) -> int:
         }
         if os.environ.get("TRACE_DB_PHASES"):  # pilots: highest footprint of each phase of the query (GB)
             row["phases"] = {k: round(v / GB, 2) for k, v in sample["phases"].items()}
+            row["phase_s"] = {k: round(v, 2) for k, v in sample["seconds"].items()}
         arm.query(row)
     conn.close()
     return len(a["queries"])
