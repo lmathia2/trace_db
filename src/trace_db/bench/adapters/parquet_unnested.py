@@ -18,6 +18,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
+from trace_db.bench import termgrams
 from trace_db.bench.adapters import pool_search
 from trace_db.bench.adapters.base import Mode
 from trace_db.bench.adapters.parquet_indexed import POSTING_SHARE, IndexedConn, ParquetIndexed, literals, needles
@@ -41,7 +42,7 @@ def isin(a: Any, b: Any) -> Any:
 
 
 class UnnestedConn(IndexedConn):
-    # kind (vocab, index, long, strings, records) -> a copy of the store on this machine to read that kind from;
+    # kind (vocab, grams, index, long, strings, records) -> a copy of the store on this machine to read that kind from;
     # the rest stays where the store is (S3). For experiments on what is worth keeping near the reader.
     LOCAL: ClassVar[dict[str, str]] = {}
 
@@ -67,6 +68,8 @@ class UnnestedConn(IndexedConn):
             for s, n in self.con.execute(f"SELECT shard, searched FROM read_parquet('{d}/sizes.parquet')").fetchall():
                 sizes[base + s] = max(1, n)
         self.sizes = sizes
+        self.gram_dirs = [f"{self._here('grams', d)}/{termgrams.DIR}" for d in dirs]
+        self.tg: dict[int, termgrams.TermGrams | None] = {}
         self.con.execute("CREATE VIEW vocab AS " + " UNION ALL ".join(
             f"SELECT term, {b} AS batch FROM read_parquet('{d}/vocab.parquet')" for b, d in enumerate(vdirs)))  # fmt: skip  # noqa: E501
 
@@ -81,6 +84,14 @@ class UnnestedConn(IndexedConn):
         out = []
         if len(w) > MAX_TERM:
             return []
+        if before and (not after or len(w) >= termgrams.N) and all(self._grams(b) for b in range(len(self.dirs))):
+            for b in range(len(self.dirs)):
+                tg = self._grams(b)
+                assert tg is not None
+                terms = tg.find(w, after) or []
+                groups = sorted({g for t in terms for g in self._span(b, t, t)})
+                out.append((b, groups, pa.array(terms, pa.string())))
+            return out
         if before and after and shards is not None and 0 < shards.sum() <= len(self.shards) * OWN_LISTS_BELOW:
             asked = np.flatnonzero(shards).tolist()
             if all(self._has_words(s) for s in asked):
@@ -96,6 +107,23 @@ class UnnestedConn(IndexedConn):
         for b in range(len(self.dirs)):
             out.append((b, list(self._span(b, w, w + "\x7f" if after else w)), (w, after)))
         return out
+
+    def _read(self, path: str, start: int, end: int) -> bytes:
+        """Bytes ``start``..``end`` of a file of the store (``end`` -1: to its end)."""
+        if path.startswith("s3:"):
+            return self.place.fetch(path, f"{start}-" if end < 0 else f"{start}-{end - 1}")
+        return termgrams.local_read(path, start, end)
+
+    def _grams(self, b: int) -> termgrams.TermGrams | None:
+        """The partial-word lookup of batch ``b``, if the store has one."""
+        if b not in self.tg:
+            try:
+                self.tg[b] = termgrams.TermGrams(
+                    self.gram_dirs[b], self._read,
+                    lambda p: pq.read_table(pa.BufferReader(self._read(p, 0, -1))), self.pool)  # fmt: skip
+            except (OSError, FileNotFoundError):
+                self.tg[b] = None
+        return self.tg[b]
 
     def _has_words(self, shard: int) -> bool:
         if shard not in self.words_at:
