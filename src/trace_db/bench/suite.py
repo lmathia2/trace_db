@@ -11,7 +11,7 @@ One experiment = one candidate store/reader configuration ("arm"), measured the 
 - every query runs twice in a row and the second run counts, as in the report; the first is kept as ``s_first``;
 - a chunk that is stopped (memory) is retried one query per process; a query that still fails is a failed row;
 - each row: qid, class, variant, rep, s, s_first, right (digest equals the frozen answer), digest, error, requests,
-  mb and requests/MB by file kind for the counted run. Nothing else is kept (no answers, no copied logs).
+  mb and requests/MB by file kind for the counted run, and the process peak (peak_gb, sampled) during it. Nothing else is kept (no answers, no copied logs).
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from trace_db.bench import guarded, ledger, paths, ports, s3local
+from trace_db.bench import guarded, ledger, paths, peaks, ports, s3local
 from trace_db.bench.memory import GB
 
 QUERIES = paths.SHARED / "workload" / "v3-full" / "queries.json"
@@ -45,6 +45,7 @@ def _connect(spec: dict[str, Any], port: int) -> Any:
         conn: Any = IndexedConn(spec["root"], "warm", THREADS, DUCK_GB, port)
     else:
         UnnestedConn.LOCAL = dict(spec.get("local", {}))
+        UnnestedConn.BLOCKED = bool(spec.get("settings", {}).get("blocked", False))
         conn = UnnestedConn(spec["root"], "warm", THREADS, DUCK_GB, port)
     conn.con.execute(FOOTERS)
     return conn
@@ -61,14 +62,20 @@ def _job(a: dict[str, Any]) -> int:
         row: dict[str, Any] = {"qid": q["qid"], "class": q["class"], "variant": q["params"].get("variant"),
                                "rep": a["rep"], "error": None}  # fmt: skip
 
+        sample: dict[str, Any] = {}
+
         def once(q: dict[str, Any] = q) -> tuple[float, str | None, str | None]:
             s3local.counts(reset=True, port=port)
             t0 = time.perf_counter()
-            try:
-                raw = conn.run(q)
-                return round(time.perf_counter() - t0, 4), digest(workload_pool.normalize(q["class"], raw)), None
-            except Exception as e:  # an engine's own error is a result
-                return round(time.perf_counter() - t0, 4), None, f"{type(e).__name__}: {e}"[:200]
+            with peaks.Sampler() as sm:
+                try:
+                    raw = conn.run(q)
+                    out: tuple[float, str | None, str | None] = (
+                        round(time.perf_counter() - t0, 4), digest(workload_pool.normalize(q["class"], raw)), None)
+                except Exception as e:  # an engine's own error is a result
+                    out = round(time.perf_counter() - t0, 4), None, f"{type(e).__name__}: {e}"[:200]
+            sample.update(sm.__dict__)
+            return out
 
         first, _, _ = once()  # warm-up run; the second counts, as in the report
         retries = 0
@@ -87,7 +94,13 @@ def _job(a: dict[str, Any]) -> int:
             "requests": n["requests"],
             "mb": round(n["bytes_out"] / 1e6, 2),
             "kinds": {k: [v[0], round(v[1] / 1e6, 2)] for k, v in n.get("kinds", {}).items()},
+            # process footprint sampled every 20 ms during the counted run (GB); the start is what earlier queries
+            # of the same process left behind
+            "peak_gb": round(sample["peak_bytes"] / GB, 2),
+            "start_gb": round(sample["start_bytes"] / GB, 2),
         }
+        if os.environ.get("TRACE_DB_PHASES"):  # pilots: highest footprint of each phase of the query (GB)
+            row["phases"] = {k: round(v / GB, 2) for k, v in sample["phases"].items()}
         arm.query(row)
     conn.close()
     return len(a["queries"])

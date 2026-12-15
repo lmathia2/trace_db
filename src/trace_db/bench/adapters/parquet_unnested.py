@@ -20,7 +20,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from trace_db.bench import runloc, skip_zones
+from trace_db.bench import peaks, runloc, skip_zones
 from trace_db.bench.adapters import parquet_pool, pool_search
 from trace_db.bench.adapters.base import Mode
 from trace_db.bench.adapters.parquet_indexed import POSTING_SHARE, IndexedConn, ParquetIndexed, literals, needles
@@ -31,6 +31,15 @@ EDGE_GROUPS = 400  # row groups worth reading for a word of which only the begin
 Word = tuple[str, bool, bool]
 OWN_LISTS_BELOW = 0.5  # share of all shards under which the shards' own word lists are cheaper than the vocabulary
 FINGERPRINT_ABOVE = 2000  # strings with very long words left after all other words: fewer are simply looked at
+
+
+def member(a: Any, b: Any) -> Any:
+    """``isin`` for a ``b`` that is sorted already."""
+    if not len(b):
+        return np.zeros(len(a), bool)
+    i = np.searchsorted(b, a)
+    i[i == len(b)] = 0
+    return b[i] == a
 
 
 def isin(a: Any, b: Any) -> Any:
@@ -47,6 +56,9 @@ class UnnestedConn(IndexedConn):
     # kind (vocab, index, long, strings, records) -> a copy of the store on this machine to read that kind from;
     # the rest stays where the store is (S3). For experiments on what is worth keeping near the reader.
     LOCAL: ClassVar[dict[str, str]] = {}
+    # candidates are cut down to the strings already known while the postings are read (per decoded job), instead of
+    # after all postings of all shards were loaded; ids stay int32 until a job's result is kept
+    BLOCKED: ClassVar[bool] = False
 
     def __init__(self, root: Path | str, mode: Mode, threads: int, memory_gb: float, port: int | None = None,
                  cache: Path | None = None) -> None:  # fmt: skip
@@ -282,10 +294,13 @@ class UnnestedConn(IndexedConn):
     def _span(self, b: int, lo: str, hi: str) -> range:
         return range(bisect.bisect_left(self.hi[b], lo), bisect.bisect_right(self.lo[b], hi))
 
-    def _load(self, found: list[tuple[int, list[int], Any]], alive: Any, share: bool) -> tuple[Any, Any]:
+    def _load(self, found: list[tuple[int, list[int], Any]], alive: Any, share: bool,
+              known: Any = None, ref: Any = None) -> tuple[Any, Any]:  # fmt: skip
         """(strings as shard << 32 | number, postings per shard) for the shards marked in ``alive``.
 
-        With ``share``, a shard in which the word is too common to be worth it keeps its count but no strings."""
+        With ``share``, a shard in which the word is too common to be worth it keeps its count but no strings.
+        With ``known`` (shards that have a candidate list) and ``ref`` (that list, sorted), the strings of a known
+        shard that are not on its list are dropped as each row group is decoded: they could not stay anyway."""
         jobs = []
         for b, groups, how in found:
             files: dict[int, list[int]] = {}
@@ -314,7 +329,14 @@ class UnnestedConn(IndexedConn):
                 if kept.num_chunks
                 else np.empty(0, np.int32)
             )
-            return shard, n, np.repeat(shard[ok], n[ok]) << 32 | ids, None
+            rep = np.repeat(shard[ok].astype(np.int32), n[ok])
+            if known is not None and len(ids):
+                cut = known[rep]
+                if cut.any():
+                    key = rep.astype(np.int64) << 32 | ids
+                    stay = ~cut | member(key, ref)
+                    rep, ids = rep[stay], ids[stay]
+            return shard, n, rep.astype(np.int64) << 32 | ids, None
 
         count = np.zeros(len(self.shards), np.int64)
         keys = []
@@ -356,9 +378,10 @@ class UnnestedConn(IndexedConn):
                 break  # looking at the few strings left is cheaper than this list
             if not alive.any() or (not left.any() and not len(cur)):
                 break
-            keys, count = self._load(f, alive, True)
+            keys, count = self._load(f, alive, True, *self._ref(known, cur))
             alive &= count > 0
             use(keys, count)
+        peaks.mark("postings")
         for w in edge:
             if not alive.any() or (alive <= known).all() and len(cur) < 2000:
                 break
@@ -366,13 +389,14 @@ class UnnestedConn(IndexedConn):
             some = bool((alive & ~known).any())
             if not some and self._cost(f) > EDGE_GROUPS:
                 continue
-            keys, count = self._load(f, alive, True)
-            more, _ = self._load(self._find((LONG, False, False)), alive, False)
+            keys, count = self._load(f, alive, True, *self._ref(known, cur))
+            more, _ = self._load(self._find((LONG, False, False)), alive, False, *self._ref(known, cur))
             if not some:
                 more = more[isin(more, cur)]
             if len(more) > FINGERPRINT_ABOVE:
                 more = self._fingerprints(more[~isin(more, keys)], w)
             use(np.concatenate([keys, more]), count)
+        peaks.mark("long")
         out: dict[int, pa.Array | None] = {}
         cur.sort()
         for s in shards:
@@ -384,6 +408,12 @@ class UnnestedConn(IndexedConn):
             else:
                 out[s] = None
         return out
+
+    def _ref(self, known: Any, cur: Any) -> tuple[Any, Any]:
+        """(known, sorted list of their candidates) for ``_load``, or no cut-down if blocked reading is off."""
+        if not self.BLOCKED or not known.any():
+            return None, None
+        return known.copy(), np.sort(cur[known[cur >> 32]])
 
     def _fingerprints(self, keys: Any, word: Word) -> Any:
         """Of these strings with very long words, those in which ``word`` may be part of one."""
@@ -557,6 +587,7 @@ class UnnestedConn(IndexedConn):
         shards = list(range(len(self.shards))) if shards is None else shards
         keys = [phrase] if phrase is not None else literals(regex or "")
         cand = self.candidates(max(keys, key=len, default=""), shards)
+        peaks.mark("candidates")
 
         def check(job: tuple[int, list[int], pa.Array | None]) -> tuple[int, pa.Array]:
             s, groups, ids = job
@@ -581,9 +612,11 @@ class UnnestedConn(IndexedConn):
             self.looked_at += len(groups)
             jobs += [(s, groups[i : i + 8], ids) for i in range(0, len(groups), 8)]
         found: dict[int, list[pa.Array]] = {}
+        peaks.mark("footers")
         for s, ids in self.pool.map(check, jobs):
             if len(ids):
                 found.setdefault(s, []).append(ids)
+        peaks.mark("check")
 
         def holders(s: int) -> pa.Table:
             path = self.path("records", s)
@@ -595,10 +628,13 @@ class UnnestedConn(IndexedConn):
             return pa.table({"shard": pa.array([s] * len(ids), pa.int32()), "text": ids})
 
         empty = pa.table({"shard": pa.array([], pa.int32()), "text": pa.array([], pa.int32())})
-        self.con.register("found", pa.concat_tables([empty, *self.pool.map(holders, sorted(found))]))
+        held = pa.concat_tables([empty, *self.pool.map(holders, sorted(found))])
+        peaks.mark("holders")
+        self.con.register("found", held)
         self.con.execute(f"CREATE OR REPLACE TEMP TABLE {name} AS SELECT DISTINCT shard, text FROM found")
         self.con.unregister("found")
         pa.default_memory_pool().release_unused()
+        peaks.mark("duckdb")
 
 
 class ParquetUnnested(ParquetIndexed):
