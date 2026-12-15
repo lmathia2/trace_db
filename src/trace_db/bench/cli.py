@@ -183,6 +183,10 @@ def main(argv: list[str] | None = None) -> None:
     lk.add_argument("--tier", default="dev")
     vf = sub.add_parser("verify", help="check the tier's inputs against bench.lock.json")
     vf.add_argument("--tier", default="dev")
+    ex = sub.add_parser("exp", help="experiment ledger: list | show ID | score ID | replay ID [--run]")
+    ex.add_argument("action", choices=["list", "show", "score", "replay"])
+    ex.add_argument("id", nargs="?")
+    ex.add_argument("--run", action="store_true", help="replay: execute the commands instead of printing them")
     a = sub.add_parser("all", help="corpus -> workload -> ingest -> run")
     a.add_argument("--tier", default="dev")
     a.add_argument("--adapter", default="parquet_spans")
@@ -239,6 +243,18 @@ def main(argv: list[str] | None = None) -> None:
             print(tuned.users(args.system))
         else:
             print(tuned.queries(args.system, s3=args.s3, cache=Path(args.cache) if args.cache else None))
+    elif args.cmd == "exp":
+        from trace_db.bench import ledger
+
+        if args.action == "list":
+            for e in ledger.ledger():
+                print(e["id"], e["finished"][:10], e["title"], "|", e["verdict"], "| next:", ", ".join(e["next"]))
+        elif args.action == "show":
+            print((ledger.ROOT / args.id / "scorecard.md").read_text())
+        elif args.action == "score":
+            print(ledger.markdown(ledger.score(ledger.load(args.id)), ledger.load(args.id).meta))
+        else:
+            print("\n".join(ledger.replay(args.id, run=args.run)))
     elif args.cmd == "pool-storage":
         from trace_db.bench import pool_storage
 

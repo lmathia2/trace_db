@@ -110,8 +110,9 @@ DUCK = {"autoinstall_known_extensions": "false", "autoload_known_extensions": "f
 
 
 class Proxy:
-    def __init__(self, target: int, delay_ms: float) -> None:
-        self.target, self.delay_ms = target, delay_ms
+    def __init__(self, target: int, delay_ms: float, mbps: float = 0) -> None:
+        self.target, self.delay_ms, self.mbps = target, delay_ms, mbps
+        self.free_at = 0.0  # when the shared link can send again; 0 Mbit/s: no limit
         self.n = {"requests": 0, "gets": 0, "heads": 0, "puts": 0, "bytes_out": 0, "bytes_in": 0}
 
     async def _up(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
@@ -156,6 +157,10 @@ class Proxy:
     async def _down(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
         while data := await r.read(1 << 20):
             self.n["bytes_out"] += len(data)
+            if self.mbps:  # one link for all readers: bytes wait their turn
+                now = time.monotonic()
+                self.free_at = max(now, self.free_at) + len(data) * 8 / (self.mbps * 1e6)
+                await asyncio.sleep(self.free_at - now)
             w.write(data)
             await w.drain()
 
@@ -176,10 +181,11 @@ class Proxy:
     async def control(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
         """One line of JSON sets the delay or resets the counts; answers with the counts until then."""
         ask = json.loads(await r.readline())
-        w.write((json.dumps({**self.n, "delay_ms": self.delay_ms}) + "\n").encode())
+        w.write((json.dumps({**self.n, "delay_ms": self.delay_ms, "mbps": self.mbps}) + "\n").encode())
         if ask.get("reset"):
             self.n = dict.fromkeys(self.n, 0)
         self.delay_ms = float(ask.get("delay_ms", self.delay_ms))
+        self.mbps = float(ask.get("mbps", self.mbps))
         await w.drain()
         w.close()
 
@@ -189,10 +195,12 @@ class Proxy:
         await asyncio.gather(a.serve_forever(), b.serve_forever())
 
 
-def counts(reset: bool = False, delay_ms: float | None = None, port: int = PROXY) -> dict[str, Any]:
+def counts(reset: bool = False, delay_ms: float | None = None, port: int = PROXY,
+           mbps: float | None = None) -> dict[str, Any]:  # fmt: skip
     import socket
 
-    ask: dict[str, Any] = {"reset": reset, **({} if delay_ms is None else {"delay_ms": delay_ms})}
+    ask: dict[str, Any] = {"reset": reset, **({} if delay_ms is None else {"delay_ms": delay_ms}),
+                           **({} if mbps is None else {"mbps": mbps})}  # fmt: skip
     with socket.create_connection((HOST, port + 1), timeout=10) as s:
         s.sendall((json.dumps(ask) + "\n").encode())
         out: dict[str, Any] = json.loads(s.makefile().readline())

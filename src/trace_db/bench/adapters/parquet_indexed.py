@@ -210,13 +210,17 @@ class IndexedConn(parquet_pool.PoolConn):
                            any_value(outcome) AS outcome, max(n_spans) AS n_spans
                     FROM u SEMI JOIN pieces USING (trace_id) GROUP BY 1"""
             self.con.execute(f"CREATE VIEW {view} AS {parts}")
-        parts = " UNION ALL ".join(f"SELECT term, shard + {n} AS shard, texts FROM read_parquet('{d}/rterms.parquet')"
-                                   for d, n in zip(dirs, self.base, strict=False))  # fmt: skip
-        self.con.execute(f"CREATE VIEW rterms AS {parts}")
+        self._open_words(dirs)
         self.con.execute("CREATE TABLE shard_of (filename VARCHAR, shard INTEGER)")
         self.con.execute("INSERT INTO shard_of SELECT unnest($1), unnest(range($2))",
                          [[f"{self.home['steps']}/{s}/steps.parquet" for s in self.shards], len(self.shards)])  # fmt: skip
         self.con.execute(f"CREATE VIEW spans AS SELECT * FROM {self.files('steps')}")
+
+    def _open_words(self, dirs: list[str]) -> None:
+        """Make the word lists of all shards known to DuckDB."""
+        parts = " UNION ALL ".join(f"SELECT term, shard + {n} AS shard, texts FROM read_parquet('{d}/rterms.parquet')"
+                                   for d, n in zip(dirs, self.base, strict=False))  # fmt: skip
+        self.con.execute(f"CREATE VIEW rterms AS {parts}")
 
     def io(self) -> dict[str, int] | None:
         """Requests and bytes since this connection was opened. Counted at the proxy, so for one reader at a time."""
