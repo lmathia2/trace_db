@@ -175,4 +175,50 @@ def test_runloc_names_shard_run_and_hints_in_one_row(world: dict[str, Any]) -> N
         assert digest(wp.normalize(q["class"], conn.run(q))) == q["expected"]["digest"]
     assert "rungroups.parquet" not in reads and "records.parquet" in reads and "strings.parquet" in reads
     assert used and all(x is not None for x in used)
+    # the in-memory look-up gives what the file says, for every run
+    loc = conn._locator_table()
+    rows = duckdb.execute(f"SELECT trace_id, shard, run, rec, strs FROM '{f}'").fetchall()
+    assert len(loc) == len(rows)
+    for tid, shard, run, rec, strs in rows:
+        assert (shard, run, rec, strs or []) in loc.find(tid)
+    assert loc.find("0" * 32) == [] and loc.find("not hex") == [] and loc.find("ab") == []
     conn.close()
+
+
+def _old_assemble(records: Any, strings: Any) -> Any:
+    import pyarrow as pa
+
+    from trace_db.unnest import join
+
+    parts = records.column("parts").to_pylist()
+    at = dict(zip(strings.column("text").to_pylist(), strings.column("t").to_pylist(), strict=True))
+    texts = [at[p[1]] if p[0] < 0 else join(at[p[0]], [at[x] for x in p[1:]]) for p in parts]
+    return pa.table({"text": records.column("text"), "t": pa.array(texts, pa.large_string())})
+
+
+def test_assemble_matches_the_per_record_join() -> None:
+    import pyarrow as pa
+
+    from trace_db.unnest import split
+
+    docs = ['{"a": [1, "x"], "b": "hello"}', '["p", "q", {"k": "v"}]', "plain text", "[]"]
+    strings: dict[str, int] = {}
+    parts = []
+    for d in docs:
+        got = split(d)
+        if got is None:
+            continue
+        shape, texts = got
+        ids = [strings.setdefault(t, len(strings)) for t in texts]
+        parts.append([strings.setdefault(shape, len(strings)), *ids])
+    plain = [strings.setdefault(f"one string {i}", len(strings)) for i in range(3)]
+    parts += [[-1, i] for i in plain]
+    order = list(reversed(range(len(strings))))  # strings arrive in any order
+    keys = list(strings)
+    recs = pa.table({"text": pa.array(range(100, 100 + len(parts)), pa.int32()),
+                     "parts": pa.array(parts, pa.list_(pa.int32()))})  # fmt: skip
+    strs = pa.table({"text": pa.array(order, pa.int32()), "t": pa.array([keys[i] for i in order], pa.large_string())})
+    assert len(parts) > 4
+    assert unnested.UnnestedConn._assemble(recs, strs).equals(_old_assemble(recs, strs))
+    with pytest.raises(KeyError):
+        unnested.UnnestedConn._assemble(recs, strs.slice(1))
