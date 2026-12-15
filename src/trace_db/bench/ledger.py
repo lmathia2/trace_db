@@ -398,6 +398,7 @@ def _arm_card(rows: list[dict[str, Any]], events: list[dict[str, Any]], valid: b
 
 
 REGRESS_TOL = 0.05  # a metric regresses only if its whole interval is more than 5% worse
+CLASS_MIN_S = 0.010  # a query class regresses only if its median also slows by at least 10 ms (user, 2026-12-15)
 FIXED_TOL = {"store_gb": 0.01, "index_gb": 0.01, "peak_gb": 0.10}  # single numbers, no interval: change beyond this
 SPACE_TIME = 1 / 3  # exchange rate: 1% of time is worth 3% of store bytes, in both directions
 DECISIVE_TIME = 0.8  # a whole-interval time ratio at or below this (20% faster) is a decisive win
@@ -496,6 +497,13 @@ def compare(best_rows: list[dict[str, Any]], cand_rows: list[dict[str, Any]], be
         if k.startswith("class:") and len(xs) < BOOTS // 2:  # class too small to be drawn in most resamples
             lo, hi = min(lo, v), max(hi, v)
         row = {"value": round(v, 3), "lo": round(lo, 3), "hi": round(hi, 3), "verdict": verdict(k, lo, hi)}
+        if k.startswith("class:"):
+            name = k.removeprefix("class:")
+            mb = _med([_med(b[q]["s"]) or 0.0 for q in qs if c[q]["class"] == name]) or 0.0
+            mc = _med([_med(c[q]["s"]) or 0.0 for q in qs if c[q]["class"] == name]) or 0.0
+            row |= {"median_s": round(mb, 4), "cand_median_s": round(mc, 4)}
+            if row["verdict"] == "worse" and mc - mb < CLASS_MIN_S:
+                row["verdict"] = "minor"  # slower, but by less than CLASS_MIN_S in median: not a regression
         (cls if k.startswith("class:") else metrics)[k.removeprefix("class:")] = row
     for k, tol in FIXED_TOL.items():
         x, y = best_card.get(k), cand_card.get(k)

@@ -115,3 +115,20 @@ def test_store_25pc_smaller_is_kept_despite_slower_time(root: Path) -> None:
     ledger.score(b)
     d = ledger.decide("X0002")
     assert d["status"] == "KEEP" and "store_gb" in d["why"] and "accepted" in d["why"], d
+
+
+def test_class_slower_by_under_10ms_is_not_a_regression() -> None:
+    def rows(q4: float, q1: float) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        for rep in range(3):
+            for i in range(40):  # 10 tiny filter queries, 30 text searches
+                qid, cls, s = (f"Q3-{i}", "Q3_filter", q1) if i < 10 else (f"Q4-{i}", "Q4_text_search", q4)
+                out.append({"qid": qid, "class": cls, "rep": rep, "s": s * (1 + rep / 100), "right": True,
+                            "requests": 10, "mb": 1.0})  # fmt: skip
+        return out
+
+    card = {"store_gb": 100.0, "index_gb": 10.0, "peak_gb": 5.0}
+    v = ledger.compare(rows(2.0, 0.004), rows(1.0, 0.008), card, card)  # Q3 doubles, but by 4 ms
+    assert v["classes"]["Q3_filter"]["verdict"] == "minor" and v["keep"], v["worse"]
+    v = ledger.compare(rows(2.0, 0.04), rows(1.0, 0.08), card, card)  # Q3 doubles by 40 ms: a regression
+    assert v["classes"]["Q3_filter"]["verdict"] == "worse" and not v["keep"]
