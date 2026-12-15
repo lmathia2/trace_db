@@ -328,6 +328,72 @@ def patterns() -> list[dict[str, Any]]:
     return out
 
 
+def _geo_ratio(a: str, b: str) -> float | None:
+    """Geometric mean over shared queries of b's median time / a's (first-run timing, ``ledger.secs``)."""
+    import math
+
+    pa, pb = (ledger.per_query(ledger.effective_rows(ledger.load(x), ledger.load(x).primary())) for x in (a, b))
+    rs = [pb[q]["s"] / pa[q]["s"] for q in pa if q in pb and 0 < pa[q]["s"] < math.inf and 0 < pb[q]["s"] < math.inf]
+    return round(math.exp(sum(map(math.log, rs)) / len(rs)), 3) if rs else None
+
+
+BASELINES = {"s3-v4": "X0001", "s3-v5": "X0033"}  # the indexed-store baseline on each instrument
+
+
+def overview(root: Path) -> dict[str, list[dict[str, Any]]]:
+    """The steering page: goal (baseline / best / target), what worked (levers), directions, decisions for the user
+    (curated in overview_notes.json from the evidence) and one scorecard row per scored experiment."""
+    notes = json.loads((root / "overview_notes.json").read_text())
+    replay = {r["id"]: r for r in json.loads((root / "replay_first_run.json").read_text())}
+    q = {e["id"]: e for e in ledger.queue()}
+    cards: dict[str, dict[str, Any]] = {}
+    for d in sorted(root.iterdir()):
+        if d.name.startswith("X") and (d / "scorecard.json").exists():
+            c = json.loads((d / "scorecard.json").read_text())
+            cards[d.name] = next(iter(c["arms"].values())) | {"instrument": c.get("instrument", "s3-v4")}
+    rows = []
+    for eid, c in cards.items():
+        e, inst = q.get(eid, {}), c["instrument"]
+        base = BASELINES.get(inst)
+        done = bool(base and base in cards and cards[base]["right"] == cards[base]["queries"])
+        rows.append({"key": eid, "id": eid, "instrument": inst,
+                     "decision": replay.get(eid, {}).get("decision") or e.get("decision") or "",
+                     "what": e.get("summary") or e.get("title", ""), "arch": e.get("lever", ""),
+                     "time_vs_base": (_geo_ratio(base, eid) if base and done and base != eid
+                                      else 1.0 if base == eid else None),
+                     "over5": c.get("over5_median"), "lookup_s": c.get("lookup_median_s"),
+                     "startup_s": c.get("startup_s"),
+                     "median_s": c.get("median_s"), "p95_s": c.get("p95_s"), "gb_read": c.get("gb_read_total"),
+                     "requests": c.get("requests_total"), "store_gb": c.get("store_gb"), "peak_gb": c.get("peak_gb"),
+                     "right": f"{c['right']}/{c['queries']}"})  # fmt: skip
+    best = [r["id"] for r in replay.values() if r["decision"] == "KEEP"][-1]
+    b, x = cards["X0001"], cards[best]
+
+    def g(k: str, label: str, target: str) -> dict[str, Any]:
+        return {"key": k, "metric": label, "baseline": b.get(k), "best": x.get(k), "target": target}
+
+    goal = [{"key": "time", "metric": "Per-query time vs baseline (geometric mean)", "baseline": 1.0,
+             "best": _geo_ratio("X0001", best), "target": "lower"},
+            g("over5_median", "Queries over 5 s (of 587)", "0"), g("p95_s", "p95 query time (s)", "under 5"),
+            g("lookup_median_s", "Look-up median (s)", "lower"), g("startup_s", "Process start (s)", "under 1"),
+            g("store_gb", "Store (GB)", "lower"), g("peak_gb", "Peak memory (GB, of 32)", "under 32")]  # fmt: skip
+    for r in goal:
+        r["best_id"] = best
+    for i, r in enumerate(notes["levers"]):
+        r["key"] = f"l{i}"
+    for i, r in enumerate(notes["directions"]):
+        r["key"] = f"d{i}"
+    for i, r in enumerate(notes["decide"]):
+        r["key"] = f"q{i}"
+    return {
+        "goal": goal,
+        "levers": notes["levers"],
+        "directions": notes["directions"],
+        "decide": notes["decide"],
+        "scorecard": rows,
+    }
+
+
 def write(path: Path | None = None) -> Path:
     path = path or ledger.ROOT / "dashboard.json"
     at = datetime.now(UTC).isoformat(timespec="seconds")
@@ -346,4 +412,7 @@ def write(path: Path | None = None) -> Path:
         {**r, "key": f"all/{r['id']}", "list": "all"} for r in lead["all"]]  # fmt: skip
     (path.parent / "leaders.json").write_text(json.dumps({"generated": at, "rows": rows_l}, indent=1))
     (path.parent / "patterns.json").write_text(json.dumps({"generated": at, "rows": patterns()}, indent=1))
+    if (path.parent / "overview_notes.json").exists() and (path.parent / "replay_first_run.json").exists():
+        for k, v in overview(path.parent).items():
+            (path.parent / f"ov_{k}.json").write_text(json.dumps({"generated": at, "rows": v}, indent=1))
     return path
