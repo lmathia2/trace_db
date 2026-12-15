@@ -100,7 +100,10 @@ time), so a suite typically holds 1-2 GB and only its text-search chunks hold mo
 So at all times: up to three suites (CPU: 16 cores; ports 8400, 8420, 8440, ... one block of 20 each), plus
 implementers building and piloting the next candidates. Pilots use their own ledger root
 (`TRACE_DB_RUNS=runs/pilots`) so they stay off the leaderboard. Each chunk's event records the load average, since
-experiments that overlap add timing noise; bytes and requests are unaffected.
+experiments that overlap add timing noise; bytes and requests are unaffected. CPU: guarded jobs run at nice 10
+unless started by a suite (`TRACE_DB_NICE`), so builds and pilots fill idle cores without slowing timed runs.
+After a suite, compare its per-repetition times with the logged load; a repetition run under heavy load can be
+run again when the machine is quieter.
 
 ## Tracker steps (Sonnet, low effort)
 
