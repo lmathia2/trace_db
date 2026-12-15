@@ -453,7 +453,7 @@ class UnnestedConn(IndexedConn):
 
         by = (
             self._io if self.PIPELINE and self._io is not None else self.pool
-        )  # the request threads: each waits on a fetch
+        )
         return np.concatenate(list(by.map(one, shards)))
 
     def _long_table(self, shard: int) -> pa.Table:
