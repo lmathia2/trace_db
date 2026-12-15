@@ -86,10 +86,10 @@ def plan(q: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
         p = paths.MAIN / s
         if p.exists():
             out.append({"id": "-", "why": "scratch", "path": p, "bytes": _size(p)})
-    status = {e["id"]: e.get("status") for e in q}
+    queued = {e["id"]: e.get("status") for e in q}
     for p in sorted((paths.MAIN / PILOTS).glob("P*")) if (paths.MAIN / PILOTS).exists() else []:
         xid = "X" + p.name[1:5]
-        if xid in decided or status.get(xid) == "dropped":
+        if xid in decided or queued.get(xid) == "dropped":
             out.append({"id": xid, "why": "pilot", "path": p, "bytes": _size(p)})
     return out
 
