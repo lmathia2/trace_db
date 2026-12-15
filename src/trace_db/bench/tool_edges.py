@@ -288,7 +288,7 @@ def upload(out: Path, to: str, files: tuple[str, ...] = FILES) -> int:
 
 
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])  # type: ignore[union-attr]
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build")
     b.add_argument("--root", type=Path, required=True, help="the store (has catalog.json)")
