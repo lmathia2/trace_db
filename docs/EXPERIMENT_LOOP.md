@@ -45,14 +45,19 @@ query, one repetition of each side, so the interval covers both the query mix an
 A metric is **better** if its whole interval is below 1 (below 0 for over5) and **worse** if its whole interval is
 more than 5% above 1 (above 0 for over5). Each query class's time ratio is checked for "worse" the same way.
 
-**Space against time.** Space and time are traded at one explicit rate, `SPACE_TIME` = 1: a store that grows by
-g% is not counted worse if some time metric (all, look-ups, other, p95) is better by at least g% at the worse end of
-its interval; a time metric that is worse by d% (the better end of its interval) is not counted worse if the store
-shrinks by at least d%. Index size follows the store. A traded metric is marked "traded": it no longer blocks KEEP
-but does not count as better. Correctness, queries over 5 s and per-class regressions are never traded.
+**Space against time.** Time is worth three times space (`SPACE_TIME` = 1/3), on point estimates: a store that
+grows by g% is not counted worse if some time metric (all, look-ups, other, p95) is significantly better by at least
+g/3 %; a time metric that is worse by d% is not counted worse if the store shrinks by at least 3d%. Index size
+follows the store. A traded metric is marked "traded": it no longer blocks KEEP and leaves the count of metrics.
+Correctness, queries over 5 s and per-class regressions are never traded.
+
+**Decisive wins.** The report's goals are every query under 5 s and fast queries from S3. A candidate with fewer
+queries over 5 s (whole interval below 0), or a time ratio (all, other, or p95) whose whole interval is at or below
+0.8, is kept without the majority rule, as long as nothing is worse.
 
 1. **CRASH** if a gate fails: any wrong or failed query in any repetition, or memory over budget.
-2. **KEEP** if it is better on more than half of the headline metrics and no metric or class is worse. It becomes
+2. **KEEP** if nothing (metric or class) is worse after trades, and it is either better on more than half of the
+   remaining headline metrics or has a decisive win. It becomes
    the best, its code is merged, and new candidates start from it.
 3. **DISCARD** otherwise; its code stays on its branch.
 

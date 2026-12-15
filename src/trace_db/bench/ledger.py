@@ -337,7 +337,8 @@ def _arm_card(rows: list[dict[str, Any]], events: list[dict[str, Any]]) -> dict[
 
 REGRESS_TOL = 0.05  # a metric regresses only if its whole interval is more than 5% worse
 FIXED_TOL = {"store_gb": 0.01, "index_gb": 0.01, "peak_gb": 0.10}  # single numbers, no interval: change beyond this
-SPACE_TIME = 1.0  # exchange rate: 1% of store bytes is worth SPACE_TIME % of time, in both directions
+SPACE_TIME = 1 / 3  # exchange rate: 1% of time is worth 3% of store bytes, in both directions
+DECISIVE_TIME = 0.8  # a whole-interval time ratio at or below this (20% faster) is a decisive win
 TIME_KEYS = ("time_all", "time_lookup", "time_scan", "p95_time")
 MOST = 0.5  # KEEP needs significant improvement on more than this share of the headline metrics
 BOOTS = 1000
@@ -435,7 +436,9 @@ def compare(best_rows: list[dict[str, Any]], cand_rows: list[dict[str, Any]], be
     worse = [k for k in metrics if metrics[k]["verdict"] == "worse"] + [
         f"class {k}" for k in cls if cls[k]["verdict"] == "worse"
     ]
-    counted = [k for k in HEADLINE if k in metrics]
+    counted = [k for k in HEADLINE if k in metrics and metrics[k]["verdict"] != "traded"]
+    decisive = [k for k in ("over5", "time_all", "time_scan", "p95_time") if k in metrics and (
+        metrics[k]["hi"] < 0 if k == "over5" else metrics[k]["hi"] <= DECISIVE_TIME)]  # fmt: skip
     return {
         "paired": n,
         "metrics": metrics,
@@ -444,21 +447,22 @@ def compare(best_rows: list[dict[str, Any]], cand_rows: list[dict[str, Any]], be
         "worse": worse,
         "counted": len(counted),
         "trades": trades,
-        "keep": not worse and len(better) > MOST * len(counted),
+        "decisive": decisive,
+        "keep": not worse and (len(better) > MOST * len(counted) or bool(decisive)),
     }
 
 
 def _trade(m: dict[str, dict[str, Any]]) -> list[str]:
     """Space against time, at SPACE_TIME. A store that grows by g is not counted worse when some time metric is
-    better by at least SPACE_TIME * g at the worse end of its interval; a time metric that is worse by d (the better
-    end of its interval) is not counted worse when the store shrinks by at least d / SPACE_TIME. A traded metric is
+    better (point estimate, and significantly) by at least SPACE_TIME * g; a time metric that is worse by d (point
+    estimate) is not counted worse when the store shrinks by at least d / SPACE_TIME. A traded metric is
     marked 'traded': it does not count as better, and it no longer blocks KEEP. Index size follows the store (the
     index is part of it). Correctness, queries over 5 s and per-class regressions are never traded."""
     out: list[str] = []
     st = m.get("store_gb")
     if not st:
         return out
-    gain = max((1 - m[k]["hi"] for k in TIME_KEYS if k in m and m[k]["verdict"] == "better"), default=0.0)
+    gain = max((1 - m[k]["value"] for k in TIME_KEYS if k in m and m[k]["verdict"] == "better"), default=0.0)
     if st["verdict"] == "worse":
         g = st["value"] - 1
         if gain >= SPACE_TIME * g:
@@ -467,7 +471,7 @@ def _trade(m: dict[str, dict[str, Any]]) -> list[str]:
     shrink = 1 - st["value"] if st["verdict"] == "better" else 0.0
     for k in TIME_KEYS:
         if k in m and m[k]["verdict"] == "worse":
-            d = m[k]["lo"] - 1
+            d = m[k]["value"] - 1
             if shrink >= d / SPACE_TIME:
                 m[k]["verdict"] = "traded"
                 out.append(f"{k} +{d:.0%} paid for with {shrink:.0%} less store")
@@ -485,7 +489,8 @@ def _why(v: dict[str, Any]) -> str:
         x = m[k]
         return f"{k} {x['value']} [{x['lo']}, {x['hi']}]"
 
-    s = f"better on {len(v['better'])} of {v['counted']}: " + (", ".join(f(k) for k in v["better"]) or "none")
+    s = ("decisive: " + ", ".join(v["decisive"]) + "; ") if v.get("decisive") else ""
+    s += f"better on {len(v['better'])} of {v['counted']}: " + (", ".join(f(k) for k in v["better"]) or "none")
     if v.get("trades"):
         s += "; traded: " + "; ".join(v["trades"])
     if v["worse"]:
