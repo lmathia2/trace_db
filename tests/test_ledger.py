@@ -103,3 +103,15 @@ def test_transient_rows_are_replaced_and_enough(root: Path) -> None:
     assert ledger.enough("X0001")  # nothing to compare with yet
     arm.query({"qid": "Q6-1", "class": "Q6_cohort", "rep": 4, "s": 9.0, "right": False, "error": "Timeout was reached"})
     assert ledger.per_query(arm.rows())["Q6-1"]["right"]  # transient, never run again: left out
+
+
+def test_store_25pc_smaller_is_kept_despite_slower_time(root: Path) -> None:
+    a = ledger.start("a", "q", {"main": {"store_gb": 182.4, "index_gb": 60.6}}, exp_id="X0001")
+    _suite(a.arm("main"), 2.0, 100.0)
+    ledger.score(a)
+    ledger.decide("X0001")
+    b = ledger.start("b", "q", {"main": {"store_gb": 127.0, "index_gb": 41.3}}, parent="X0001", exp_id="X0002")
+    _suite(b.arm("main"), 2.4, 90.0, seed=2)  # searches 20% slower, still under 5 s
+    ledger.score(b)
+    d = ledger.decide("X0002")
+    assert d["status"] == "KEEP" and "store_gb" in d["why"] and "accepted" in d["why"], d

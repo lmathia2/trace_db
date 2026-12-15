@@ -51,6 +51,10 @@ g/3 %; a time metric that is worse by d% is not counted worse if the store shrin
 follows the store. A traded metric is marked "traded": it no longer blocks KEEP and leaves the count of metrics.
 Correctness, queries over 5 s and per-class regressions are never traded.
 
+**Decisive space win.** A store at least 25% smaller (`DECISIVE_SPACE` = 0.75) is kept even if slower: its time
+and per-class regressions are accepted and recorded as "traded". Correctness, memory and queries over 5 s still
+must not get worse.
+
 **Decisive wins.** The report's goals are every query under 5 s and fast queries from S3. A candidate with fewer
 queries over 5 s (whole interval below 0), or a time ratio (all, other, or p95) whose whole interval is at or below
 0.8, is kept without the majority rule, as long as nothing is worse.

@@ -361,6 +361,7 @@ REGRESS_TOL = 0.05  # a metric regresses only if its whole interval is more than
 FIXED_TOL = {"store_gb": 0.01, "index_gb": 0.01, "peak_gb": 0.10}  # single numbers, no interval: change beyond this
 SPACE_TIME = 1 / 3  # exchange rate: 1% of time is worth 3% of store bytes, in both directions
 DECISIVE_TIME = 0.8  # a whole-interval time ratio at or below this (20% faster) is a decisive win
+DECISIVE_SPACE = 0.75  # a store at least 25% smaller is a decisive win: time costs are accepted (user, 2026-12-14)
 TIME_KEYS = ("time_all", "time_lookup", "time_scan", "p95_time")
 MOST = 0.5  # KEEP needs significant improvement on more than this share of the headline metrics
 BOOTS = 1000
@@ -455,12 +456,24 @@ def compare(best_rows: list[dict[str, Any]], cand_rows: list[dict[str, Any]], be
                           "verdict": "better" if r < 1 - tol else "worse" if r > 1 + tol else "same"}  # fmt: skip
     trades = _trade(metrics)
     better = [k for k in HEADLINE if metrics.get(k, {}).get("verdict") == "better"]
+    st = metrics.get("store_gb")
+    if st and st["value"] <= DECISIVE_SPACE:  # the space win pays for slower time and slower classes
+        for k in TIME_KEYS:
+            if metrics.get(k, {}).get("verdict") == "worse":
+                metrics[k]["verdict"] = "traded"
+                trades.append(f"{k} x{metrics[k]['value']} accepted for a {1 - st['value']:.0%} smaller store")
+        for k, x in cls.items():
+            if x["verdict"] == "worse":
+                x["verdict"] = "traded"
+                trades.append(f"class {k} x{x['value']} accepted for the smaller store")
     worse = [k for k in metrics if metrics[k]["verdict"] == "worse"] + [
         f"class {k}" for k in cls if cls[k]["verdict"] == "worse"
     ]
     counted = [k for k in HEADLINE if k in metrics and metrics[k]["verdict"] != "traded"]
-    decisive = [k for k in ("over5", "time_all", "time_scan", "p95_time") if k in metrics and (
+    decisive: list[str] = [k for k in ("over5", "time_all", "time_scan", "p95_time") if k in metrics and (
         metrics[k]["hi"] < 0 if k == "over5" else metrics[k]["hi"] <= DECISIVE_TIME)]  # fmt: skip
+    if st and st["value"] <= DECISIVE_SPACE:
+        decisive.append("store_gb")
     return {
         "paired": n,
         "metrics": metrics,
