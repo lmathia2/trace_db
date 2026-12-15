@@ -421,11 +421,18 @@ def _byq(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return out
 
 
+def _resampled(rnd: Any, xs: list[float]) -> float:
+    """Median of the query's repetitions drawn with replacement: the same statistic as the point estimate."""
+    return _med([rnd.choice(xs) for _ in xs]) or 0.0
+
+
 def compare(best_rows: list[dict[str, Any]], cand_rows: list[dict[str, Any]], best_card: dict[str, Any],
             cand_card: dict[str, Any], seed: int = 7) -> dict[str, Any]:  # fmt: skip
     """Every scorecard metric of the candidate against the best, as a ratio (candidate / best, lower is better; for
     queries over 5 s the difference) with a 95% bootstrap interval. Each resample draws queries with replacement and,
-    for every drawn query, one repetition of each side, so the interval covers query mix and run-to-run noise.
+    for every drawn query, its repetitions of each side with replacement and their median (the point estimate's
+    statistic), so the interval covers query mix and run-to-run noise. With only 3 repetitions the resampled median
+    is coarse, so a point estimate can sit just outside its interval.
     Per-class time ratios are checked for regressions too. Verdict per metric: better (whole interval below 1),
     worse (whole interval above 1 + REGRESS_TOL), else same."""
     import random
@@ -472,7 +479,7 @@ def compare(best_rows: list[dict[str, Any]], cand_rows: list[dict[str, Any]], be
     boots: dict[str, list[float]] = {}
     for _ in range(BOOTS):
         idx = [rnd.randrange(n) for _ in allidx]
-        s = stats(idx, [rnd.choice(b[qs[i]]["s"]) for i in idx], [rnd.choice(c[qs[i]]["s"]) for i in idx])
+        s = stats(idx, [_resampled(rnd, b[qs[i]]["s"]) for i in idx], [_resampled(rnd, c[qs[i]]["s"]) for i in idx])
         for k, v in s.items():
             boots.setdefault(k, []).append(v)
 
