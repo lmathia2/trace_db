@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import bisect
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 import pyarrow as pa
@@ -38,13 +38,22 @@ def isin(a: Any, b: Any) -> Any:
 
 
 class UnnestedConn(IndexedConn):
+    # kind (vocab, index, long, strings, records) -> a copy of the store on this machine to read that kind from;
+    # the rest stays where the store is (S3). For experiments on what is worth keeping near the reader.
+    LOCAL: ClassVar[dict[str, str]] = {}
+
+    def _here(self, kind: str, d: str) -> str:
+        """``d``, a batch directory of the store, in the local copy if ``kind`` is kept there."""
+        return self.LOCAL[kind] + d[len(self.place.root) :] if kind in self.LOCAL else d
+
     def _open_words(self, dirs: list[str]) -> None:
-        self.dirs = dirs
+        self.dirs = [self._here("index", d) for d in dirs]
+        vdirs = [self._here("vocab", d) for d in dirs]
         self.lo: list[list[str]] = []
         self.hi: list[list[str]] = []
         self.at: list[list[tuple[int, int, int]]] = []  # file, row group, postings
         sizes = np.ones(len(self.shards), np.int64)
-        for d, base in zip(dirs, self.base, strict=False):
+        for d, base in zip(self.dirs, self.base, strict=False):
             rows = self.con.execute(
                 f"SELECT lo, hi, part, grp, postings FROM read_parquet('{d}/index.parquet') ORDER BY part, grp"
             ).fetchall()
@@ -55,7 +64,7 @@ class UnnestedConn(IndexedConn):
                 sizes[base + s] = max(1, n)
         self.sizes = sizes
         self.con.execute("CREATE VIEW vocab AS " + " UNION ALL ".join(
-            f"SELECT term, {b} AS batch FROM read_parquet('{d}/vocab.parquet')" for b, d in enumerate(dirs)))  # fmt: skip  # noqa: E501
+            f"SELECT term, {b} AS batch FROM read_parquet('{d}/vocab.parquet')" for b, d in enumerate(vdirs)))  # fmt: skip  # noqa: E501
 
     # ------------------------------------------------------------------- the word index
 
@@ -199,7 +208,8 @@ class UnnestedConn(IndexedConn):
     # ------------------------------------------------------------------- strings and records
 
     def path(self, name: str, shard: int) -> str:
-        return f"{self.home.get(name, self.home['texts'])}/{self.shards[shard]}/{name}.parquet"
+        p = f"{self.home.get(name, self.home['texts'])}/{self.shards[shard]}/{name}.parquet"
+        return self.LOCAL[name] + p[len(self.place.root) :] if name in self.LOCAL else p
 
     def _read_texts(self, shard: int, ids: pa.Array) -> pa.Table:
         path = self.path("records", shard)
