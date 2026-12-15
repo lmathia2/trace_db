@@ -314,6 +314,7 @@ TRANSIENT = (
     "Connection refused",
     "HTTP 50",
     "Out of Memory Error",
+    "TimeoutError",  # a socket read timing out against the simulated S3
 )  # DuckDB hits its own limit nondeterministically; a failed rerun still fails
 
 
