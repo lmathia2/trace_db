@@ -16,7 +16,7 @@ pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")
 
 from trace_db.bench import footers, textio  # noqa: E402
-from trace_db.bench.adapters.parquet_unnested import member  # noqa: E402
+from trace_db.bench.adapters.parquet_unnested import block_test, member  # noqa: E402
 
 
 def _file(path: Path, groups: int = 6, rows: int = 50) -> Any:
@@ -95,6 +95,44 @@ def test_scan_reports_a_failed_fetch(tmp_path: Path) -> None:
                     lambda _i, t: t.num_rows, fetch, io, cpu)  # fmt: skip
 
 
+def test_scan_finish_runs_once_per_item_with_its_results(tmp_path: Path) -> None:
+    files = {i: tmp_path / f"{i}.parquet" for i in range(4)}
+    mds = {i: _file(f, groups=5) for i, f in files.items()}
+    want = {0: [0, 1, 2, 3, 4], 1: [2], 2: [], 3: [0, 4]}
+    seen: list[int] = []
+
+    def finish(i: int, parts: list[Any]) -> Any:
+        seen.append(i)
+        return (i, sorted(x for _i, ids in parts for x in ids)) if parts else None
+
+    with ThreadPoolExecutor(8) as io, ThreadPoolExecutor(4) as cpu:
+        got = textio.scan(
+            list(files), lambda i: str(files[i]), lambda i: textio.Plan(mds[i], want[i]),
+            lambda i, t: (i, t.column("text").to_pylist()), textio.fetcher(None),  # type: ignore[arg-type]
+            io, cpu, finish=finish, unit=2, gap=0,
+        )  # fmt: skip
+    assert sorted(seen) == [0, 1, 2, 3]
+    by = dict(got)
+    assert by[0] == list(range(250)) and by[1] == list(range(100, 150)) and 2 not in by
+    assert by[3] == [*range(50), *range(200, 250)]
+
+
+def test_block_test_never_rejects_a_block_that_has_a_match() -> None:
+    rows = ["alpha beta", "gamma", "Delta-Epsilon", "ab", "cd", ""]
+    for kind in (pa.string(), pa.large_string()):
+        arr = pa.array(rows, kind)
+        assert block_test("beta", None, False)(arr)
+        assert not block_test("zeta", None, False)(arr)
+        assert block_test("ab" + "cd", None, False)(arr)  # across two strings: a false positive, never a miss
+        assert block_test("beta", None, False)(arr.slice(0, 1)) and not block_test("beta", None, False)(arr.slice(1))
+        assert block_test(None, r"delta-epsi.*", True)(arr) and not block_test(None, r"delta-epsi.*", False)(arr)
+        assert block_test(None, r"a.b", False)(arr) is not None
+        assert block_test(None, r"(?i)x", False) is None and block_test(None, r"a|b", False) is None
+        assert block_test(None, r"[0-9]+", False) is None
+    assert block_test("x", None, False)(pa.array([], pa.large_string())) is False
+    assert block_test("x", None, False)(pa.array([1, 2])) is True  # not strings: cannot tell, so it passes
+
+
 def test_member_is_isin_for_a_sorted_list() -> None:
     b = np.array([2, 5, 9], np.int64)
     a = np.array([1, 2, 5, 6, 9, 10], np.int64)
@@ -143,9 +181,11 @@ from trace_db.bench.workload import digest  # noqa: E402
 
 
 def _answers(home: Path, qs: list[dict[str, Any]], **flags: Any) -> list[str]:
-    old = (UnnestedConn.BLOCKED, UnnestedConn.PIPELINE, IndexedConn.ERRTEXT)
+    old = (UnnestedConn.BLOCKED, UnnestedConn.PIPELINE, IndexedConn.ERRTEXT, UnnestedConn.PREFILTER, UnnestedConn.OVERLAP)
     UnnestedConn.BLOCKED = flags.get("blocked", False)
     UnnestedConn.PIPELINE = flags.get("pipeline", False)
+    UnnestedConn.PREFILTER = flags.get("prefilter", False)
+    UnnestedConn.OVERLAP = flags.get("overlap", False)
     IndexedConn.ERRTEXT = flags.get("errtext", False)
     try:
         conn = UnnestedConn(home, "warm", 2, 1.0)
@@ -154,7 +194,8 @@ def _answers(home: Path, qs: list[dict[str, Any]], **flags: Any) -> list[str]:
         finally:
             conn.close()
     finally:
-        UnnestedConn.BLOCKED, UnnestedConn.PIPELINE, IndexedConn.ERRTEXT = old
+        (UnnestedConn.BLOCKED, UnnestedConn.PIPELINE, IndexedConn.ERRTEXT, UnnestedConn.PREFILTER,
+         UnnestedConn.OVERLAP) = old  # fmt: skip
 
 
 @pytest.mark.engines
@@ -172,6 +213,7 @@ def test_pipeline_blocked_and_errtext_give_the_oracle_answers(world: dict[str, A
     assert _answers(home, text, blocked=True) == want
     assert _answers(home, text, errtext=True) == want
     assert _answers(home, text, blocked=True, pipeline=True, errtext=True) == want
+    assert _answers(home, text, pipeline=True, errtext=True, prefilter=True, overlap=True) == want
     conn = UnnestedConn(home, "warm", 2, 1.0)
     assert conn.has_errtext and conn.texts.use_sidecar(conn.batches)
     conn.close()

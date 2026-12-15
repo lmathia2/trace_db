@@ -53,6 +53,51 @@ def isin(a: Any, b: Any) -> Any:
     return b[i] == a
 
 
+def _view(chunk: Any) -> Any:
+    """The whole value buffer of a string array as one string (no copy), or None if its type is not a string."""
+    if not (pa.types.is_string(chunk.type) or pa.types.is_large_string(chunk.type)):
+        return None
+    if not len(chunk):
+        return pa.array([""], pa.large_string())
+    _, offsets, data = chunk.buffers()
+    at = np.frombuffer(offsets, np.int32 if pa.types.is_string(chunk.type) else np.int64)
+    lo, hi = int(at[chunk.offset]), int(at[chunk.offset + len(chunk)])
+    if hi == lo or data is None:
+        return pa.array([""], pa.large_string())
+    return pa.Array.from_buffers(pa.large_string(), 1, [None, pa.py_buffer(np.array([0, hi - lo], np.int64)),
+                                                        data.slice(lo, hi - lo)])  # fmt: skip
+
+
+def _escape(lit: str) -> str:
+    """``lit`` as an RE2 pattern."""
+    return "".join("\\" + c if c in "\\.+*?()|[]{}^$" else c for c in lit)
+
+
+def block_test(phrase: str | None, regex: str | None, ignore_case: bool) -> Any:
+    """A function that tells whether a block of strings (an array) can hold a match: its whole buffer is searched once
+    for the phrase, or for the longest literal every match of the pattern contains. A match across two strings makes
+    a block pass that has none, never the other way, so skipping the blocks that fail changes no answer. None if
+    there is nothing to look for (no literal, or inline flags that could change what a literal means)."""
+    if phrase is not None:
+        def test(chunk: Any) -> bool:
+            v = _view(chunk)
+            return v is None or bool(pc.match_substring(v, phrase)[0].as_py())
+
+        return test
+    if not regex or "(?" in regex:
+        return None
+    lit = max(literals(regex), key=len, default="")
+    if not lit:
+        return None
+    pat = _escape(lit)
+
+    def test_re(chunk: Any) -> bool:
+        v = _view(chunk)
+        return v is None or bool(pc.match_substring_regex(v, pat, ignore_case=ignore_case)[0].as_py())
+
+    return test_re
+
+
 class UnnestedConn(IndexedConn):
     # kind (vocab, index, long, strings, records) -> a copy of the store on this machine to read that kind from;
     # the rest stays where the store is (S3). For experiments on what is worth keeping near the reader.
@@ -64,6 +109,10 @@ class UnnestedConn(IndexedConn):
     # footers and long-table sizes from the sidecar; long tables read once per ``hits`` call, whole
     PIPELINE: ClassVar[bool] = False
     CPU: ClassVar[int] = 12
+    # blocks without an occurrence of the phrase (or of a pattern's longest literal) are dropped before the per-string
+    # work; the holders of a shard are found as soon as its scan is done
+    PREFILTER: ClassVar[bool] = False
+    OVERLAP: ClassVar[bool] = False
     BUDGET: ClassVar[int] = textio.BUDGET_BYTES
     SPAN: ClassVar[int] = textio.SPAN_MAX
 
@@ -72,7 +121,9 @@ class UnnestedConn(IndexedConn):
         super().__init__(root, mode, threads, memory_gb, port, cache)
         self._open_extras()
         self._open_skip()
-        self._lw: dict[int, dict[Word, Any]] = {}
+        self._lwf: dict[int, Future[Any]] = {}
+        self._reads: list[Future[Any]] = []
+        self._lk = threading.Lock()
         self._edge: list[Word] = []
         self._cpu = ThreadPoolExecutor(self.CPU) if self.PIPELINE else None
         self._io = (self.texts.requests or ThreadPoolExecutor(8)) if self.PIPELINE else None
@@ -369,7 +420,7 @@ class UnnestedConn(IndexedConn):
         inner = [w for w in ws if not (w[1] or w[2]) and len(w[0]) <= MAX_TERM]
         found = sorted(((self._find(w, alive), w) for w in inner), key=lambda x: self._cost(x[0]))
         edge = [w for w in ws if w[1] or w[2] or len(w[0]) > MAX_TERM]
-        self._lw, self._edge = {}, edge
+        self._lwf, self._edge, self._reads = {}, edge, []
         longs: Any = None  # the postings of long words, read once for all edge words (the shards only get fewer)
 
         def use(keys: Any, count: Any) -> None:
@@ -395,6 +446,9 @@ class UnnestedConn(IndexedConn):
             alive &= count > 0
             use(keys, count)
         peaks.mark("postings")
+        ahead: Future[Any] | None = None  # the long-word postings and tables, read while the first edge word is
+        if self.PIPELINE and self.OVERLAP and edge and alive.any() and not ((alive <= known).all() and len(cur) < 2000):
+            ahead = self.pool.submit(self._ahead, self._find((LONG, False, False)), alive.copy(), edge)
         for w in edge:
             if not alive.any() or (alive <= known).all() and len(cur) < 2000:
                 break
@@ -403,6 +457,8 @@ class UnnestedConn(IndexedConn):
             if not some and self._cost(f) > EDGE_GROUPS:
                 continue
             keys, count = self._load(f, alive, True, *self._ref(known, cur))
+            if ahead is not None and longs is None:
+                longs = ahead.result()
             if self.PIPELINE and longs is not None:
                 more = longs[alive[longs >> 32]]
             else:
@@ -413,6 +469,12 @@ class UnnestedConn(IndexedConn):
             if len(more) > FINGERPRINT_ABOVE:
                 more = self._fingerprints(more[~isin(more, keys)], w)
             use(np.concatenate([keys, more]), count)
+        if ahead is not None:  # nothing of this call may still run when the next one resets its tables
+            ahead.result()
+            for r in self._reads:
+                if not r.cancel():
+                    r.result()
+            self._reads = []
         peaks.mark("long")
         out: dict[int, pa.Array | None] = {}
         cur.sort()
@@ -441,11 +503,7 @@ class UnnestedConn(IndexedConn):
 
         def one(s: int) -> Any:
             if self.PIPELINE:  # one read of the table serves every edge word of this call
-                got = self._lw.get(s)
-                if got is None or word not in got:
-                    t = self._long_table(s)
-                    got = self._lw[s] = {w: self._long_from(t, w) for w in {word, *self._edge}}
-                found = got[word]
+                found = self._words_of(s, word)
             else:
                 found = self._long(s, word)
             ids = found.to_numpy().astype(np.int64) | (s << 32)
@@ -453,6 +511,38 @@ class UnnestedConn(IndexedConn):
 
         by = self._io if self.PIPELINE and self._io is not None else self.pool
         return np.concatenate(list(by.map(one, shards)))
+
+    def _words_of(self, shard: int, word: Word) -> pa.Array:
+        """The strings of a shard with long words that ``word`` may be part of, for every edge word of the call from
+        one read of the long table. Whoever asks first reads it; any other waits for that."""
+        with self._lk:
+            fut = self._lwf.get(shard)
+            first = fut is None
+            if first:
+                fut = self._lwf[shard] = Future()
+        assert fut is not None
+        if first:
+            try:
+                t = self._long_table(shard)
+                fut.set_result({w: self._long_from(t, w) for w in {word, *self._edge}})
+            except BaseException as e:
+                fut.set_exception(e)
+                raise
+        got = fut.result()
+        if word not in got:  # not an edge word of this call: read again
+            got = {word: self._long_from(self._long_table(shard), word)}
+        return got[word]  # type: ignore[no-any-return]
+
+    def _ahead(self, found: list[tuple[int, list[int], Any]], alive: Any, edge: list[Word]) -> Any:
+        """The postings of the strings with long words (shard << 32 | number) for the shards in ``alive``; as soon as
+        they are known, the long tables of the shards that have many are read for every edge word, so that
+        ``_fingerprints`` finds them done."""
+        longs, _ = self._load(found, alive, False)
+        more = longs[alive[longs >> 32]]
+        if len(more) > FINGERPRINT_ABOVE and self._io is not None:
+            for s in np.unique(more >> 32).tolist():
+                self._reads.append(self._io.submit(self._words_of, s, edge[0]))
+        return longs
 
     def _long_table(self, shard: int) -> pa.Table:
         """With the sidecar (it lists the file's size) the table is fetched whole, in one request."""
@@ -616,8 +706,9 @@ class UnnestedConn(IndexedConn):
         return self.memo["steps", shard, run]
 
     def _scan(self, todo: list[int], cand: dict[int, pa.Array | None], phrase: str | None, regex: str | None,
-              ignore_case: bool) -> dict[int, list[pa.Array]]:  # fmt: skip
-        """The strings of these shards that contain the phrase (or match the pattern), by the I/O pipeline."""
+              ignore_case: bool, hold: bool = False) -> Any:  # fmt: skip
+        """The strings of these shards that contain the phrase (or match the pattern), by the I/O pipeline: shard ->
+        string numbers; with ``hold``, a list of the (shard, text) tables of the records that hold them."""
         assert self._cpu is not None and self._io is not None
         self.texts.use_sidecar(self.batches)
         lock = threading.Lock()
@@ -634,21 +725,50 @@ class UnnestedConn(IndexedConn):
                 self.looked_at += len(groups)
             return textio.Plan(md, groups)
 
+        test = block_test(phrase, regex, ignore_case) if self.PREFILTER else None
+
         def decode(s: int, t: pa.Table) -> tuple[int, pa.Array]:
             ids = cand[s]
+            if test is not None:  # only the row groups whose strings hold the literal
+                keep, at = [], 0
+                for c in t.column("t").chunks:
+                    if test(c):
+                        keep.append(t.slice(at, len(c)))
+                    at += len(c)
+                if not keep:
+                    return s, pa.array([], t.schema.field("text").type)
+                t = pa.concat_tables(keep)
             if ids is not None:
                 t = t.filter(pc.is_in(t.column("text"), ids))
             m = (pc.match_substring(t.column("t"), phrase) if phrase is not None
                  else pc.match_substring_regex(t.column("t"), regex, ignore_case=ignore_case))  # fmt: skip
             return s, t.column("text").filter(m).combine_chunks()
 
+        def done(s: int, parts: list[tuple[int, pa.Array]]) -> Any:
+            """The holders of a shard, once all its blocks are checked."""
+            ids = [a for _s, a in parts if len(a)]
+            return self._holders(s, ids) if ids else None
+
         got = textio.scan(todo, lambda s: self.path("strings", s), plan, decode, textio.fetcher(self.place),
-                          self._io, self._cpu, budget=self.BUDGET, cap=self.SPAN)  # fmt: skip
+                          self._io, self._cpu, budget=self.BUDGET, cap=self.SPAN,
+                          finish=done if hold else None, after=self.pool if hold else None)  # fmt: skip
+        if hold:
+            return got
         found: dict[int, list[pa.Array]] = {}
         for s, ids in got:
             if len(ids):
                 found.setdefault(s, []).append(ids)
         return found
+
+    def _holders(self, s: int, found: list[pa.Array]) -> pa.Table:
+        """(shard, text) of the records of shard ``s`` that have one of these strings."""
+        path = self.path("records", s)
+        t = self.texts.read(path, list(range(len(self.texts.first(path)) - 1))).combine_chunks()
+        parts = t.column("parts").chunk(0)
+        m = pa.array(isin(parts.flatten().to_numpy(), np.concatenate([x.to_numpy() for x in found])))
+        rows = pc.unique(pc.list_parent_indices(parts).filter(m))
+        ids = t.column("text").take(rows)
+        return pa.table({"shard": pa.array([s] * len(ids), pa.int32()), "text": ids})
 
     def hits(self, name: str, phrase: str | None, *, regex: str | None = None, ignore_case: bool = False,
              shards: list[int] | None = None) -> None:  # fmt: skip
@@ -671,37 +791,31 @@ class UnnestedConn(IndexedConn):
         self.looked_at = 0
         todo = [s for s in shards if cand[s] is None or len(cand[s])]  # type: ignore[arg-type]
         found: dict[int, list[pa.Array]] = {}
-        if self.PIPELINE:
-            found = self._scan(todo, cand, phrase, regex, ignore_case)
-        else:
-            jobs = []
-            list(self.pool.map(lambda s: self.texts.first(self.path("strings", s)), todo))
-            for s in todo:
-                ids, path = cand[s], self.path("strings", s)
-                if ids is None:
-                    groups = list(range(bisect.bisect_left(self.texts.first(path).tolist(), int(self.sizes[s]))))
-                    groups = groups[: len(self.texts.first(path)) - 1]
-                else:
-                    groups = self.texts.groups(path, ids)
-                self.looked_at += len(groups)
-                jobs += [(s, groups[i : i + 8], ids) for i in range(0, len(groups), 8)]
-            peaks.mark("footers")
-            for s, ids in self.pool.map(check, jobs):
-                if len(ids):
-                    found.setdefault(s, []).append(ids)
-        peaks.mark("check")
-
-        def holders(s: int) -> pa.Table:
-            path = self.path("records", s)
-            t = self.texts.read(path, list(range(len(self.texts.first(path)) - 1))).combine_chunks()
-            parts = t.column("parts").chunk(0)
-            m = pa.array(isin(parts.flatten().to_numpy(), np.concatenate([x.to_numpy() for x in found[s]])))
-            rows = pc.unique(pc.list_parent_indices(parts).filter(m))
-            ids = t.column("text").take(rows)
-            return pa.table({"shard": pa.array([s] * len(ids), pa.int32()), "text": ids})
-
         empty = pa.table({"shard": pa.array([], pa.int32()), "text": pa.array([], pa.int32())})
-        held = pa.concat_tables([empty, *self.pool.map(holders, sorted(found))])
+        if self.PIPELINE and self.OVERLAP:
+            held = pa.concat_tables([empty, *self._scan(todo, cand, phrase, regex, ignore_case, hold=True)])
+            peaks.mark("check")
+        else:
+            if self.PIPELINE:
+                found = self._scan(todo, cand, phrase, regex, ignore_case)
+            else:
+                jobs = []
+                list(self.pool.map(lambda s: self.texts.first(self.path("strings", s)), todo))
+                for s in todo:
+                    ids, path = cand[s], self.path("strings", s)
+                    if ids is None:
+                        groups = list(range(bisect.bisect_left(self.texts.first(path).tolist(), int(self.sizes[s]))))
+                        groups = groups[: len(self.texts.first(path)) - 1]
+                    else:
+                        groups = self.texts.groups(path, ids)
+                    self.looked_at += len(groups)
+                    jobs += [(s, groups[i : i + 8], ids) for i in range(0, len(groups), 8)]
+                peaks.mark("footers")
+                for s, ids in self.pool.map(check, jobs):
+                    if len(ids):
+                        found.setdefault(s, []).append(ids)
+            peaks.mark("check")
+            held = pa.concat_tables([empty, *self.pool.map(lambda s: self._holders(s, found[s]), sorted(found))])
         peaks.mark("holders")
         self.con.register("found", held)
         self.con.execute(f"CREATE OR REPLACE TEMP TABLE {name} AS SELECT DISTINCT shard, text FROM found")

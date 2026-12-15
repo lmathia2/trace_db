@@ -96,9 +96,14 @@ class Failed(RuntimeError):
 def scan(items: Iterable[Any], path_of: Callable[[Any], str], plan: Callable[[Any], Plan],
          decode: Callable[[Any, pa.Table], Any], fetch: Callable[[str, int, int], bytes], io: Executor,
          cpu: Executor, *, budget: int = BUDGET_BYTES, window: int = WINDOW, planners: int = 4,
-         unit: int = UNIT, gap: int = GAP_BYTES, cap: int = SPAN_MAX) -> list[Any]:  # fmt: skip
-    """Run ``decode(item, table)`` over the wanted row groups of every item; the list of its results."""
+         unit: int = UNIT, gap: int = GAP_BYTES, cap: int = SPAN_MAX,
+         finish: Callable[[Any, list[Any]], Any] | None = None, after: Executor | None = None) -> list[Any]:  # fmt: skip
+    """Run ``decode(item, table)`` over the wanted row groups of every item; the list of its results.
+
+    With ``finish``, the results of an item are not listed: when its last block is decoded, ``finish(item, results)``
+    runs on the ``after`` executor (default ``cpu``) and the list holds what it returns (None is left out)."""
     results: list[Any] = []
+    per_item: dict[Any, list[Any]] = {}
     errors: list[BaseException] = []
     lock = threading.Lock()
     idle = threading.Condition(lock)
@@ -136,7 +141,7 @@ def scan(items: Iterable[Any], path_of: Callable[[Any], str], plan: Callable[[An
                 t = pq.ParquetFile(src, metadata=md, pre_buffer=False).read_row_groups(groups, use_threads=False)
                 got = decode(item, t)
                 with lock:
-                    results.append(got)
+                    (results if finish is None else per_item.setdefault(item, [])).append(got)
         except BaseException as e:  # noqa: BLE001 - re-raised by the caller
             errors.append(e)
         finally:
@@ -162,6 +167,26 @@ def scan(items: Iterable[Any], path_of: Callable[[Any], str], plan: Callable[[An
             cpu.submit(decode_task, item, md, lo, data, c, span)
         end()
 
+    def finish_task(item: Any) -> None:
+        try:
+            if not errors:
+                with lock:
+                    mine = per_item.pop(item, [])
+                got = finish(item, mine)  # type: ignore[misc]
+                if got is not None:
+                    with lock:
+                        results.append(got)
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+        finally:
+            end()
+
+    def item_done(item: Any) -> None:
+        slots.release()
+        if finish is not None:
+            begin()
+            (after or cpu).submit(finish_task, item)
+
     def plan_task(item: Any) -> None:
         try:
             p = plan(item) if not errors else Plan(None, [])
@@ -170,7 +195,7 @@ def scan(items: Iterable[Any], path_of: Callable[[Any], str], plan: Callable[[An
             errors.append(e)
             spans = []
             p = Plan(None, [])
-        whole = Count(len(spans) + 1, slots.release)
+        whole = Count(len(spans) + 1, lambda: item_done(item))
         for sp in spans:
             room.take(sp[1] - sp[0])
             begin()
