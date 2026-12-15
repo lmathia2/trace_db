@@ -260,7 +260,7 @@ def pack_shard(a: dict[str, Any]) -> dict[str, Any]:
         metasz = sum(pc.fill_null(pc.binary_length(m), 0).to_numpy().astype(np.int64) for m in meta)
         if layout in ("c", "cf"):
             used = np.unique(np.concatenate([v[v >= 0] for v in idnp]))
-            texts_c = texts.take(pa.array(used))
+            texts_c = texts if len(used) == len(texts) else texts.take(pa.array(used))  # used ids are sorted
             ids = np.stack([np.where(v >= 0, np.searchsorted(used, v), -1) for v in idnp], 1).astype(np.int32)
             rowsz = metasz + ids.shape[1] * 4
             tsz = tlen[used]
@@ -331,8 +331,8 @@ def shard_jobs(batch: Path, layouts: tuple[str, ...] = LAYOUTS) -> list[tuple[st
         d = batch / "shards" / f"{r['shard']:05d}"
         steps = (d / "steps.parquet").stat().st_size
         for lay in layouts:
-            # measured: a/b about 0.5 GB + 1.5 x texts + 28 x steps file; c/cf hold the texts twice
-            est = 0.5 * GB + (2.6 if lay in ("c", "cf") else 1.5) * r["raw"] + 28 * steps
+            # measured: about 0.5 GB + 1.5 x texts + 28 x steps file; c/cf copy some texts when a shard mixes sources
+            est = 0.5 * GB + (2.0 if lay in ("c", "cf") else 1.5) * r["raw"] + 28 * steps
             out.append((f"{lay}-{r['shard']:05d}", {"dir": str(d), "layout": lay}, int(est)))
     return out
 
