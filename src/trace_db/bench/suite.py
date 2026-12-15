@@ -378,7 +378,8 @@ def launch(exp_id: str, title: str, question: str, spec: dict[str, Any], *, pare
         ledger.set_status(exp_id, "done", finished=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                           decision="REMEASURE")  # fmt: skip
         return card
-    d = ledger.decide(exp_id)
+    # a resume pass re-decides against the best it was first decided against, never against itself
+    d = ledger.decide(exp_id, against=ledger.decided_against(exp_id) or None)
     exp.finish(f"{d['status']}: {d['why']}")
     ledger.set_status(exp_id, "done", finished=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), decision=d["status"])
     return card

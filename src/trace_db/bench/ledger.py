@@ -911,7 +911,17 @@ def best() -> str | None:
     return str(json.loads(p.read_text())["id"]) if p.exists() else None
 
 
-def decide(eid: str) -> dict[str, Any]:
+def decided_against(eid: str) -> str | None:
+    """The best an experiment was first decided against (decisions.jsonl), or None if it was never decided."""
+    p = ROOT / "decisions.jsonl"
+    for line in p.read_text().splitlines() if p.exists() else []:
+        d = json.loads(line)
+        if d["id"] == eid and d.get("status") in ("KEEP", "DISCARD", "CRASH"):
+            return str(d.get("best_before") or "")
+    return None
+
+
+def decide(eid: str, against: str | None = None) -> dict[str, Any]:
     """KEEP (becomes the current best, its code is merged), DISCARD (stays on its branch) or CRASH (failed gates),
     against the current best: KEEP needs a significant improvement on most headline metrics and no metric or query
     class significantly worse (``compare``). The first experiment that passes the gates becomes the best.
@@ -919,7 +929,7 @@ def decide(eid: str) -> dict[str, Any]:
     exp = load(eid)
     card = json.loads((exp.dir / "scorecard.json").read_text())
     c = next(iter(card["arms"].values()))
-    cur = best()
+    cur = against or best()
     if not passes(c):
         status, why = "CRASH", f"gates: {c['right']}/{c['queries']} right, peak {c.get('peak_gb')} GB"
     elif cur is None or cur == eid:

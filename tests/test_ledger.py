@@ -161,3 +161,12 @@ def test_instrument_versions_do_not_compare(root: Path) -> None:
     with pytest.raises(ledger.InstrumentMismatch):
         ledger.decide("X0002")
     assert ledger.best() == "X0001"
+
+
+def test_decided_against_is_the_first_decision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ledger, "ROOT", tmp_path)
+    assert ledger.decided_against("X9") is None
+    (tmp_path / "decisions.jsonl").write_text(
+        '{"id": "X9", "status": "KEEP", "best_before": "X8"}\n{"id": "X9", "status": "KEEP", "best_before": "X9"}\n'
+    )
+    assert ledger.decided_against("X9") == "X8"
