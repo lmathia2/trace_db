@@ -11,7 +11,8 @@ One experiment = one candidate store/reader configuration ("arm"), measured the 
 - every query runs twice in a row and the second run counts, as in the report; the first is kept as ``s_first``;
 - a chunk that is stopped (memory) is retried one query per process; a query that still fails is a failed row;
 - each row: qid, class, variant, rep, s, s_first, right (digest equals the frozen answer), digest, error, requests,
-  mb and requests/MB by file kind for the counted run, and the process peak (peak_gb, sampled) during it. Nothing else is kept (no answers, no copied logs).
+  mb and requests/MB by file kind for the counted run, and the process peak (peak_gb, sampled) during it.
+  Nothing else is kept (no answers, no copied logs).
 """
 
 from __future__ import annotations
@@ -41,11 +42,19 @@ def _connect(spec: dict[str, Any], port: int) -> Any:
     from trace_db.bench.adapters.parquet_indexed import IndexedConn
     from trace_db.bench.adapters.parquet_unnested import UnnestedConn
 
+    st = spec.get("settings", {})
+    IndexedConn.POOL = int(st.get("pool", 16))
+    IndexedConn.REQUESTS = int(st.get("s3_requests", 64))
+    IndexedConn.ERRTEXT = bool(st.get("errtext", False))
     if spec["reader"] == "indexed":
         conn: Any = IndexedConn(spec["root"], "warm", THREADS, DUCK_GB, port)
     else:
         UnnestedConn.LOCAL = dict(spec.get("local", {}))
-        UnnestedConn.BLOCKED = bool(spec.get("settings", {}).get("blocked", False))
+        UnnestedConn.BLOCKED = bool(st.get("blocked", False))
+        UnnestedConn.PIPELINE = bool(st.get("pipeline", False))
+        UnnestedConn.CPU = int(st.get("cpu_threads", 12))
+        UnnestedConn.BUDGET = int(float(st.get("budget_mb", 256)) * (1 << 20))
+        UnnestedConn.SPAN = int(float(st.get("span_mb", 8)) * (1 << 20))
         conn = UnnestedConn(spec["root"], "warm", THREADS, DUCK_GB, port)
     conn.con.execute(FOOTERS)
     return conn
@@ -64,14 +73,17 @@ def _job(a: dict[str, Any]) -> int:
 
         sample: dict[str, Any] = {}
 
-        def once(q: dict[str, Any] = q) -> tuple[float, str | None, str | None]:
+        def once(q: dict[str, Any] = q, sample: dict[str, Any] = sample) -> tuple[float, str | None, str | None]:
             s3local.counts(reset=True, port=port)
             t0 = time.perf_counter()
             with peaks.Sampler() as sm:
                 try:
                     raw = conn.run(q)
                     out: tuple[float, str | None, str | None] = (
-                        round(time.perf_counter() - t0, 4), digest(workload_pool.normalize(q["class"], raw)), None)
+                        round(time.perf_counter() - t0, 4),
+                        digest(workload_pool.normalize(q["class"], raw)),
+                        None,
+                    )
                 except Exception as e:  # an engine's own error is a result
                     out = round(time.perf_counter() - t0, 4), None, f"{type(e).__name__}: {e}"[:200]
             sample.update(sm.__dict__)

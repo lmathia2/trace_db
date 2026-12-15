@@ -11,6 +11,7 @@ from __future__ import annotations
 import bisect
 import json
 import re
+import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, ClassVar
@@ -20,7 +21,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from trace_db.bench import peaks, runloc, skip_zones
+from trace_db.bench import peaks, runloc, skip_zones, textio
 from trace_db.bench.adapters import parquet_pool, pool_search
 from trace_db.bench.adapters.base import Mode
 from trace_db.bench.adapters.parquet_indexed import POSTING_SHARE, IndexedConn, ParquetIndexed, literals, needles
@@ -59,12 +60,22 @@ class UnnestedConn(IndexedConn):
     # candidates are cut down to the strings already known while the postings are read (per decoded job), instead of
     # after all postings of all shards were loaded; ids stay int32 until a job's result is kept
     BLOCKED: ClassVar[bool] = False
+    # the text I/O pipeline (``textio``): fetch on the request threads, decode on CPU threads, under a byte budget;
+    # footers and long-table sizes from the sidecar; long tables read once per ``hits`` call, whole
+    PIPELINE: ClassVar[bool] = False
+    CPU: ClassVar[int] = 12
+    BUDGET: ClassVar[int] = textio.BUDGET_BYTES
+    SPAN: ClassVar[int] = textio.SPAN_MAX
 
     def __init__(self, root: Path | str, mode: Mode, threads: int, memory_gb: float, port: int | None = None,
                  cache: Path | None = None) -> None:  # fmt: skip
         super().__init__(root, mode, threads, memory_gb, port, cache)
         self._open_extras()
         self._open_skip()
+        self._lw: dict[int, dict[Word, Any]] = {}
+        self._edge: list[Word] = []
+        self._cpu = ThreadPoolExecutor(self.CPU) if self.PIPELINE else None
+        self._io = (self.texts.requests or ThreadPoolExecutor(8)) if self.PIPELINE else None
 
     def _open_skip(self) -> None:
         """The tables of ``skip_zones`` (``zones`` in memory, ``callids`` as a view), if every batch has them."""
@@ -200,7 +211,7 @@ class UnnestedConn(IndexedConn):
         self.has_runloc = True
 
     def close(self) -> None:
-        for p in (self.hint_pool, self.read_pool):
+        for p in (self.hint_pool, self.read_pool, self._cpu):
             if p is not None:
                 p.shutdown()
         super().close()
@@ -358,6 +369,8 @@ class UnnestedConn(IndexedConn):
         inner = [w for w in ws if not (w[1] or w[2]) and len(w[0]) <= MAX_TERM]
         found = sorted(((self._find(w, alive), w) for w in inner), key=lambda x: self._cost(x[0]))
         edge = [w for w in ws if w[1] or w[2] or len(w[0]) > MAX_TERM]
+        self._lw, self._edge = {}, edge
+        longs: Any = None  # the postings of long words, read once for all edge words (the shards only get fewer)
 
         def use(keys: Any, count: Any) -> None:
             """Keep the strings that hold this word as well."""
@@ -390,7 +403,11 @@ class UnnestedConn(IndexedConn):
             if not some and self._cost(f) > EDGE_GROUPS:
                 continue
             keys, count = self._load(f, alive, True, *self._ref(known, cur))
-            more, _ = self._load(self._find((LONG, False, False)), alive, False, *self._ref(known, cur))
+            if self.PIPELINE and longs is not None:
+                more = longs[alive[longs >> 32]]
+            else:
+                more, _ = self._load(self._find((LONG, False, False)), alive, False, *self._ref(known, cur))
+                longs = more if self.PIPELINE else None
             if not some:
                 more = more[isin(more, cur)]
             if len(more) > FINGERPRINT_ABOVE:
@@ -423,10 +440,27 @@ class UnnestedConn(IndexedConn):
         shards = np.unique(keys >> 32).tolist()
 
         def one(s: int) -> Any:
-            ids = self._long(s, word).to_numpy().astype(np.int64) | (s << 32)
+            if self.PIPELINE:  # one read of the table serves every edge word of this call
+                got = self._lw.get(s)
+                if got is None or word not in got:
+                    t = self._long_table(s)
+                    got = self._lw[s] = {w: self._long_from(t, w) for w in {word, *self._edge}}
+                found = got[word]
+            else:
+                found = self._long(s, word)
+            ids = found.to_numpy().astype(np.int64) | (s << 32)
             return ids[isin(ids, keys)]
 
         return np.concatenate(list(self.pool.map(one, shards)))
+
+    def _long_table(self, shard: int) -> pa.Table:
+        """With the sidecar (it lists the file's size) the table is fetched whole, in one request."""
+        path = self.path("long", shard)
+        size = self.texts.size(path) if self.PIPELINE and path.startswith("s3:") else None
+        if size is None:
+            return super()._long_table(shard)
+        t = pq.read_table(pa.BufferReader(self.place.fetch(path, f"0-{size - 1}")), use_threads=False)
+        return t.combine_chunks() if t.num_rows else t
 
     # ------------------------------------------------------------------- strings and records
 
@@ -580,6 +614,41 @@ class UnnestedConn(IndexedConn):
             self.memo["steps", shard, run] = super()._run_steps(shard, run)
         return self.memo["steps", shard, run]
 
+    def _scan(self, todo: list[int], cand: dict[int, pa.Array | None], phrase: str | None, regex: str | None,
+              ignore_case: bool) -> dict[int, list[pa.Array]]:  # fmt: skip
+        """The strings of these shards that contain the phrase (or match the pattern), by the I/O pipeline."""
+        assert self._cpu is not None and self._io is not None
+        self.texts.use_sidecar(self.batches)
+        lock = threading.Lock()
+
+        def plan(s: int) -> textio.Plan:
+            md = self.texts.plan_meta(self.path("strings", s))
+            first = np.cumsum([0, *(md.row_group(i).num_rows for i in range(md.num_row_groups))])
+            ids = cand[s]
+            if ids is None:
+                groups = list(range(bisect.bisect_left(first.tolist(), int(self.sizes[s]))))[: len(first) - 1]
+            else:
+                groups = [int(x) for x in np.unique(np.searchsorted(first, ids.to_numpy(), side="right") - 1)]
+            with lock:
+                self.looked_at += len(groups)
+            return textio.Plan(md, groups)
+
+        def decode(s: int, t: pa.Table) -> tuple[int, pa.Array]:
+            ids = cand[s]
+            if ids is not None:
+                t = t.filter(pc.is_in(t.column("text"), ids))
+            m = (pc.match_substring(t.column("t"), phrase) if phrase is not None
+                 else pc.match_substring_regex(t.column("t"), regex, ignore_case=ignore_case))  # fmt: skip
+            return s, t.column("text").filter(m).combine_chunks()
+
+        got = textio.scan(todo, lambda s: self.path("strings", s), plan, decode, textio.fetcher(self.place),
+                          self._io, self._cpu, budget=self.BUDGET, cap=self.SPAN)  # fmt: skip
+        found: dict[int, list[pa.Array]] = {}
+        for s, ids in got:
+            if len(ids):
+                found.setdefault(s, []).append(ids)
+        return found
+
     def hits(self, name: str, phrase: str | None, *, regex: str | None = None, ignore_case: bool = False,
              shards: list[int] | None = None) -> None:  # fmt: skip
         """Register a table ``name`` (shard, text) of the records with a string that contains the phrase or
@@ -598,24 +667,27 @@ class UnnestedConn(IndexedConn):
                  else pc.match_substring_regex(t.column("t"), regex, ignore_case=ignore_case))  # fmt: skip
             return s, t.column("text").filter(m).combine_chunks()
 
-        jobs = []
         self.looked_at = 0
         todo = [s for s in shards if cand[s] is None or len(cand[s])]  # type: ignore[arg-type]
-        list(self.pool.map(lambda s: self.texts.first(self.path("strings", s)), todo))
-        for s in todo:
-            ids, path = cand[s], self.path("strings", s)
-            if ids is None:
-                groups = list(range(bisect.bisect_left(self.texts.first(path).tolist(), int(self.sizes[s]))))
-                groups = groups[: len(self.texts.first(path)) - 1]
-            else:
-                groups = self.texts.groups(path, ids)
-            self.looked_at += len(groups)
-            jobs += [(s, groups[i : i + 8], ids) for i in range(0, len(groups), 8)]
         found: dict[int, list[pa.Array]] = {}
-        peaks.mark("footers")
-        for s, ids in self.pool.map(check, jobs):
-            if len(ids):
-                found.setdefault(s, []).append(ids)
+        if self.PIPELINE:
+            found = self._scan(todo, cand, phrase, regex, ignore_case)
+        else:
+            jobs = []
+            list(self.pool.map(lambda s: self.texts.first(self.path("strings", s)), todo))
+            for s in todo:
+                ids, path = cand[s], self.path("strings", s)
+                if ids is None:
+                    groups = list(range(bisect.bisect_left(self.texts.first(path).tolist(), int(self.sizes[s]))))
+                    groups = groups[: len(self.texts.first(path)) - 1]
+                else:
+                    groups = self.texts.groups(path, ids)
+                self.looked_at += len(groups)
+                jobs += [(s, groups[i : i + 8], ids) for i in range(0, len(groups), 8)]
+            peaks.mark("footers")
+            for s, ids in self.pool.map(check, jobs):
+                if len(ids):
+                    found.setdefault(s, []).append(ids)
         peaks.mark("check")
 
         def holders(s: int) -> pa.Table:
