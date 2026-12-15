@@ -66,6 +66,10 @@ class UnnestedConn(IndexedConn):
     CPU: ClassVar[int] = 12
     BUDGET: ClassVar[int] = textio.BUDGET_BYTES
     SPAN: ClassVar[int] = textio.SPAN_MAX
+    # run reads decode only the steps columns the query's SQL names (``steps_projection``); the Q2 look-up starts its
+    # text fetch with its steps (``eager_input``)
+    PROJECT: ClassVar[bool] = False
+    EAGER_INPUT: ClassVar[bool] = False
 
     def __init__(self, root: Path | str, mode: Mode, threads: int, memory_gb: float, port: int | None = None,
                  cache: Path | None = None) -> None:  # fmt: skip
@@ -531,6 +535,8 @@ class UnnestedConn(IndexedConn):
         """As in ``parquet_indexed``; when the run's texts are wanted (or will be, in the window query), their row
         groups are fetched while the steps are."""
         wants = any(re.search(rf"\b{c}\b", sql) for c in TEXT_COLS) or "SELECT *" in sql or self.eager_texts
+        if self.PROJECT:
+            self._want = self.union if self.shared else self.step_columns(sql)
         self._pre = {} if self.has_hints and wants else None
         try:
             return super().run_rel(sql, p)
@@ -597,7 +603,7 @@ class UnnestedConn(IndexedConn):
             return None
         return self._assemble(rec, strings)
 
-    def _search_run(self, variant: str, p: dict[str, Any]) -> list[list[Any]]:
+    def _search_run_window(self, variant: str, p: dict[str, Any]) -> list[list[Any]]:
         """As in ``parquet_indexed``, except that the records around a step are put together only for the steps of
         the window: which steps those are needs only whether a step has a record."""
         if variant != "around":
@@ -609,32 +615,75 @@ class UnnestedConn(IndexedConn):
         bare = bare.replace("md5(record)", "NULL")
         assert bare != sql and not re.search(r"\brecord\b", bare), "the window query changed"
         self.memo, self.eager_texts = {}, True  # both queries read the run's steps once
+        if self.PROJECT:
+            self.union, self.shared = self.step_columns(bare, pool_search.SQL["hashes"]), True
         try:
             window = self.one_run(bare, p)
             ids = {"trace_id": p["trace_id"], "ids": [r[0] for r in window]}
             md5 = dict(self.one_run(pool_search.SQL["hashes"], ids)) if window else {}
         finally:
-            self.memo, self.eager_texts = None, False
+            self.memo, self.eager_texts, self.union, self.shared = None, False, None, False
         return [[sid, role, md5.get(sid)] for sid, role, _ in window]
+
+    # -------------------------------------------------------------- projected run reads
+
+    _names: list[str] | None = None
+    _want: list[str] | None = None  # the steps columns the current run read decodes (None: all)
+    union: list[str] | None = None  # the columns of the SQLs that share one read of the run (None: all)
+    shared = False  # ``union`` is set
+
+    def step_columns(self, *sqls: str) -> list[str] | None:
+        """The steps columns the SQLs name, with the keys every run read needs and the id of each text column used;
+        None if one of them selects every column."""
+        if any("SELECT *" in sql for sql in sqls):
+            return None
+        if self._names is None:
+            self._names = [c for c in self.con.sql("SELECT * FROM spans LIMIT 0").columns if c != "shard"]
+        cols = {c for c in self._names if any(re.search(rf"\b{c}\b", sql) for sql in sqls)}
+        cols |= {"trace_id", "span_id", "run", "start_time", "step", "record_id"}
+        cols |= {f"{c}_id" for c in TEXT_COLS if any(re.search(rf"\b{c}\b", sql) for sql in sqls)}
+        return [c for c in self._names if c in cols]
+
+    def _read_steps(self, shard: int, run: int) -> pa.Table:
+        if not self.PROJECT or self._want is None:
+            return super()._run_steps(shard, run)
+        sel = ", ".join(f'"{c}"' for c in self._want)
+        sql = f"SELECT {sel}, {shard}::INTEGER AS shard FROM {self.files('steps', [shard])} WHERE run = {run}"
+        return self.con.sql(sql).to_arrow_table()
 
     memo: dict[Any, Any] | None = None
     eager_texts = False  # the run's texts are fetched with its steps even for a query that does not name them
 
-    def _shared_steps(self, f: Any, p: dict[str, Any]) -> Any:
-        """``f(p)`` with the look-up and the steps of the run read once for all of its queries."""
+    def _shared_steps(self, f: Any, p: dict[str, Any], sqls: tuple[str, ...] = (), eager: bool = False) -> Any:
+        """``f(p)`` with the look-up and the steps of the run read once for all of its queries (``sqls``: theirs,
+        whose columns are read together)."""
         if self.memo is not None:
             return f(p)
         self.memo = {}
+        if self.PROJECT:
+            self.union, self.shared = self.step_columns(*sqls), True
+        self.eager_texts = eager and self.EAGER_INPUT
         try:
             return f(p)
         finally:
-            self.memo = None
+            self.memo, self.union, self.shared, self.eager_texts = None, None, False, False
 
     def _input(self, p: dict[str, Any]) -> Any:
-        return self._shared_steps(super()._input, p)
+        sql = parquet_pool.SQL_POOL
+        return self._shared_steps(super()._input, p, (sql["Q2_calls"], sql["Q2_records"], sql["Q2_logged"]), True)
+
+    def _search_run(self, variant: str, p: dict[str, Any]) -> list[list[Any]]:
+        if variant == "tool_result" and self.PROJECT:
+            sql, pool = pool_search.SQL, parquet_pool.SQL_POOL
+            return self._shared_steps(  # type: ignore[no-any-return]
+                lambda q: IndexedConn._search_run(self, variant, q), p,
+                (sql["links"], sql["hashes"], pool["Q2_calls"]))  # fmt: skip
+        return self._search_run_window(variant, p)
 
     def _retries(self, p: dict[str, Any]) -> dict[str, Any]:
-        out: dict[str, Any] = self._shared_steps(super()._retries, p)
+        sql = parquet_pool.SQL_POOL
+        out: dict[str, Any] = self._shared_steps(
+            super()._retries, p, (sql["Q2_calls"], sql["Q5_observed"], sql["Q5_root"]))  # fmt: skip
         return out
 
     def _locate(self, trace_id: str) -> list[tuple[int, int]]:
@@ -661,9 +710,9 @@ class UnnestedConn(IndexedConn):
             if fut not in self._pre.setdefault(shard, []):
                 self._pre[shard].append(fut)
         if self.memo is None:
-            return super()._run_steps(shard, run)
+            return self._read_steps(shard, run)
         if ("steps", shard, run) not in self.memo:
-            self.memo["steps", shard, run] = super()._run_steps(shard, run)
+            self.memo["steps", shard, run] = self._read_steps(shard, run)
         return self.memo["steps", shard, run]
 
     def _scan(self, todo: list[int], cand: dict[int, pa.Array | None], phrase: str | None, regex: str | None,
