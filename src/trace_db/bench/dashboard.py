@@ -105,6 +105,8 @@ def cards() -> list[dict[str, Any]]:
                     "worst_p95_ratio": v.get("worst_p95_ratio"),
                     "worst_mb_ratio": v.get("worst_mb_ratio"),
                     "guards": "" if not v else ("ok" if v.get("guards_ok") else "failed"),
+                    "decision": m.get("decision", ""),
+                    "best": "yes" if ledger.best() == m["id"] else "",
                     "slowest": ", ".join(f"{w['qid']} {w['s']} s" for w in c.get("slowest", [])[:3]),
                 }
             )
@@ -126,4 +128,10 @@ def write(path: Path | None = None) -> Path:
     path.write_text(json.dumps({"generated": at, "rows": rows()}, indent=1))
     (path.parent / "scorecards.json").write_text(json.dumps({"generated": at, "rows": cards()}, indent=1))
     (path.parent / "next_arms.json").write_text(json.dumps({"generated": at, "rows": nexts()}, indent=1))
+    p = ledger.ROOT / "decisions.jsonl"
+    dec = [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
+    loop = {"generated": at, "rows": [{"key": f"{d['id']}/{i}", **d} for i, d in enumerate(dec)]}
+    (path.parent / "decisions.json").write_text(json.dumps(loop, indent=1))
+    front = [{"class": c, **v} for c, v in sorted(ledger.pareto().items())]
+    (path.parent / "pareto.json").write_text(json.dumps({"generated": at, "rows": front}, indent=1))
     return path
