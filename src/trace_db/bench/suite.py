@@ -146,7 +146,7 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
             for i in range(0, len(todo), CHUNK):
                 chunk = todo[i : i + CHUNK]
                 a = {"exp": exp_id, "arm": arm, "spec": spec, "port": port, "rep": rep}
-                est = _estimate(seen, chunk[0]["qid"], i)
+                est = _estimate(seen, chunk[0]["qid"], i if len(todo) == len(qs) else -1)  # same split only
                 r = _guarded(guarded.Job(f"{exp_id}-{rep}-{i}", a | {"queries": chunk}, est), limits)
                 log.event("job", rep=rep, chunk=i, first=chunk[0]["qid"], status=r.status,
                           peak_gb=round(r.peak / GB, 2), reserved_gb=round(est / GB, 1),
