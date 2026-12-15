@@ -317,7 +317,8 @@ def _arm_card(rows: list[dict[str, Any]], events: list[dict[str, Any]]) -> dict[
     rows = dedupe(rows)
     pq_ = per_query(rows)
     reps = sorted({r.get("rep", 0) for r in rows})
-    over = [sum(1 for q in pq_.values() if q["reps"].get(k, math.inf) > SLOW_S) for k in reps]
+    full = [k for k in reps if all(k in q["reps"] for q in pq_.values())] or reps  # a stopped repetition is partial
+    over = [sum(1 for q in pq_.values() if q["reps"].get(k, math.inf) > SLOW_S) for k in full]
     fin = [q["s"] for q in pq_.values() if q["s"] is not None and math.isfinite(q["s"])]
     by: dict[str, list[dict[str, Any]]] = {}
     for q in pq_.values():
