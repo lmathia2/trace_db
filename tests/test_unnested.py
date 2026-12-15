@@ -13,6 +13,7 @@ pytest.importorskip("zstandard")
 
 from tests.test_indexed import _whole, plain  # noqa: F401  (a fixture)
 from trace_db.bench import unnested_build
+from trace_db.bench.adapters import parquet_unnested as unnested
 from trace_db.bench.adapters.parquet_indexed import IndexedConn
 from trace_db.bench.adapters.parquet_unnested import UnnestedConn
 from trace_db.bench.workload_pool import normalize
@@ -57,5 +58,19 @@ def test_same_answers_and_readable_text(plain: Path, tmp_path: Path) -> None:  #
     q = {"class": "Q8_exact", "params": {"variant": "needle", "text": '\\"quoted'}}  # the encoding is not text
     assert old.run(q) and not new.run(q)
     assert found == 5
+    # the window around a step: only the window's records are put together
+    for t, s in old.con.execute("SELECT trace_id, span_id FROM spans WHERE record_id IS NOT NULL LIMIT 3").fetchall():
+        q = {"class": "Q11_window", "params": {"variant": "around", "trace_id": t, "span_id": s, "k": 2}}
+        assert normalize(q["class"], old.run(q)) == normalize(q["class"], new.run(q)), q
+    # a search limited to some shards finds the same terms in their own word lists as in the vocabulary
+    assert new._has_words(0)
+    for t in ("Traceback", "needle", "e", "zzz"):
+        for shards in ([0], list(range(len(new.shards)))):
+            got = {}
+            for share in (0.0, 1.0):
+                unnested.OWN_LISTS_BELOW = share
+                got[share] = {s: None if c is None else c.to_pylist() for s, c in new.candidates(t, shards).items()}
+            unnested.OWN_LISTS_BELOW = 0.5
+            assert got[0.0] == got[1.0], t
     old.close()
     new.close()
