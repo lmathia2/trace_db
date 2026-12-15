@@ -181,8 +181,10 @@ def _store_job(a: dict[str, Any]) -> dict[str, Any]:
     s, root, out = a["shard"], Path(a["root"]), Path(a["out"])
     exp = pq.read_table(root / "runs.parquet", columns=["run", "trace_id", "sha256", "canonical_bytes", "n_spans"],
                         filters=[("shard", "=", s)]).to_pydict()  # fmt: skip
+    # a document recorded under two trace ids has two rows with one run; the pool digest is on the first id's row
     want = {r: (h, b, n, tid) for r, h, b, n, tid in zip(exp["run"], exp["sha256"], exp["canonical_bytes"],
-                                                         exp["n_spans"], exp["trace_id"], strict=True)}  # fmt: skip
+                                                         exp["n_spans"], exp["trace_id"], strict=True)
+            if h is not None}  # fmt: skip
     runs, shas, sizes, spans, ok = [], [], [], [], []
     bad: list[str] = []
     for run, n, data in iter_runs(root / "shards" / f"{s:05d}"):
@@ -445,7 +447,7 @@ def run_verify(store: Path, corpus: Path, work: Path, only: list[str] | None = N
 
     # 1. every run of the store, once (measured peaks: 2 GB for raw 1 GB with many runs, 9 GB for raw 1.2 GB)
     jobs = [guarded.Job(f"{s:05d}", {"shard": s, "root": str(root), "out": str(work / "store" / f"{s:05d}.parquet")},
-                        int((3.0 + 5.0 * raw[s] / GB) * GB))
+                        int((1.5 + 2.5 * raw[s] / GB) * GB))
             for s in stores if not (work / "store" / f"{s:05d}.parquet").exists()]  # fmt: skip
     log1 = work / "store.jsonl"
     with log1.open("a") as f:
