@@ -114,11 +114,27 @@ class Proxy:
         self.target, self.delay_ms, self.mbps = target, delay_ms, mbps
         self.free_at = 0.0  # when the shared link can send again; 0 Mbit/s: no limit
         self.n = {"requests": 0, "gets": 0, "heads": 0, "puts": 0, "bytes_out": 0, "bytes_in": 0}
+        self.kinds: dict[str, list[int]] = {}  # file kind (name without digits and suffix): [requests, bytes out]
 
-    async def _up(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+    @staticmethod
+    def kind(head: bytes) -> str:
+        """``GET /bucket/a/b/strings-0001.parquet?x HTTP/1.1`` -> ``strings``: the file name without digits."""
+        target = head.split(b" ", 2)[1].decode(errors="replace")
+        path, _, query = target.partition("?")
+        if "list-type" in query or path.endswith("/"):
+            return "list"
+        parts = path.rsplit("/", 2)
+        name = "".join(c for c in parts[-1].split(".", 1)[0] if not c.isdigit()).strip("-_")
+        return name or (parts[-2] if len(parts) > 1 else "other")
+
+    async def _up(self, r: asyncio.StreamReader, w: asyncio.StreamWriter, cur: list[str] | None = None) -> None:
         """Client to server, one request at a time: headers, then the body they announce."""
         while head := await r.readuntil(b"\r\n\r\n"):
             verb = head.split(b" ", 1)[0].decode()
+            fk = self.kind(head)
+            self.kinds.setdefault(fk, [0, 0])[0] += 1
+            if cur is not None:
+                cur[0] = fk
             size, chunked = 0, False
             for line in head.split(b"\r\n")[1:]:
                 k, _, v = line.partition(b":")
@@ -154,9 +170,11 @@ class Proxy:
                 await w.drain()
             await w.drain()
 
-    async def _down(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+    async def _down(self, r: asyncio.StreamReader, w: asyncio.StreamWriter, cur: list[str] | None = None) -> None:
         while data := await r.read(1 << 20):
             self.n["bytes_out"] += len(data)
+            if cur is not None:  # one request at a time on a connection: the bytes belong to its last request
+                self.kinds.setdefault(cur[0], [0, 0])[1] += len(data)
             if self.mbps:  # one link for all readers: bytes wait their turn
                 now = time.monotonic()
                 self.free_at = max(now, self.free_at) + len(data) * 8 / (self.mbps * 1e6)
@@ -170,7 +188,8 @@ class Proxy:
         except OSError:
             w.close()
             return
-        tasks = [asyncio.create_task(self._up(r, uw)), asyncio.create_task(self._down(ur, w))]
+        cur = ["other"]
+        tasks = [asyncio.create_task(self._up(r, uw, cur)), asyncio.create_task(self._down(ur, w, cur))]
         _done, rest = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for t in rest:
             t.cancel()
@@ -181,9 +200,11 @@ class Proxy:
     async def control(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
         """One line of JSON sets the delay or resets the counts; answers with the counts until then."""
         ask = json.loads(await r.readline())
-        w.write((json.dumps({**self.n, "delay_ms": self.delay_ms, "mbps": self.mbps}) + "\n").encode())
+        out = {**self.n, "delay_ms": self.delay_ms, "mbps": self.mbps, "kinds": self.kinds}
+        w.write((json.dumps(out) + "\n").encode())
         if ask.get("reset"):
             self.n = dict.fromkeys(self.n, 0)
+            self.kinds = {}
         self.delay_ms = float(ask.get("delay_ms", self.delay_ms))
         self.mbps = float(ask.get("mbps", self.mbps))
         await w.drain()
