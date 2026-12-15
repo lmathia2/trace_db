@@ -90,3 +90,16 @@ def test_torn_line_is_skipped_and_next_row_starts_fresh(root: Path) -> None:
         f.write('{"qid": "Q1-1", "cla')  # process stopped mid-write
     arm.query({"qid": "Q1-2", "class": "Q1_trace_open", "rep": 0, "s": 0.1, "right": True})
     assert [r["qid"] for r in arm.rows()] == ["Q1-0", "Q1-2"]
+
+
+def test_transient_rows_are_replaced_and_enough(root: Path) -> None:
+    a = ledger.start("a", "q", {"main": {}}, exp_id="X0001")
+    arm = a.arm("main")
+    arm.query({"qid": "Q6-1", "class": "Q6_cohort", "rep": 3, "s": 30.0, "right": False,
+               "error": "IOException: IO Error: Timeout was reached error for HTTP GET"})  # fmt: skip
+    assert ledger.transient(arm.rows()[0])
+    arm.query({"qid": "Q6-1", "class": "Q6_cohort", "rep": 3, "s": 1.0, "right": True, "error": None})
+    assert ledger.per_query(arm.rows())["Q6-1"]["right"]
+    assert ledger.enough("X0001")  # nothing to compare with yet
+    arm.query({"qid": "Q6-1", "class": "Q6_cohort", "rep": 4, "s": 9.0, "right": False, "error": "Timeout was reached"})
+    assert ledger.per_query(arm.rows())["Q6-1"]["right"]  # transient, never run again: left out

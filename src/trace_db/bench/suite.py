@@ -58,19 +58,26 @@ def _job(a: dict[str, Any]) -> int:
     for q in a["queries"]:
         row: dict[str, Any] = {"qid": q["qid"], "class": q["class"], "variant": q["params"].get("variant"),
                                "rep": a["rep"], "error": None}  # fmt: skip
-        times: list[float] = []
-        n: dict[str, Any] = {}
-        for _ in range(2):
+
+        def once(q: dict[str, Any] = q) -> tuple[float, str | None, str | None]:
             s3local.counts(reset=True, port=port)
             t0 = time.perf_counter()
             try:
                 raw = conn.run(q)
-                times.append(round(time.perf_counter() - t0, 4))
-                row["digest"] = digest(workload_pool.normalize(q["class"], raw))
+                return round(time.perf_counter() - t0, 4), digest(workload_pool.normalize(q["class"], raw)), None
             except Exception as e:  # an engine's own error is a result
-                times.append(round(time.perf_counter() - t0, 4))
-                row |= {"digest": None, "error": f"{type(e).__name__}: {e}"[:200]}
+                return round(time.perf_counter() - t0, 4), None, f"{type(e).__name__}: {e}"[:200]
+
+        first, _, _ = once()  # warm-up run; the second counts, as in the report
+        retries = 0
+        while True:  # a transient S3 failure is retried (twice), not counted
+            t, d, err = once()
             n = s3local.counts(port=port)
+            if err is None or not ledger.transient({"error": err}) or retries == 2:
+                break
+            retries += 1
+        row |= {"digest": d, "error": err, "retries": retries}
+        times = [first, t]
         row |= {
             "s": times[1],
             "s_first": times[0],
@@ -177,7 +184,7 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
     log = exp.arm(arm)
     try:
         for rep in range(reps):
-            done = {r["qid"] for r in log.rows() if r.get("rep") == rep}
+            done = {r["qid"] for r in ledger.dedupe(log.rows()) if r.get("rep") == rep and not ledger.transient(r)}
             todo = [q for q in qs if q["qid"] not in done]
             log.event("rep", rep=rep, todo=len(todo), load=os.getloadavg()[0])
             seen = _peaks(log)
@@ -191,7 +198,7 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
                           load=round(os.getloadavg()[0], 1))  # fmt: skip
                 if r.status == "ok":
                     continue
-                have = {x["qid"] for x in log.rows() if x.get("rep") == rep}
+                have = {x["qid"] for x in ledger.dedupe(log.rows()) if x.get("rep") == rep and not ledger.transient(x)}
                 for q in (q for q in chunk if q["qid"] not in have):
                     r1 = _guarded(guarded.Job(q["qid"], a | {"queries": [q]}, int(13 * GB)), limits)
                     log.event("job", rep=rep, qid=q["qid"], status=r1.status, peak_gb=round(r1.peak / GB, 2))
@@ -199,6 +206,9 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
                         log.query({"qid": q["qid"], "class": q["class"], "variant": q["params"].get("variant"),
                                    "rep": rep, "s": None, "right": False, "digest": None,
                                    "error": f"{r1.status}: {str(r1.value)[:150]}"})  # fmt: skip
+            if rep + 1 >= ledger.MIN_REPS and rep + 1 < reps and not only and ledger.enough(exp_id, arm):
+                log.event("stop", after_reps=rep + 1, why="comparison settled or nothing to compare with")
+                break
     finally:
         slot.unlink(missing_ok=True)
         if proxy:
