@@ -79,7 +79,7 @@ arm moves the current best by at least 10% (whole 95% interval at or below 0.90x
 query time (p95) or store size (``ledger.progress``); moving the tail counts as much as moving the median. The first
 round that falls short ends the loop (counted from R006). p50 is measured for this rule only and is not part of the
 keep decision. Each round proposes at most 2 arms; no full suite runs without a pilot that shows the decisive gain;
-no combination arm unless both parts were kept.
+no combination arm unless both parts were kept (exception approved by the user, 2026-12-15: X0042 compact store, index term ids plus chunk dedup, from the P-STORE pilot).
 
 **Goal** (user, 2026-12-15). The experiments look for a better use of databases (DuckDB, LanceDB, SQLite) with S3
 as the object backing store. Prefer DB-native configurations (the engine's own indexes, pruning, full-text search,
