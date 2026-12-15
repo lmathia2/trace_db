@@ -21,7 +21,7 @@ import threading
 from collections import OrderedDict, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 import pyarrow as pa
@@ -57,12 +57,12 @@ class Texts:
 
     On S3 the wanted ranges are fetched side by side, and neighbours with one request."""
 
-    def __init__(self, place: s3local.Place, keep: int = 250) -> None:
+    def __init__(self, place: s3local.Place, keep: int = 250, requests: int = S3_REQUESTS) -> None:
         self.place, self.keep = place, keep  # parsed footers take about 1.5 MB each
         self.files: OrderedDict[str, Any] = OrderedDict()
         self.firsts: dict[str, Any] = {}
         self.lock = threading.Lock()
-        self.requests = ThreadPoolExecutor(S3_REQUESTS) if place.s3 else None
+        self.requests = ThreadPoolExecutor(requests) if place.s3 else None
 
     def meta(self, path: str) -> Any:
         with self.lock:
@@ -152,6 +152,11 @@ def literals(pattern: str) -> list[str]:
 
 
 class IndexedConn(parquet_pool.PoolConn):
+    # settings of the text path, set by the suite from the spec: threads for look-ups and range requests in flight
+    POOL: ClassVar[int] = 16
+    REQUESTS: ClassVar[int] = S3_REQUESTS
+    LONG_MEMO_BYTES: ClassVar[int] = 0  # decoded long tables kept during one hits() call; 0 = off
+
     def __init__(self, root: Path | str, mode: Mode, threads: int, memory_gb: float, port: int | None = None,
                  cache: Path | None = None) -> None:  # fmt: skip
         import duckdb
@@ -187,9 +192,9 @@ class IndexedConn(parquet_pool.PoolConn):
         for b in cat["batches"]:
             self.base.append(self.base[-1] + len(b["shards"]))
         dirs = [f"{self.home['runs']}/{b['dir']}" for b in cat["batches"]]
-        self.place, self.texts = place, Texts(place)
+        self.place, self.texts = place, Texts(place, requests=self.REQUESTS)
         # on S3 the threads mostly wait for requests
-        self.pool = ThreadPoolExecutor(16 if place.s3 else threads)
+        self.pool = ThreadPoolExecutor(self.POOL if place.s3 else threads)
         # shard numbers count through all batches
         for view, name in (("runs", "runs"), ("traces", "by_source")):
             parts = " UNION ALL ".join(
@@ -324,14 +329,35 @@ class IndexedConn(parquet_pool.PoolConn):
         got = self.con.execute(f"SELECT shard, term, texts FROM rterms WHERE {where}", [w[::-1]]).fetchall()
         return [(s, t[::-1], n) for s, t, n in got]
 
+    def _long_table(self, shard: int) -> pa.Table:
+        """The long-word fingerprint table of a shard; kept for the rest of the ``hits`` call within the byte cap."""
+        memo = self.__dict__.get("_memo_long")
+        if memo is not None and shard in memo[0]:
+            return memo[0][shard]
+        with self.place.open(self.path("long", shard)) as fh:
+            t = pq.read_table(fh, use_threads=False)
+        if t.num_rows:
+            t = t.combine_chunks()
+        if memo is not None:
+            with memo[2]:
+                if memo[1][0] + t.nbytes <= self.LONG_MEMO_BYTES:
+                    memo[0][shard] = t
+                    memo[1][0] += t.nbytes
+        return t
+
+    def long_memo(self, on: bool) -> None:
+        """Start (or end) keeping long tables; ``hits`` calls this around one query."""
+        if on and self.LONG_MEMO_BYTES > 0:
+            self.__dict__["_memo_long"] = ({}, [0], threading.Lock())
+        else:
+            self.__dict__.pop("_memo_long", None)
+
     def _long(self, shard: int, word: tuple[str, bool, bool]) -> pa.Array:
         """Texts of the shard with a word of more than ``MAX_TERM`` letters that ``word`` may be part of."""
         w, before, after = word
-        with self.place.open(self.path("long", shard)) as fh:
-            t = pq.read_table(fh, use_threads=False)
+        t = self._long_table(shard)
         if not t.num_rows:
             return pa.array([], pa.int32())
-        t = t.combine_chunks()
         col = t.column("bits").chunk(0)
         _, offsets, data = col.buffers()
         at = np.frombuffer(offsets, np.int64)[col.offset : col.offset + len(col) + 1]
