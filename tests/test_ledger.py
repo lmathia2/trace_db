@@ -132,3 +132,22 @@ def test_class_slower_by_under_10ms_is_not_a_regression() -> None:
     assert v["classes"]["Q3_filter"]["verdict"] == "minor" and v["keep"], v["worse"]
     v = ledger.compare(rows(2.0, 0.04), rows(1.0, 0.08), card, card)  # Q3 doubles by 40 ms: a regression
     assert v["classes"]["Q3_filter"]["verdict"] == "worse" and not v["keep"]
+
+
+def test_instrument_versions_do_not_compare(root: Path) -> None:
+    a = ledger.start("old", "q", {"main": {"store_gb": 1.0, "index_gb": 1.0}}, exp_id="X0001", total=120)
+    _suite(a.arm("main"), 6.0, 100.0)
+    ledger.score(a)
+    meta = a.meta
+    meta.pop("instrument")
+    meta.pop("instrument_model")  # an experiment from before the field existed
+    a._write_meta(meta)
+    assert ledger.instrument_of(ledger.load("X0001").meta) == "s3-v4"
+    assert ledger.decide("X0001")["status"] == "KEEP"
+    b = ledger.start("new", "q", {"main": {"store_gb": 1.0, "index_gb": 1.0}}, exp_id="X0002", total=120)
+    assert b.meta["instrument"] == "s3-v5" and b.meta["instrument_model"]["total_mb_s"] > 0
+    _suite(b.arm("main"), 3.0, 50.0, seed=2)
+    ledger.score(b)
+    with pytest.raises(ledger.InstrumentMismatch):
+        ledger.decide("X0002")
+    assert ledger.best() == "X0001"

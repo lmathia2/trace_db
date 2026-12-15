@@ -281,6 +281,35 @@ known to have failed. Reported: recall@10, recall@20, MRR, and inside a run also
 - Whole-pool recall is a lower bound: a similar failure in an unlabelled run counts as a miss.
 - Inside a run, compare with chance: half of the labelled runs have 11 steps or fewer.
 
+## Simulated S3 (instrument `s3-v5`)
+
+Every experiment reads through a proxy of its own (`s3local.py`) that applies one explicit model; the parameters
+live in `s3local.MODEL` and are recorded in each experiment's `experiment.json` (`instrument`,
+`instrument_model`) and in every job event. Token buckets are "free at" times (deterministic, no randomness); the
+total and request-rate buckets are shared by the proxy's worker processes.
+
+| Parameter | Value | Basis |
+|---|---|---|
+| first byte per request | 30 ms | assumed (S3 first-byte latency is typically 10-50 ms) |
+| per connection | 90 MB/s | AWS S3 performance guidance: ~85-90 MB/s per single GET connection |
+| total | 2000 MB/s | what this machine sustains through the proxy (below); a 100 Gbit/s instance (~12.5 GB/s, ~10 GB/s usable) would be 10000 |
+| request rate | 5,500 GET/HEAD per s | AWS documented limit per partitioned prefix (all of a store is one prefix here) |
+
+Calibration (`python -m trace_db.bench.calibrate_s3`, 8 MB ranged GETs, 16-core machine under other load):
+the old single-process proxy (s3-v4) topped out at ~1.7-1.8 GB/s (3 GB/s at best, unloaded). Straight to the
+SeaweedFS server the machine sustains ~4.1-4.9 GB/s; through the new multi-process proxy ~2.5 GB/s at 64
+connections. The modelled 10 GB/s of a 100 Gbit/s instance is therefore not reachable on this machine, and the
+model's total is set at what is: reads of 15-39 GB cost at least 8-20 s here. A single connection gets ~60 MB/s
+with 8 MB requests (90 MB/s plus 30 ms per request). Uploads (PUT) are counted but not limited.
+
+Experiments are comparable only within one instrument: `ledger.decide` raises `InstrumentMismatch` against a best
+of another instrument, and no `vs_parent` is computed across them. Experiments without the field count as `s3-v4`.
+
+Each counted query also appends one line to `arms/<arm>/requests.jsonl.zst` (zstd frames): `{qid, rep, req:
+[[start_ms, end_ms, bytes_out, file_kind], ...]}`, no keys, paths or content. About 6 bytes per request compressed;
+a suite of 587 queries x 5 repetitions (~700 requests each) is roughly 12 MB. Another bandwidth model can re-time a
+suite from these logs without running it.
+
 ## Reference results
 
 Reference numbers are not kept in this file, because hand-copied numbers drift (they did). The

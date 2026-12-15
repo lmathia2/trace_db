@@ -93,7 +93,7 @@ def _job(a: dict[str, Any]) -> int:
         retries = 0
         while True:  # a transient S3 failure is retried (twice), not counted
             t, d, err = once()
-            n = s3local.counts(port=port)
+            n = s3local.counts(port=port, log=True)
             if err is None or not ledger.transient({"error": err}) or retries == 2:
                 break
             retries += 1
@@ -115,6 +115,7 @@ def _job(a: dict[str, Any]) -> int:
             row["phases"] = {k: round(v / GB, 2) for k, v in sample["phases"].items()}
             row["phase_s"] = {k: round(v, 2) for k, v in sample["seconds"].items()}
         arm.query(row)
+        arm.requests(q["qid"], a["rep"], n.get("log", []))
     conn.close()
     return len(a["queries"])
 
@@ -229,14 +230,15 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
                 log.event("job", rep=rep, chunk=i, first=chunk[0]["qid"], status=r.status,
                           peak_gb=round(r.peak / GB, 2), reserved_gb=round(est / GB, 1),
                           load=round(os.getloadavg()[0], 1), port=port,
-                          exclusive=ports.holds(port, exp_id))  # fmt: skip
+                          instrument=s3local.INSTRUMENT, exclusive=ports.holds(port, exp_id))  # fmt: skip
                 if r.status == "ok":
                     continue
                 have = {x["qid"] for x in ledger.dedupe(log.rows()) if x.get("rep") == rep and not ledger.transient(x)}
                 for q in (q for q in chunk if q["qid"] not in have):
                     r1 = _guarded(guarded.Job(q["qid"], a | {"queries": [q]}, int(13 * GB)), limits)
                     log.event("job", rep=rep, qid=q["qid"], status=r1.status, peak_gb=round(r1.peak / GB, 2),
-                              port=port, exclusive=ports.holds(port, exp_id))  # fmt: skip
+                              port=port, instrument=s3local.INSTRUMENT,
+                              exclusive=ports.holds(port, exp_id))  # fmt: skip
                     if r1.status != "ok":
                         log.query({"qid": q["qid"], "class": q["class"], "variant": q["params"].get("variant"),
                                    "rep": rep, "s": None, "right": False, "digest": None,

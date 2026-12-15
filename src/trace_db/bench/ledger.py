@@ -36,7 +36,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from trace_db.bench import paths
+from trace_db.bench import paths, s3local
 
 ROOT = paths.RUNS / "experiments"
 SLOW_S = 5.0  # "querying should be in seconds": a query over this counts as slow
@@ -144,6 +144,16 @@ class Arm:
     def rows(self) -> list[dict[str, Any]]:
         return _jsonl(self.dir / "queries.jsonl")
 
+    def requests(self, qid: str, rep: int, log: list[list[Any]]) -> None:
+        """The counted run of a query as the proxy saw it: one line per query, ``req`` = [start ms, end ms, bytes out,
+        file kind] per request (no keys, paths or content). Zstandard frames are appended, so the file stays one valid
+        stream. Enough to re-time the run under another bandwidth model without running it again."""
+        import zstandard
+
+        line = json.dumps({"qid": qid, "rep": rep, "req": log}, separators=(",", ":")).encode() + b"\n"
+        with (self.dir / "requests.jsonl.zst").open("ab") as f:
+            f.write(zstandard.ZstdCompressor(level=6).compress(line))
+
 
 class Experiment:
     def __init__(self, dir: Path) -> None:
@@ -231,6 +241,8 @@ def start(
             "total": total,
             "status": "running",
             "started": _now(),
+            "instrument": s3local.INSTRUMENT,
+            "instrument_model": s3local.MODEL,
         }
     )
     patch = _sh("git", "diff", "HEAD")
@@ -253,6 +265,22 @@ def start(
     }
     (d / "setup.json").write_text(json.dumps(setup, indent=1, default=str))
     return exp
+
+
+LEGACY_INSTRUMENT = "s3-v4"  # experiments from before the field existed: one proxy, 30 ms, ~3 GB/s accidental cap
+
+
+class InstrumentMismatch(ValueError):
+    """Two experiments were measured on different simulated S3 models: their times and verdicts do not compare."""
+
+
+def instrument_of(meta_or_card: dict[str, Any]) -> str:
+    return str(meta_or_card.get("instrument") or LEGACY_INSTRUMENT)
+
+
+def same_instrument(a: Experiment, b: Experiment) -> None:
+    if instrument_of(a.meta) != instrument_of(b.meta):
+        raise InstrumentMismatch(f"{a.id} was measured on {instrument_of(a.meta)}, {b.id} on {instrument_of(b.meta)}")
 
 
 def load(eid: str) -> Experiment:
@@ -602,7 +630,8 @@ def _events(arm: Arm) -> list[dict[str, Any]]:
 
 def score(exp: Experiment) -> dict[str, Any]:
     m = exp.meta
-    card: dict[str, Any] = {"id": exp.id, "scored": _now(), "version": 4, "slow_s": SLOW_S, "arms": {}}
+    card: dict[str, Any] = {"id": exp.id, "scored": _now(), "version": 4, "slow_s": SLOW_S, "arms": {},
+                            "instrument": instrument_of(m)}  # fmt: skip
     if m.get("counts_from"):
         card["counts_from"] = m["counts_from"]
     for a in exp.scored_arms():
@@ -616,7 +645,7 @@ def score(exp: Experiment) -> dict[str, Any]:
     if parent and (ROOT / parent / "experiment.json").exists():
         p = load(parent)
         pc = json.loads((p.dir / "scorecard.json").read_text()) if (p.dir / "scorecard.json").exists() else None
-        if pc and p.arms():
+        if pc and p.arms() and instrument_of(p.meta) == instrument_of(m):  # no verdict across instruments
             prow, pcard = effective_rows(p, p.primary()), next(iter(pc["arms"].values()))
             card["vs_parent"] = {a: compare(prow, effective_rows(exp, a), pcard, card["arms"][a])
                                  for a in exp.scored_arms()}  # fmt: skip
@@ -827,6 +856,7 @@ def decide(eid: str) -> dict[str, Any]:
     else:
         b = load(cur)
         bc = next(iter(json.loads((b.dir / "scorecard.json").read_text())["arms"].values()))
+        same_instrument(b, exp)
         v = compare(effective_rows(b, b.primary()), effective_rows(exp, exp.primary()), bc, c)
         status, why = ("KEEP" if v["keep"] else "DISCARD"), _why(v)
         (exp.dir / "vs_best.json").write_text(json.dumps({"best": cur} | v, indent=1))
@@ -898,6 +928,8 @@ def enough(eid: str, arm: str = "main") -> bool:
     rows = effective_rows(exp, arm)
     c = _arm_card(rows, [], counts_valid(exp, arm)) | {
         k: exp.meta.get("arms", {}).get(arm, {}).get(k) for k in ("store_gb", "index_gb")}  # fmt: skip
+    if instrument_of(b.meta) != instrument_of(exp.meta):
+        return True  # nothing to compare with: keep measuring
     v = compare(effective_rows(b, b.primary()), rows, bc, c)
     return bool(v["keep"] or v["worse"])
 
