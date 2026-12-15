@@ -279,8 +279,14 @@ def _med(xs: list[float]) -> float | None:
     return xs[m] if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2
 
 
-TRANSIENT = ("Timeout was reached", "retry quota", "Connection reset", "Connection refused", "HTTP 50",
-             "Out of Memory Error")  # DuckDB hits its own limit nondeterministically; a failed rerun still fails
+TRANSIENT = (
+    "Timeout was reached",
+    "retry quota",
+    "Connection reset",
+    "Connection refused",
+    "HTTP 50",
+    "Out of Memory Error",
+)  # DuckDB hits its own limit nondeterministically; a failed rerun still fails
 
 
 def transient(r: dict[str, Any]) -> bool:

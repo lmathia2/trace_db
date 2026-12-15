@@ -128,6 +128,171 @@ def nexts() -> list[dict[str, Any]]:
     return out
 
 
+BASELINE = "X0001"  # the indexed-store baseline every configuration is ranked against
+OBJECTIVES = ("total_s", "store_gb", "peak_gb")  # Pareto front: time per pass, space, memory (all lower is better)
+TIES = {"total_s": 0.05, "store_gb": 0.01, "peak_gb": 0.10}  # within the keep rule's tolerances counts as a tie
+
+
+def _beats(o: dict[str, Any], r: dict[str, Any]) -> bool:
+    """``o`` is no worse than ``r`` on every objective (ties within TIES) and clearly better on one."""
+    return all(o[k] <= r[k] * (1 + TIES[k]) for k in OBJECTIVES) and any(
+        o[k] < r[k] * (1 - TIES[k]) for k in OBJECTIVES
+    )
+
+
+def _medians(eid: str) -> dict[str, tuple[str, float]]:
+    """Per query: its class and its median time over repetitions (the scorecard's own rows)."""
+    exp = ledger.load(eid)
+    by: dict[str, list[float]] = {}
+    cls: dict[str, str] = {}
+    for r in ledger.effective_rows(exp, exp.primary()):
+        if r.get("s") is not None:
+            by.setdefault(r["qid"], []).append(r["s"])
+            cls[r["qid"]] = r["class"]
+    return {q: (cls[q], ledger._med(xs) or 0.0) for q, xs in by.items()}
+
+
+def leaders() -> dict[str, list[dict[str, Any]]]:
+    """The 3 best configurations and the Pareto front, among experiments that pass the gates.
+
+    Top 3: among configurations the keep rule accepted (KEEP), ranked by the geometric-mean time ratio vs the
+    baseline (paired per query) times the store ratio to the power SPACE_TIME, the keep rule's exchange rate.
+    Pareto: every passing run, kept or not, that no other run beats on time per pass, store and peak memory
+    together (differences within TIES count as ties). Point estimates; intervals are in the scorecards."""
+    import math
+
+    if not (ledger.ROOT / BASELINE / "scorecard.json").exists():
+        return {"top": [], "pareto": [], "all": []}
+    base = _medians(BASELINE)
+    bcard = next(iter(json.loads((ledger.ROOT / BASELINE / "scorecard.json").read_text())["arms"].values()))
+    decided = {d["id"]: d for d in ledger._jsonl(ledger.ROOT / "decisions.jsonl")}
+    rows = []
+    for d in sorted(ledger.ROOT.iterdir()):
+        if not (d / "scorecard.json").exists():
+            continue
+        c = next(iter(json.loads((d / "scorecard.json").read_text())["arms"].values()))
+        if not ledger.passes(c):
+            continue
+        m = json.loads((d / "experiment.json").read_text())
+        med = _medians(d.name)
+        qs = [q for q in med if q in base and med[q][1] > 0 and base[q][1] > 0]
+        if not qs:
+            continue
+
+        def gm(sel: list[str], med: dict[str, tuple[str, float]] = med) -> float:
+            return math.exp(sum(math.log(med[q][1] / base[q][1]) for q in sel) / len(sel)) if sel else 1.0
+
+        look = [q for q in qs if med[q][0] in ledger.LOOKUPS]
+        scan = [q for q in qs if med[q][0] not in ledger.LOOKUPS]
+        store = (c.get("store_gb") or 0) / (bcard.get("store_gb") or 1)
+        t = gm(qs)
+        rows.append({
+            "key": d.name, "id": d.name, "title": m["title"], "parent": m.get("parent") or "",
+            "decision": (decided.get(d.name) or {}).get("status", m.get("decision", "")),
+            "best": "yes" if ledger.best() == d.name else "",
+            "score": round(t * store**ledger.SPACE_TIME, 3), "time_all": round(t, 3), "speedup": round(1 / t, 1),
+            "time_lookup": round(gm(look), 3), "time_scan": round(gm(scan), 3), "store": round(store, 3),
+            "total_s": round(sum(med[q][1] for q in qs), 1), "over5": c.get("over5_median"),
+            "median_s": c.get("median_s"), "p95_s": c.get("p95_s"), "peak_gb": c.get("peak_gb"),
+            "store_gb": c.get("store_gb"), "index_gb": c.get("index_gb"),
+            "requests": c.get("requests_total"), "gb_read": c.get("gb_read_total"),
+        })  # fmt: skip
+    b = next((r for r in rows if r["id"] == BASELINE), None)
+    queue = {e["id"]: e for e in ledger.queue()}
+    for r in rows:
+        r["why"] = _why(r, b)
+        _explain(r, b, queue)
+    top = sorted((r for r in rows if r["decision"] == "KEEP" and r["id"] != BASELINE), key=lambda r: r["score"])[:3]
+    for i, r in enumerate(top, 1):
+        r["rank"] = i
+    front = [r for r in rows if not any(_beats(o, r) for o in rows if o is not r)]
+    names = {"total_s": "time", "store_gb": "store", "peak_gb": "peak memory"}
+    for r in front:
+        lows = [names[k] for k in OBJECTIVES if r[k] <= min(x[k] for x in rows) * (1 + TIES[k])]
+        r["pareto_why"] = (
+            "lowest (or tied) " + ", ".join(lows) if lows else "a trade-off no other run beats on all three"
+        ) + ("" if r["decision"] == "KEEP" else f" ({r['decision'] or 'not decided'})")
+    for r in rows:
+        r["on_front"] = "yes" if r in front else ""
+    return {"top": top, "pareto": sorted(front, key=lambda r: r["total_s"]), "all": rows}
+
+
+RATIOS = (("time_all", "All queries (time)"), ("time_scan", "Scan queries (time)"), ("time_lookup", "Look-ups (time)"),
+          ("p95_s", "p95 time"), ("requests", "S3 requests"), ("gb_read", "GB read"), ("peak_gb", "Peak memory"),
+          ("store_gb", "Store size"), ("index_gb", "Index size"))  # fmt: skip
+
+
+def _explain(r: dict[str, Any], b: dict[str, Any] | None, queue: dict[str, dict[str, Any]]) -> None:
+    """What the configuration is (its chain of changes from the baseline, its reader settings) and its ratios."""
+    chain: list[dict[str, Any]] = []
+    eid = r["id"]
+    while eid and len(chain) < 20:
+        p = ledger.ROOT / eid / "experiment.json"
+        m = json.loads(p.read_text()) if p.exists() else {}
+        chain.append({"id": eid, "adds": queue.get(eid, {}).get("adds") or m.get("title", ""),
+                      "decision": m.get("decision", "")})  # fmt: skip
+        eid = m.get("parent") or ""
+    r["lineage"] = json.dumps(chain[::-1])
+    m = json.loads((ledger.ROOT / r["id"] / "experiment.json").read_text())
+    arm: dict[str, Any] = next(iter(m.get("arms", {}).values()), {})
+    st = arm.get("settings") or {}
+    r["config"] = ", ".join([arm.get("reader", "")] + [k if v is True else f"{k} {v}" for k, v in st.items()])
+    e = queue.get(r["id"], {})
+    r["adds"] = e.get("adds", "")
+    r["adds_by"] = e.get("adds_by", "recorded") if r["adds"] else ""  # "inferred": written by the tracker LLM
+    r["decision_why"] = m.get("decision_why", "")
+    r["cfg_base"] = json.dumps(_cfg_diff(BASELINE, r["id"]))
+    r["cfg_parent"] = json.dumps(_cfg_diff(m.get("parent") or "", r["id"]))
+    r["notes_base"] = json.dumps(e.get("notes_base") or [])  # LLM-written by the tracker (EXPERIMENT_LOOP.md step 0)
+    r["notes_parent"] = json.dumps(e.get("notes_parent") or [])
+    card = json.loads((ledger.ROOT / r["id"] / "scorecard.json").read_text())
+    vp: dict[str, Any] = next(iter(card.get("vs_parent", {}).values()), {}) or {}
+    labels = dict(RATIOS) | {"over5": "Queries over 5 s (change)", "requests": "S3 requests", "gb_read": "GB read",
+                             "p95_time": "p95 time", "peak_gb": "Peak memory"}  # fmt: skip
+    r["vs_parent"] = json.dumps([{"k": k, "label": labels.get(k, k), **x} for k, x in vp.get("metrics", {}).items()])
+    ratios = []
+    for k, label in RATIOS:
+        x = r.get(k) if k.startswith("time_") else (r.get(k) / b[k] if b and r.get(k) and b.get(k) else None)
+        if x is not None:
+            ratios.append({"k": k, "label": label, "ratio": round(x, 3)})
+    r["ratios"] = json.dumps(ratios)
+
+
+def _arm(eid: str) -> dict[str, Any]:
+    p = ledger.ROOT / eid / "experiment.json"
+    m = json.loads(p.read_text()) if p.exists() else {}
+    a: dict[str, Any] = next(iter(m.get("arms", {}).values()), {})
+    return {"reader": a.get("reader"), "root": a.get("root"), **(a.get("settings") or {})}
+
+
+def _cfg_diff(old: str, new: str) -> list[dict[str, Any]]:
+    """Settings that differ between two experiments' suite specs (reader, store root and reader settings)."""
+    if not old or old == new:
+        return []
+    a, b = _arm(old), _arm(new)
+    return [{"k": k, "old": a.get(k), "new": b.get(k)} for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)]
+
+
+def _why(r: dict[str, Any], b: dict[str, Any] | None) -> str:
+    """Plain-language reason, against the baseline."""
+    if b is None or r["id"] == BASELINE:
+        return "the baseline (indexed store)"
+    bits = [
+        f"{1 / r['time_all']:.1f}x faster overall (scan {1 / r['time_scan']:.1f}x, look-up {1 / r['time_lookup']:.1f}x)"
+    ]
+    if r["store"] < 0.99:
+        bits.append(f"{1 - r['store']:.0%} smaller store")
+    if r["over5"] is not None and b["over5"] is not None and r["over5"] < b["over5"]:
+        bits.append(f"{b['over5']:.0f} -> {r['over5']:.0f} queries over 5 s")
+    if r["p95_s"] and b["p95_s"]:
+        bits.append(f"p95 {b['p95_s']:.2f} -> {r['p95_s']:.2f} s")
+    if r["requests"] and b["requests"]:
+        bits.append(f"{r['requests'] / b['requests']:.2f}x the S3 requests")
+    if r["peak_gb"] and b["peak_gb"] and r["peak_gb"] < b["peak_gb"]:
+        bits.append(f"peak {b['peak_gb']:.1f} -> {r['peak_gb']:.1f} GB")
+    return "; ".join(bits)
+
+
 def write(path: Path | None = None) -> Path:
     path = path or ledger.ROOT / "dashboard.json"
     at = datetime.now(UTC).isoformat(timespec="seconds")
@@ -140,4 +305,9 @@ def write(path: Path | None = None) -> Path:
     (path.parent / "decisions.json").write_text(json.dumps(loop, indent=1))
     front = [{"class": c, **v} for c, v in sorted(ledger.pareto().items())]
     (path.parent / "pareto.json").write_text(json.dumps({"generated": at, "rows": front}, indent=1))
+    lead = leaders()
+    rows_l = [{**r, "key": f"top/{r['id']}", "list": "top"} for r in lead["top"]] + [
+        {**r, "key": f"pareto/{r['id']}", "list": "pareto"} for r in lead["pareto"]] + [
+        {**r, "key": f"all/{r['id']}", "list": "all"} for r in lead["all"]]  # fmt: skip
+    (path.parent / "leaders.json").write_text(json.dumps({"generated": at, "rows": rows_l}, indent=1))
     return path
