@@ -330,9 +330,11 @@ TIMING = "s_first"  # the timed run: each query's first run in its process (user
 
 def secs(r: dict[str, Any]) -> float | None:
     """The timed seconds of a row (``TIMING``), or None for a failed query. The first query of each fresh process
-    also pays the process's start (opening the store, loading hint tables): that cost is reported once as
-    ``startup_s`` and the query is timed on its repeat run, the same rule for every experiment."""
-    v = r.get("s") if r.get("process_first") else r.get(TIMING)
+    also pays the process's start (opening the store), and the first query of each class in a process pays that
+    class's warm-up (hint tables loaded on first use): a long-running service pays both once (user, 2026-12-15), so
+    those queries are timed on their repeat run, the same rule for every experiment; the start is reported once as
+    ``startup_s``."""
+    v = r.get("s") if r.get("process_first") or r.get("class_first") else r.get(TIMING)
     return None if v is None or r.get("error") else float(v)
 
 
@@ -385,36 +387,54 @@ def counts_valid(exp: Experiment, arm: str) -> bool:
     return not any(e.get("kind") == "job" and e.get("exclusive") is False for e in events)
 
 
-def process_firsts(exp: Experiment, arm: str) -> set[tuple[str, int]]:
-    """(qid, rep) of every query that ran first in its process, from the job events: their ``first`` query, or for
-    older events the query at the chunk's offset in suite order (and every query of a chunk retried one per
-    process)."""
+def mark_firsts(exp: Experiment, arm: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Mark each row that ran first in its process (``process_first``) or first of its query class in its process
+    (``class_first``). A long-running service pays per-process start and per-class warm-up (hint tables loaded on
+    first use) once, so those rows are timed on their repeat run (``secs``). Processes are recovered from the job
+    events: a new process starts at its ``first`` query (or, for older events, the query at the chunk's offset in
+    suite order); a chunk retried one query per process makes every one of its queries a process of its own."""
     from trace_db.bench import suite  # suite imports this module
 
     order: list[str] | None = None
-    out: set[tuple[str, int]] = set()
+    starts: set[tuple[str, int]] = set()
+    single: set[tuple[str, int]] = set()
     for e in _events(exp.arm(arm)):
         if e.get("kind") != "job":
             continue
         rep = e.get("rep", 0)
         if e.get("first"):
-            out.add((e["first"], rep))
+            starts.add((e["first"], rep))
         elif e.get("chunk") is not None:
             order = order or [q["qid"] for q in suite.queries()]
             c = int(e["chunk"])
             if e.get("status") == "ok":
-                out.add((order[c], rep))
+                starts.add((order[c], rep))
             else:  # retried one query per process
-                out.update((q, rep) for q in order[c : c + suite.CHUNK])
+                single.update((q, rep) for q in order[c : c + suite.CHUNK])
+    seen: dict[int, set[str]] = {}  # per repetition: classes already run in the current process
+    out = []
+    for r in rows:  # file order is run order within a repetition
+        rep, key = r.get("rep", 0), (r["qid"], r.get("rep", 0))
+        new = key in starts or key in single or rep not in seen
+        if new:
+            seen[rep] = set()
+        mark: dict[str, Any] = {}
+        if new:
+            mark["process_first"] = True
+        if r["class"] not in seen[rep]:
+            mark["class_first"] = True
+            seen[rep].add(r["class"])
+        if key in single:
+            seen.pop(rep, None)
+        out.append(r | mark)
     return out
 
 
 def effective_rows(exp: Experiment, arm: str) -> list[dict[str, Any]]:
     """The arm's query rows with the counts that count: from the experiment's counts arm if it has one (median per
     query over its repetitions, requests and bytes do not depend on timing), and None when they are not valid.
-    Rows that ran first in their process are marked ``process_first``."""
-    firsts = process_firsts(exp, arm)
-    rows = [r | {"process_first": True} if (r["qid"], r.get("rep", 0)) in firsts else r for r in exp.arm(arm).rows()]
+    Rows that ran first in their process, or first of their class in it, are marked (``mark_firsts``)."""
+    rows = mark_firsts(exp, arm, exp.arm(arm).rows())
     src = exp.meta.get("counts_from")
     if not src and counts_valid(exp, arm):
         return rows

@@ -123,9 +123,10 @@ s3-v4 (runs/experiments/replay_first_run.json): X0009, X0011 and X0018 become DI
 (look-up CPU cut) load hint tables at start: ~19-24 s per process against ~0.25 s before.
 
 **Deployment target** (user, 2026-12-15): a long-running query service, so process start-up and one-off
-per-process warm-up (hint tables loaded on the first query of a class) do not count. On s3-v5 such warm-up still
-lands on the first query of a class in each process (X0028: Q5-000, Q11-000, Q14-000 at ~23 s); instrument s3-v6
-runs an untimed warm-up in every process before the timed queries.
+per-class warm-up (hint tables loaded on the first query of a class) do not count. Scoring sets them aside for every
+experiment, from stored rows: the first query of each class in each process is timed on its repeat run
+(``ledger.mark_firsts``). Instrument s3-v6 (an untimed warm-up query set per process) was tried and abandoned as the
+default: its text-search warm-ups cost minutes per process on the baseline store. It stays opt-in.
 
 **Small class slowdowns.** A query class counts as regressed only if its interval is more than 5% worse *and* its
 median slows by at least 10 ms (`CLASS_MIN_S`; set by the user on 2026-12-15). Smaller slowdowns are shown as

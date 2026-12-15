@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from trace_db.bench import dashboard, ledger
+from trace_db.bench import dashboard, ledger, s3local
 
 
 @pytest.fixture
@@ -155,7 +155,7 @@ def test_instrument_versions_do_not_compare(root: Path) -> None:
     assert ledger.instrument_of(ledger.load("X0001").meta) == "s3-v4"
     assert ledger.decide("X0001")["status"] == "KEEP"
     b = ledger.start("new", "q", {"main": {"store_gb": 1.0, "index_gb": 1.0}}, exp_id="X0002", total=120)
-    assert b.meta["instrument"] == "s3-v6" and b.meta["instrument_model"]["total_mb_s"] > 0
+    assert b.meta["instrument"] == s3local.INSTRUMENT and b.meta["instrument_model"]["total_mb_s"] > 0
     _suite(b.arm("main"), 3.0, 50.0, seed=2)
     ledger.score(b)
     with pytest.raises(ledger.InstrumentMismatch):
@@ -170,3 +170,21 @@ def test_decided_against_is_the_first_decision(tmp_path: Path, monkeypatch: pyte
         '{"id": "X9", "status": "KEEP", "best_before": "X8"}\n{"id": "X9", "status": "KEEP", "best_before": "X9"}\n'
     )
     assert ledger.decided_against("X9") == "X8"
+
+
+def test_first_of_class_in_a_process_is_timed_on_its_repeat_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ledger, "ROOT", tmp_path)
+    exp = ledger.start("t", "q", {"main": {}}, exp_id="X0001")
+    arm = exp.arm("main")
+    for qid, cls in (("Q1-0", "Q1_trace_open"), ("Q1-1", "Q1_trace_open"), ("Q5-0", "Q5_retry_chain"),
+                     ("Q1-2", "Q1_trace_open"), ("Q5-1", "Q5_retry_chain")):  # fmt: skip
+        arm.query({"qid": qid, "class": cls, "rep": 0, "s": 0.1, "s_first": 20.0 if qid.endswith("0") else 0.1,
+                   "right": True, "error": None})  # fmt: skip
+    arm.event("job", rep=0, chunk=0, first="Q1-0", status="ok")
+    rows = ledger.effective_rows(exp, "main")
+    marks = {r["qid"]: (bool(r.get("process_first")), bool(r.get("class_first"))) for r in rows}
+    assert marks == {"Q1-0": (True, True), "Q1-1": (False, False), "Q5-0": (False, True), "Q1-2": (False, False),
+                     "Q5-1": (False, False)}  # fmt: skip
+    assert max(ledger.secs(r) or 0 for r in rows) == 0.1  # the 20 s warm-ups are not timed

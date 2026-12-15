@@ -376,8 +376,8 @@ def overview(root: Path) -> dict[str, list[dict[str, Any]]]:
     goal = [{"key": "time", "metric": "Per-query time vs baseline (geometric mean)", "baseline": 1.0,
              "best": _geo_ratio(base, best), "target": "lower"},
             g("over5_median", "Queries over 5 s (of 587)", "0"), g("p95_s", "p95 query time (s)", "under 5"),
-            g("lookup_median_s", "Look-up median (s)", "lower"), g("startup_s", "Process start (s)", "under 1"),
-            g("warmup_s", "Warm-up per process (s, untimed; s3-v6)", "n/a"),
+            g("lookup_median_s", "Look-up median (s)", "lower"),
+            g("startup_s", "Process start (s; not scored, paid once by a service)", "n/a"),
             g("store_gb", "Store (GB)", "lower"), g("peak_gb", "Peak memory (GB, of 32)", "under 32")]  # fmt: skip
     for r in goal:
         r |= {"best_id": best, "baseline_id": base, "instrument": cards[best]["instrument"]}
