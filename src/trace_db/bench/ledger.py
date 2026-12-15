@@ -316,6 +316,7 @@ TRANSIENT = (
     "Out of Memory Error",
     "TimeoutError",  # a socket read timing out against the simulated S3
     "RemoteDisconnected",  # the simulated S3 closing a connection without a response
+    "exit code -15",  # SIGTERM from outside the suite (the memory guard kills with SIGKILL, -9)
 )  # DuckDB hits its own limit nondeterministically; a failed rerun still fails
 
 
