@@ -112,6 +112,17 @@ the whole machine uses more than 11 of its 16 cores, and resumes it below 8, whi
 person using the machine their CPU. After a suite, compare its per-repetition times with the logged load; a repetition run under heavy load can be
 run again when the machine is quieter.
 
+## Storage
+
+Every queue entry lists the files it creates (`artifacts`: local paths or globs under the main checkout, and
+`s3://` keys or prefixes). After every decision the loop runs `python -m trace_db.bench.cleanup` (dry run) and
+`--apply`: it removes the artifacts of discarded, crashed and dropped experiments unless the experiment holds the
+best p95 of some query class, is the current best, or a queued entry depends on it; and pilot ledgers and raw pilot
+outputs once the experiment is decided. Source data, unlisted stores and the ledger folders are never removed. If a
+new kind of output is created, add it to the entry's `artifacts` when the entry is queued. Check `df` each
+iteration; SeaweedFS refuses writes when the disk is nearly full (compact it with
+`curl "http://127.0.0.1:9333/vol/vacuum?garbageThreshold=0.05"` after deleting from it).
+
 ## Tracker steps (Sonnet, low effort)
 
 Run from `/Users/mathiasl/src/trace_db-worktrees/leaderboard` with
