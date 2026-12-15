@@ -140,6 +140,8 @@ def launch(exp_id: str, title: str, question: str, spec: dict[str, Any], *, pare
                            command=[sys.executable, "-m", "trace_db.bench.suite", exp_id])  # fmt: skip
     ledger.set_status(exp_id, "running", started=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     run(exp_id, spec, reps=reps, port=port)
+    while parent and not (ledger.ROOT / parent / "scorecard.json").exists():  # decide only against a decided parent
+        time.sleep(60)
     card = ledger.score(exp)
     d = ledger.decide(exp_id)
     exp.finish(f"{d['status']}: {d['why']}")
