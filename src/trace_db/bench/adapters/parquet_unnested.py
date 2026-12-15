@@ -20,7 +20,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from trace_db.bench.adapters import pool_search
+from trace_db.bench import skip_zones
+from trace_db.bench.adapters import parquet_pool, pool_search
 from trace_db.bench.adapters.base import Mode
 from trace_db.bench.adapters.parquet_indexed import POSTING_SHARE, IndexedConn, ParquetIndexed, literals, needles
 from trace_db.bench.indexed_build import LONG, MAX_TERM, TEXT_COLS
@@ -51,6 +52,105 @@ class UnnestedConn(IndexedConn):
                  cache: Path | None = None) -> None:  # fmt: skip
         super().__init__(root, mode, threads, memory_gb, port, cache)
         self._open_extras()
+        self._open_skip()
+
+    def _open_skip(self) -> None:
+        """The tables of ``skip_zones`` (``zones`` in memory, ``callids`` as a view), if every batch has them."""
+        self.has_skip = False
+        dirs = []
+        for batch in self.batches:
+            raw, _ = self.place.get(f"{batch['dir']}/{skip_zones.MANIFEST}")
+            if raw is None:
+                return
+            dirs.append(f"{self.home['runs']}/{batch['dir']}")
+        self.con.execute("CREATE TABLE zones AS " + " UNION ALL ".join(
+            f"SELECT shard + {n} AS shard, * EXCLUDE (shard) FROM read_parquet('{d}/zones.parquet')"
+            for d, n in zip(dirs, self.base, strict=False)))  # fmt: skip
+        self.con.execute("CREATE VIEW callids AS " + " UNION ALL ".join(
+            f"SELECT id, shard + {n} AS shard FROM read_parquet('{d}/callids.parquet')"
+            for d, n in zip(dirs, self.base, strict=False)))  # fmt: skip
+        self.has_skip = True
+
+    # ------------------------------------------------------------------- pruned scans
+
+    def zone_shards(self, where: str, p: dict[str, Any]) -> list[int]:
+        """The shards with a zone row that satisfies ``where`` (SQL over ``zones``), in order."""
+        sql = f"SELECT DISTINCT shard FROM zones WHERE {where} ORDER BY 1"
+        return [int(r[0]) for r in self.con.execute(sql, {k: v for k, v in p.items() if f"${k}" in sql}).fetchall()]
+
+    def _over(self, sql: str, shards: list[int]) -> str:
+        """``sql`` over the steps of these shards alone."""
+        src = self.files("steps", shards) if shards else "(SELECT * FROM spans LIMIT 0)"
+        return re.sub(r"\bFROM spans\b", lambda _m: f"FROM {src}", sql)
+
+    def _query(self, sql: str, p: dict[str, Any]) -> list[tuple[Any, ...]]:
+        """Run ``sql`` with the parameters of ``p`` that it uses."""
+        return self.con.execute(sql, {k: v for k, v in p.items() if f"${k}" in sql}).fetchall()
+
+    def _skip_run(self, q: dict[str, Any]) -> Any:
+        """Q3, Q6 by tool, Q8 by call id, Q9 and Q17 from the summary tables; NotImplemented for any other query."""
+        c, p = q["class"], q["params"]
+        v = p.get("variant")
+        when = "($t0 IS NULL OR tmax >= make_timestamp_ns($t0)) AND ($t1 IS NULL OR tmin < make_timestamp_ns($t1))"
+        tools = self.has_tools
+        if c == "Q8_exact" and v == "tool_call_id":
+            ids = self._query("SELECT DISTINCT shard FROM callids WHERE id = $id", p)
+            return [list(r) for r in self._query(self._over(pool_search.SQL[v], sorted(r[0] for r in ids)), p)]
+        if c == "Q6_cohort" and v == "by_tool" and tools:
+            return self._query(
+                "SELECT gen_ai_tool_name, count(*), count(*) FILTER (WHERE status_code = 2) FROM tool_spans GROUP BY 1",
+                p,
+            )
+        if c == "Q3_filter":
+            by_source = " AND source = $source" if p["source"] is not None else ""
+            if p["op"] == "execute_tool" and p["model"] is None and tools:
+                return self._query(
+                    """SELECT trace_id, span_id FROM tool_spans
+                    WHERE ($t0 IS NULL OR start_time >= make_timestamp_ns($t0))
+                      AND ($t1 IS NULL OR start_time < make_timestamp_ns($t1))
+                      AND ($status IS NULL OR status_code = $status)
+                      AND ($tool IS NULL OR gen_ai_tool_name = $tool)"""
+                    + by_source,
+                    p,
+                )
+            shards = self.zone_shards(
+                f"""op = $op AND ($model IS NULL OR model = $model) AND ($status IS NULL OR status = $status)
+                AND ($tool IS NULL OR tool = $tool) AND ($source IS NULL OR source = $source) AND {when}""",
+                p,
+            )
+            return self._query(self._over(parquet_pool.SQL_POOL[c] + by_source, shards), p)
+        if c == "Q9_range" and v in ("tokens", "top_calls"):
+            lim = "imax >= $lo AND imin <= $hi" if v == "tokens" else "imax IS NOT NULL"
+            shards = self.zone_shards(f"op = 'chat' AND {when} AND {lim}", p)
+            return [list(r) for r in self._query(self._over(pool_search.SQL[v], shards), p)]
+        if c == "Q9_range" and v == "duration" and tools:
+            return [
+                list(r)
+                for r in self._query(
+                    """SELECT trace_id, span_id FROM tool_spans WHERE gen_ai_tool_name = $tool
+                     AND epoch_ns(end_time) - epoch_ns(start_time) >= $min_ns""",
+                    p,
+                )
+            ]
+        if c == "Q17_trend":
+            sql = pool_search.SQL["trend"]
+            if p["op"] == "execute_tool" and tools:
+                sql = sql.replace("FROM spans WHERE gen_ai_operation_name = $op AND", "FROM tool_spans WHERE")
+                assert "tool_spans" in sql
+            else:
+                sql = self._over(sql, self.zone_shards(f"op = $op AND {when}", p))
+            return [list(r) for r in self._query(sql, p)]
+        return NotImplemented
+
+    def run(self, q: dict[str, Any]) -> Any:
+        if self.has_skip and not self.no_skip:
+            got = self._skip_run(q)
+            if got is not NotImplemented:
+                self.answer = None
+                return got
+        return super().run(q)
+
+    no_skip = False  # for comparisons: the same connection without the summary tables
 
     def _open_extras(self) -> None:
         """The additive files of ``unnested_extras``, if a batch lists them in ``extras.json``: shard term lists, and
