@@ -262,10 +262,30 @@ class UnnestedConn(IndexedConn):
         )
         bare = bare.replace("md5(record)", "NULL")
         assert bare != sql and not re.search(r"\brecord\b", bare), "the window query changed"
-        window = self.one_run(bare, p)
-        ids = {"trace_id": p["trace_id"], "ids": [r[0] for r in window]}
-        md5 = dict(self.one_run(pool_search.SQL["hashes"], ids)) if window else {}
+        self.memo = {}  # both queries read the run's steps once
+        try:
+            window = self.one_run(bare, p)
+            ids = {"trace_id": p["trace_id"], "ids": [r[0] for r in window]}
+            md5 = dict(self.one_run(pool_search.SQL["hashes"], ids)) if window else {}
+        finally:
+            self.memo = None
         return [[sid, role, md5.get(sid)] for sid, role, _ in window]
+
+    memo: dict[Any, Any] | None = None
+
+    def _where(self, trace_id: str) -> list[tuple[int, int]]:
+        if self.memo is None:
+            return super()._where(trace_id)
+        if ("where", trace_id) not in self.memo:
+            self.memo["where", trace_id] = super()._where(trace_id)
+        return self.memo["where", trace_id]  # type: ignore[no-any-return]
+
+    def _run_steps(self, shard: int, run: int) -> pa.Table:
+        if self.memo is None:
+            return super()._run_steps(shard, run)
+        if ("steps", shard, run) not in self.memo:
+            self.memo["steps", shard, run] = super()._run_steps(shard, run)
+        return self.memo["steps", shard, run]
 
     def hits(self, name: str, phrase: str | None, *, regex: str | None = None, ignore_case: bool = False,
              shards: list[int] | None = None) -> None:  # fmt: skip

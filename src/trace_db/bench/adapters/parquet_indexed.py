@@ -253,7 +253,7 @@ class IndexedConn(parquet_pool.PoolConn):
         return self.run_rel(sql, p).fetchall()  # type: ignore[no-any-return]
 
     def run_rel(self, sql: str, p: dict[str, Any]) -> Any:
-        where = self.con.execute("SELECT shard, run FROM runs WHERE trace_id = $1", [p["trace_id"]]).fetchall()
+        where = self._where(p["trace_id"])
         used = [c for c in TEXT_COLS if re.search(rf"\b{c}\b", sql)]
         if "SELECT *" in sql and "FROM spans WHERE trace_id = $trace_id ORDER" in sql:
             used = list(TEXT_COLS)
@@ -281,6 +281,10 @@ class IndexedConn(parquet_pool.PoolConn):
         body = f"(SELECT r.* EXCLUDE (shard), {cols} FROM run_rows r {joins})"
         sql = re.sub(r"\bFROM spans\b", f"FROM {body} AS spans", sql)
         return self.con.sql(sql, params={k: v for k, v in p.items() if f"${k}" in sql})
+
+    def _where(self, trace_id: str) -> list[tuple[int, int]]:
+        """(shard, run number) of every piece of the run."""
+        return self.con.execute("SELECT shard, run FROM runs WHERE trace_id = $1", [trace_id]).fetchall()
 
     def _run_steps(self, shard: int, run: int) -> pa.Table:
         sql = f"SELECT *, {shard}::INTEGER AS shard FROM {self.files('steps', [shard])} WHERE run = {run}"
