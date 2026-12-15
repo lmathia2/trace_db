@@ -17,7 +17,7 @@ import duckdb
 
 from tests.test_indexed import _whole
 from tests.test_workload_search import FIXED, _write_pool
-from trace_db.bench import errtext, tool_edges, unnested_build, unnested_extras
+from trace_db.bench import errtext, runloc, tool_edges, unnested_build, unnested_extras
 from trace_db.bench import workload_pool as wp
 from trace_db.bench import workload_search as ws
 from trace_db.bench.adapters import parquet_pool as pp
@@ -156,3 +156,51 @@ def test_error_text_table_keeps_q4_answers(world: dict[str, Any]) -> None:
     assert before == after == [q["expected"]["digest"] for q in q4]
     with pytest.raises(RuntimeError):  # new keys only
         errtext.upload(out, str(plain))
+
+
+def test_runloc_names_shard_run_and_hints_in_one_row(world: dict[str, Any]) -> None:
+    home, tmp, qs = world["home"], world["tmp"], world["queries"]
+    unnested_extras.build(home, tmp / "extras", max_gb=2, workers=2, min_free_gb=0)
+    man = runloc.build(home, tmp / "loc", extras=tmp / "extras", max_gb=2, min_free_gb=0)["batches"]["batches/00000"]
+    f = tmp / "loc/batches/00000/runloc.parquet"
+    n = duckdb.execute(f"SELECT count(*) FROM '{home}/batches/00000/runs.parquet'").fetchone()
+    assert (
+        n is not None
+        and man["files"]["runloc.parquet"]["rows"] == n[0]
+        and man["files"]["runloc.parquet"]["hinted"] > 0
+    )
+    # the same (shard, run) as the runs table, sorted by trace id, with the hint of rungroups
+    got = duckdb.execute(f"SELECT trace_id, shard, run FROM '{f}'").fetchall()
+    want = duckdb.execute(
+        f"SELECT trace_id, shard, run FROM '{home}/batches/00000/runs.parquet' ORDER BY 1, 2, 3"
+    ).fetchall()
+    assert got == want
+    same = duckdb.execute(f"""SELECT count(*) FROM '{f}' l JOIN '{tmp}/extras/batches/00000/rungroups.parquet' g
+        ON g.key = (l.shard::BIGINT << 32) | l.run WHERE l.rec = g.rec AND l.strs = g.strs""").fetchone()
+    assert same is not None and same[0] == man["files"]["runloc.parquet"]["hinted"]
+    # a reader with the file answers as before, and fetches records and strings from the look-up alone
+    mixed = tmp / "mixed_loc"
+    shutil.copytree(home, mixed, copy_function=os.link)
+    tool_edges.build(home, tmp / "edges2", max_gb=2, threads=2, min_free_gb=0)
+    tool_edges.upload(tmp / "edges2", str(mixed))
+    runloc.upload(tmp / "loc", str(mixed))
+    with pytest.raises(RuntimeError):
+        runloc.upload(tmp / "loc", str(mixed))  # never replaces
+    conn = UnnestedConn(mixed, "warm", 2, 1.0)
+    assert conn.has_runloc and conn.has_hints and not any(conn.hint_files)
+    reads: list[str] = []
+    real = conn.texts.read
+
+    def spy(path: str, groups: list[int]) -> Any:
+        reads.append(Path(path).name)
+        return real(path, groups)
+
+    conn.texts.read = spy  # type: ignore[method-assign]
+    used = []
+    real_hinted = conn._hinted
+    conn._hinted = lambda s, i: used.append(real_hinted(s, i)) or used[-1]  # type: ignore[method-assign]
+    for q in qs:
+        assert digest(wp.normalize(q["class"], conn.run(q))) == q["expected"]["digest"]
+    assert "rungroups.parquet" not in reads and "records.parquet" in reads and "strings.parquet" in reads
+    assert used and all(x is not None for x in used)
+    conn.close()

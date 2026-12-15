@@ -20,7 +20,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from trace_db.bench import skip_zones
+from trace_db.bench import runloc, skip_zones
 from trace_db.bench.adapters import parquet_pool, pool_search
 from trace_db.bench.adapters.base import Mode
 from trace_db.bench.adapters.parquet_indexed import POSTING_SHARE, IndexedConn, ParquetIndexed, literals, needles
@@ -163,10 +163,29 @@ class UnnestedConn(IndexedConn):
             self.has_terms[b] = "terms" in files
             if "rungroups.parquet" in files:
                 self.hint_files[b] = f"{self.dirs[b]}/rungroups.parquet"
-        self.has_hints = all(self.hint_files)
+        self._open_runloc()
+        self.has_hints = all(self.hint_files) or self.has_runloc
         self.hint_stats: dict[str, tuple[list[int], list[int]]] = {}
         self.hint_pool = ThreadPoolExecutor(8) if self.has_hints else None
         self.read_pool = ThreadPoolExecutor(8) if self.has_hints else None
+
+    use_runloc = True  # for comparisons: the same connection with the look-up and hints of two files
+
+    def _open_runloc(self) -> None:
+        """The run look-up with hints (``runloc``), if every batch has it: one row names a run's shard, run number and
+        the row groups of its records and strings, so none of them waits for another."""
+        self.has_runloc = False
+        self.locs: dict[tuple[int, int], tuple[list[int], list[int]] | None] = {}
+        dirs = []
+        for batch in self.batches:
+            raw, _ = self.place.get(f"{batch['dir']}/{runloc.MANIFEST}")
+            if raw is None:
+                return
+            dirs.append(f"{self.home['runs']}/{batch['dir']}")
+        self.con.execute("CREATE VIEW runloc AS " + " UNION ALL ".join(
+            f"SELECT trace_id, shard + {n} AS shard, run, rec, strs FROM read_parquet('{d}/runloc.parquet')"
+            for d, n in zip(dirs, self.base, strict=False)))  # fmt: skip
+        self.has_runloc = True
 
     def close(self) -> None:
         for p in (self.hint_pool, self.read_pool):
@@ -430,9 +449,17 @@ class UnnestedConn(IndexedConn):
 
     def _prefetch(self, shard: int, run: int) -> tuple[pa.Table, pa.Table] | None:
         """(records, strings) of the row groups the run's steps name, both read at once; None if there is no hint."""
+        assert self.read_pool is not None
+        if self.has_runloc and self.use_runloc:
+            loc = self.locs.get((shard, run))
+            if loc is None:
+                return None
+            more = self.read_pool.submit(self.texts.read, self.path("strings", shard), loc[1])
+            return self.texts.read(self.path("records", shard), loc[0]), more.result()
         b = bisect.bisect_right(self.base, shard) - 1
         path = self.hint_files[b]
-        assert path is not None and self.read_pool is not None
+        if path is None:
+            return None
         k = ((shard - self.base[b]) << 32) | run
         if path not in self.hint_stats:
             md = self.texts.meta(path)
@@ -494,11 +521,22 @@ class UnnestedConn(IndexedConn):
 
     memo: dict[Any, Any] | None = None
 
+    def _locate(self, trace_id: str) -> list[tuple[int, int]]:
+        """(shard, run number) of every piece of the run, and what to fetch for it (kept in ``locs``)."""
+        if not (self.has_runloc and self.use_runloc and self._pre is not None):
+            return super()._where(trace_id)
+        rows = self.con.execute("SELECT shard, run, rec, strs FROM runloc WHERE trace_id = $1", [trace_id]).fetchall()
+        if len(self.locs) > 100_000:
+            self.locs.clear()
+        for shard, run, rec, strs in rows:
+            self.locs[shard, run] = None if rec is None else (rec, strs or [])
+        return [(shard, run) for shard, run, _, _ in rows]
+
     def _where(self, trace_id: str) -> list[tuple[int, int]]:
         if self.memo is None:
-            return super()._where(trace_id)
+            return self._locate(trace_id)
         if ("where", trace_id) not in self.memo:
-            self.memo["where", trace_id] = super()._where(trace_id)
+            self.memo["where", trace_id] = self._locate(trace_id)
         return self.memo["where", trace_id]  # type: ignore[no-any-return]
 
     def _run_steps(self, shard: int, run: int) -> pa.Table:
