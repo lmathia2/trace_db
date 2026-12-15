@@ -420,11 +420,23 @@ class Place:
             return sum(ex.map(one, files))
 
 
-def proxy(port: int, delay_ms: float, mbps: float = 0) -> None:
+def proxy(port: int, delay_ms: float, mbps: float = 0, owner: str | None = None) -> None:
     """One more delaying, counting proxy in front of the running server, on ``port`` (counts on ``port + 1``).
 
-    Each benchmark job gets its own, so jobs that run at the same time do not mix their counts."""
-    asyncio.run(Proxy(PORT, delay_ms, mbps).serve(port))
+    Each benchmark job gets its own, so jobs that run at the same time do not mix their counts. With ``owner`` the
+    port is claimed in the machine-wide registry (``ports``) for as long as the proxy runs; a port someone else holds
+    is refused."""
+    if owner is None:
+        asyncio.run(Proxy(PORT, delay_ms, mbps).serve(port))
+        return
+    from trace_db.bench import ports
+
+    if not ports.claim(port, owner):
+        raise SystemExit(f"port {port} is claimed by someone else")
+    try:
+        asyncio.run(Proxy(PORT, delay_ms, mbps).serve(port))
+    finally:
+        ports.release(port, owner)
 
 
 def main() -> None:
@@ -434,9 +446,10 @@ def main() -> None:
     ap.add_argument("--delay-ms", type=float, default=30.0)
     ap.add_argument("--port", type=int, default=PROXY)
     ap.add_argument("--mbps", type=float, default=0)
+    ap.add_argument("--owner", help="claim the port in the port registry under this name (experiment id or tool)")
     a = ap.parse_args()
     if a.cmd == "proxy":
-        proxy(a.port, a.delay_ms, a.mbps)
+        proxy(a.port, a.delay_ms, a.mbps, a.owner)
     elif a.directory is None:
         raise SystemExit("serve needs a directory")
     else:
