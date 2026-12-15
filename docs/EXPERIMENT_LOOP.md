@@ -90,7 +90,12 @@ experiments intelligently). Every review round:
    time_all / store interval and an upper bound. Ideas whose upper bound cannot clear the stop bar are cut here.
 3. Discounts predictions by the reviewer's own track record: every earlier prediction is compared with its pilot or
    suite result (calibration table in the review), and the shrink factor is applied to new predictions.
-4. Picks at most 2 arms: the best exploit (refines the best) and the best explore (another family), each pilot-gated.
+4. Screens a *Pareto merge* (user, 2026-12-15): the union of Pareto-optimal configurations, taking for each query
+   class (or each dimension: time, store, peak) the experiment that is best on it, as one candidate (e.g. a per-class
+   reader route). Score it from stored rows, deduplicated by code, with the winner picked on some repetitions and
+   scored on the held-out ones (cross-validation), so noise does not pass for a gain. Such a merge may combine parts
+   that were not kept, as an exception to the combination rule, if it passes this screen.
+5. Picks at most 2 arms: the best exploit (refines the best) and the best explore (another family), each pilot-gated.
    A round counts towards the stop rule only if it included an explore arm, so the loop does not stop in a local
    minimum.
 
