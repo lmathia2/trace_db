@@ -53,7 +53,7 @@ def test_proxy_limits_counts_and_logs(tmp_path: Path) -> None:
     n = s3local.counts(port=port, log=True)
     assert took >= 3 * 0.1  # the per-connection limit binds
     assert n["gets"] == 3 and n["bytes_out"] >= 3 * len(body) and n["kinds"]["strings"][0] == 3
-    assert n["instrument"] == "s3-v5"
+    assert n["instrument"] == s3local.INSTRUMENT
     assert len(n["log"]) == 3 and all(r[3] == "strings" and r[2] >= len(body) and r[1] - r[0] >= 90 for r in n["log"])
     back.shutdown()
 

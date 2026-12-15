@@ -61,7 +61,7 @@ def test_job_exclusivity_marks_counts_invalid(tmp_path: Path, monkeypatch: pytes
     e = ledger.start("t", "q", {"main": {"store_gb": 1.0, "index_gb": 1.0}}, exp_id="X0001", total=2)
     a = e.arm("main")
     for rep in range(2):
-        a.query({"qid": "Q1-0", "class": "Q1_trace_open", "rep": rep, "s": 0.1, "right": True, "error": None,
+        a.query({"qid": "Q1-0", "class": "Q1_trace_open", "rep": rep, "s": 0.1, "s_first": 0.1, "right": True, "error": None,
                  "requests": 10, "mb": 1.0})  # fmt: skip
     a.event("job", peak_gb=1.0, exclusive=True)
     assert ledger.score(e)["arms"]["main"]["requests_total"] == 10
@@ -79,7 +79,7 @@ def test_compare_skips_invalid_counts_and_counts_arm(tmp_path: Path, monkeypatch
 
     def fill(arm: ledger.Arm, req: int, excl: bool) -> None:
         for rep in range(2):
-            arm.query({"qid": "Q1-0", "class": "Q1_trace_open", "rep": rep, "s": 0.1 + rep / 100, "right": True,
+            arm.query({"qid": "Q1-0", "class": "Q1_trace_open", "rep": rep, "s": 0.1 + rep / 100, "s_first": 0.1 + rep / 100, "right": True,
                        "error": None, "requests": req, "mb": req / 10})  # fmt: skip
         arm.event("job", peak_gb=1.0, exclusive=excl)
 
