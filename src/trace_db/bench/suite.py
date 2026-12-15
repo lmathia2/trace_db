@@ -53,6 +53,10 @@ def _connect(spec: dict[str, Any], port: int) -> Any:
         UnnestedConn.BLOCKED = bool(st.get("blocked", False))
         UnnestedConn.PIPELINE = bool(st.get("pipeline", False))
         UnnestedConn.CPU = int(st.get("cpu_threads", 12))
+        UnnestedConn.KERNEL = str(st.get("kernel", "arrow"))
+        UnnestedConn.OVERLAP = st.get("holders", "") == "per_shard"
+        UnnestedConn.WINDOW = int(st.get("window", 96))
+        UnnestedConn.LONG_SPLIT = int(float(st.get("long_split_mb", 0)) * (1 << 20))
         UnnestedConn.BUDGET = int(float(st.get("budget_mb", 256)) * (1 << 20))
         UnnestedConn.SPAN = int(float(st.get("span_mb", 8)) * (1 << 20))
         conn = UnnestedConn(spec["root"], "warm", THREADS, DUCK_GB, port)

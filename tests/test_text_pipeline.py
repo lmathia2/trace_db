@@ -15,7 +15,7 @@ import pytest
 pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")
 
-from trace_db.bench import footers, textio  # noqa: E402
+from trace_db.bench import footers, kernel, textio  # noqa: E402
 from trace_db.bench.adapters.parquet_unnested import member  # noqa: E402
 
 
@@ -143,10 +143,14 @@ from trace_db.bench.workload import digest  # noqa: E402
 
 
 def _answers(home: Path, qs: list[dict[str, Any]], **flags: Any) -> list[str]:
-    old = (UnnestedConn.BLOCKED, UnnestedConn.PIPELINE, IndexedConn.ERRTEXT)
+    old = (UnnestedConn.BLOCKED, UnnestedConn.PIPELINE, IndexedConn.ERRTEXT, UnnestedConn.KERNEL,
+           UnnestedConn.OVERLAP, UnnestedConn.LONG_SPLIT)  # fmt: skip
     UnnestedConn.BLOCKED = flags.get("blocked", False)
     UnnestedConn.PIPELINE = flags.get("pipeline", False)
     IndexedConn.ERRTEXT = flags.get("errtext", False)
+    UnnestedConn.KERNEL = flags.get("kernel", "arrow")
+    UnnestedConn.OVERLAP = flags.get("overlap", False)
+    UnnestedConn.LONG_SPLIT = flags.get("split", 0)
     try:
         conn = UnnestedConn(home, "warm", 2, 1.0)
         try:
@@ -154,7 +158,8 @@ def _answers(home: Path, qs: list[dict[str, Any]], **flags: Any) -> list[str]:
         finally:
             conn.close()
     finally:
-        UnnestedConn.BLOCKED, UnnestedConn.PIPELINE, IndexedConn.ERRTEXT = old
+        (UnnestedConn.BLOCKED, UnnestedConn.PIPELINE, IndexedConn.ERRTEXT, UnnestedConn.KERNEL,
+         UnnestedConn.OVERLAP, UnnestedConn.LONG_SPLIT) = old  # fmt: skip
 
 
 @pytest.mark.engines
@@ -172,6 +177,56 @@ def test_pipeline_blocked_and_errtext_give_the_oracle_answers(world: dict[str, A
     assert _answers(home, text, blocked=True) == want
     assert _answers(home, text, errtext=True) == want
     assert _answers(home, text, blocked=True, pipeline=True, errtext=True) == want
+    assert _answers(home, text, pipeline=True, errtext=True, kernel="polars", overlap=True, split=4096) == want
     conn = UnnestedConn(home, "warm", 2, 1.0)
     assert conn.has_errtext and conn.texts.use_sidecar(conn.batches)
     conn.close()
+
+
+def test_scan_finish_runs_once_per_item_with_its_results(tmp_path: Path) -> None:
+    files = {i: tmp_path / f"{i}.parquet" for i in range(4)}
+    mds = {i: _file(f, groups=5) for i, f in files.items()}
+    want = {0: [0, 1, 2, 3, 4], 1: [2], 2: [], 3: [0, 4]}
+    seen: list[int] = []
+
+    def finish(i: int, parts: list[Any]) -> Any:
+        seen.append(i)
+        return (i, sorted(x for _i, ids in parts for x in ids)) if parts else None
+
+    with ThreadPoolExecutor(8) as io, ThreadPoolExecutor(4) as cpu:
+        got = textio.scan(
+            list(files), lambda i: str(files[i]), lambda i: textio.Plan(mds[i], want[i]),
+            lambda i, t: (i, t.column("text").to_pylist()), textio.fetcher(None),  # type: ignore[arg-type]
+            io, cpu, finish=finish, unit=2, gap=0,
+        )  # fmt: skip
+    assert sorted(seen) == [0, 1, 2, 3]
+    by = dict(got)
+    assert by[0] == list(range(250)) and by[1] == list(range(100, 150)) and 2 not in by
+    assert by[3] == [*range(50), *range(200, 250)]
+
+
+def test_polars_kernel_gives_arrow_masks() -> None:
+    pytest.importorskip("polars")
+    rows = ["alpha beta 12", "Gamma_delta", None, "caf\u00e9 \u0663 x", "a1 b2", "", "ABC abc", "tab\there"]
+    for kind in (pa.string(), pa.large_string()):
+        col = pa.chunked_array([pa.array(rows[:4], kind), pa.array(rows[4:], kind)])
+        for phrase in ("beta", "a", "\u00e9", "zzz", "."):
+            a = kernel.mask(col, phrase, None, False, "arrow")
+            b = kernel.mask(col, phrase, None, False, "polars")
+            assert a.to_pylist() == b.to_pylist()
+        for rx in (r"\d+", r"\w+_\w+", r"\bb\d", r"[\d]a", r"\s", r"\D\d", r"\Ba", r"(a|b)\d", r"[a-c]{2}", "(?i)abc"):
+            for ic in (False, True):
+                a = kernel.mask(col, None, rx, ic, "arrow")
+                b = kernel.mask(col, None, rx, ic, "polars")
+                assert [bool(x) for x in a.to_pylist()] == [bool(x) for x in b.to_pylist()], (rx, ic)
+
+
+def test_rust_pattern_rewrites_classes_and_declines_the_rest() -> None:
+    assert kernel.rust_pattern(r"\d+x") == "[0-9]+x"
+    assert kernel.rust_pattern(r"[\w.]") == "[0-9A-Za-z_.]"
+    assert kernel.rust_pattern(r"\bx") == r"(?-u:\b)x"
+    assert kernel.rust_pattern(r"\D") == "[^0-9]"
+    assert kernel.rust_pattern(r"[\D]") is None and kernel.rust_pattern(r"\pL") is None
+    assert kernel.rust_pattern("(?i)x") is None and kernel.rust_pattern("[[:alpha:]]") is None
+    assert kernel.rust_pattern("a\\") is None  # a lone backslash
+    assert kernel.rust_pattern(r"a\.b") == r"a\.b"
