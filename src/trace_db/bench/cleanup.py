@@ -1,7 +1,8 @@
 """Remove what finished experiments no longer need, so storage stays reasonable (run after every decision).
 
-Each queue entry may list ``artifacts``: the files it created, as paths relative to the main checkout (paths.MAIN: data/, runs/; globs allowed)
-and ``s3://`` prefixes. After an experiment is decided, its artifacts are removed when nothing needs them:
+Each queue entry may list ``artifacts``: the files it created, as paths relative to the main checkout
+(``paths.MAIN``: data/, runs/; globs allowed) and ``s3://`` keys or prefixes. After an experiment is decided, its
+artifacts are removed when nothing needs them:
 
 - kept: artifacts of the current best, of every experiment that holds the best p95 of some query class
   (``ledger.pareto``, candidates for combination), and of any experiment a queued (planned/next/running) entry
