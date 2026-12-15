@@ -39,7 +39,7 @@ ALPHABET = "0123456789_abcdefghijklmnopqrstuvwxyz"  # anything else (the "~" of 
 BASE = len(ALPHABET) + 1
 DIR = "termgrams"
 LONG_STORED = LONG[::-1]  # as it stands in the vocabulary
-GROUPS_PER_PART = 125  # vocabulary row groups per build job
+GROUPS_PER_PART = 40  # vocabulary row groups per build job
 WIDTHS = {1: "u1", 2: "<u2", 4: "<u4"}
 
 
@@ -166,8 +166,11 @@ def _assemble(a: dict[str, Any]) -> dict[str, Any]:
 
     out = Path(a["out"])
     parts = list(range(a["parts"]))
-    dirs = [np.load(out / "parts" / f"{p:04d}.npz") for p in parts]
+    dirs = [dict(np.load(out / "parts" / f"{p:04d}.npz")) for p in parts]  # an NpzFile reads on every access
     at_gram = [dict(zip(d["gram"].tolist(), range(len(d["gram"])), strict=True)) for d in dirs]
+    sizes = [d["size"].tolist() for d in dirs]
+    offsets = [d["offset"].tolist() for d in dirs]
+    widths = [d["width"].tolist() for d in dirs]
     handles = [open(out / "parts" / f"{p:04d}.grams", "rb") for p in parts]  # noqa: SIM115
     grams = sorted(set().union(*[set(x) for x in at_gram]))
     rows: dict[str, list[int]] = {"gram": [], "offset": [], "size": [], "count": [], "width": []}
@@ -177,11 +180,11 @@ def _assemble(a: dict[str, Any]) -> dict[str, Any]:
         with open(out / "grams.bin", "wb") as fo:
             for g in grams:
                 lists = []
-                for p, d in enumerate(dirs):
+                for p in range(len(dirs)):
                     i = at_gram[p].get(g)
                     if i is not None:
-                        buf = os.pread(handles[p].fileno(), int(d["size"][i]), int(d["offset"][i]))
-                        lists.append(decode(buf, int(d["width"][i])))
+                        buf = os.pread(handles[p].fileno(), sizes[p][i], offsets[p][i])
+                        lists.append(decode(buf, widths[p][i]))
                 ids = np.concatenate(lists)
                 buf, w = encode(ids)
                 fo.write(buf)
@@ -222,7 +225,7 @@ def build(vocab: Path, out: Path, *, block: int = BLOCK, n: int = N, groups_per_
         a = {"part": p, "groups": gs, "first_block": first, "blocks": nb, "vocab": str(vocab), "out": str(out),
              "block": block, "n": n}  # fmt: skip
         rows = sum(md.row_group(g).num_rows for g in gs)
-        jobs.append(guarded.Job(f"{p:04d}", a, int(0.6 * GB + rows * 300)))
+        jobs.append(guarded.Job(f"{p:04d}", a, int(0.6 * GB + rows * 700)))
         first += nb
     lim = guarded.Limits(budget=int(budget_gb * GB), min_free=8 * GB, workers=workers)
     peak, pairs = 0, 0
