@@ -55,6 +55,7 @@ def _connect(spec: dict[str, Any], port: int) -> Any:
         UnnestedConn.PIPELINE = bool(st.get("pipeline", False))
         UnnestedConn.CPU = int(st.get("cpu_threads", 12))
         UnnestedConn.BUDGET = int(float(st.get("budget_mb", 256)) * (1 << 20))
+        UnnestedConn.ROUTE = {str(c): dict(v) for c, v in st.get("route", {}).items()}
         UnnestedConn.SPAN = int(float(st.get("span_mb", 8)) * (1 << 20))
         conn = UnnestedConn(spec["root"], "warm", THREADS, DUCK_GB, port)
     conn.con.execute(FOOTERS)

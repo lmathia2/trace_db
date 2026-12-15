@@ -66,10 +66,14 @@ class UnnestedConn(IndexedConn):
     CPU: ClassVar[int] = 12
     BUDGET: ClassVar[int] = textio.BUDGET_BYTES
     SPAN: ClassVar[int] = textio.SPAN_MAX
+    # per query class, settings that replace the connection's for that class's queries (suite ``settings.route``):
+    # pipeline, errtext, s3_requests, pool, keep (parsed footers kept). Off by default.
+    ROUTE: ClassVar[dict[str, dict[str, Any]]] = {}
 
     def __init__(self, root: Path | str, mode: Mode, threads: int, memory_gb: float, port: int | None = None,
                  cache: Path | None = None) -> None:  # fmt: skip
         super().__init__(root, mode, threads, memory_gb, port, cache)
+        self._alt: dict[str, ThreadPoolExecutor] = {}
         self._open_extras()
         self._open_skip()
         self._lw: dict[int, dict[Word, Any]] = {}
@@ -166,6 +170,31 @@ class UnnestedConn(IndexedConn):
         return NotImplemented
 
     def run(self, q: dict[str, Any]) -> Any:
+        over = self.ROUTE.get(q["class"])
+        if not over:
+            return self._run(q)
+        pipeline, errtext, pool = self.PIPELINE, self.ERRTEXT, self.pool
+        requests, keep = self.texts.requests, self.texts.keep
+        self.PIPELINE, self.ERRTEXT = bool(over.get("pipeline", pipeline)), bool(over.get("errtext", errtext))  # type: ignore[misc]
+        self.pool = self._routed("pool", over.get("pool"), pool)
+        if requests is not None:
+            self.texts.requests = self._routed("requests", over.get("s3_requests"), requests)
+        self.texts.keep = int(over.get("keep", keep))
+        try:
+            return self._run(q)
+        finally:
+            self.PIPELINE, self.ERRTEXT, self.pool = pipeline, errtext, pool  # type: ignore[misc]
+            self.texts.requests, self.texts.keep = requests, keep
+
+    def _routed(self, name: str, size: int | None, default: ThreadPoolExecutor) -> ThreadPoolExecutor:
+        """The thread pool of ``size`` for a routed class (made once), or the connection's own."""
+        if size is None:
+            return default
+        if name not in self._alt:
+            self._alt[name] = ThreadPoolExecutor(int(size))
+        return self._alt[name]
+
+    def _run(self, q: dict[str, Any]) -> Any:
         if self.has_skip and not self.no_skip:
             got = self._skip_run(q)
             if got is not NotImplemented:
@@ -224,7 +253,7 @@ class UnnestedConn(IndexedConn):
         return self._locator
 
     def close(self) -> None:
-        for p in (self.hint_pool, self.read_pool, self._cpu):
+        for p in (self.hint_pool, self.read_pool, self._cpu, *self._alt.values()):
             if p is not None:
                 p.shutdown()
         super().close()

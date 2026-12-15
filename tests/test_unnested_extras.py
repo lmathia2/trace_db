@@ -222,3 +222,32 @@ def test_assemble_matches_the_per_record_join() -> None:
     assert unnested.UnnestedConn._assemble(recs, strs).equals(_old_assemble(recs, strs))
     with pytest.raises(KeyError):
         unnested.UnnestedConn._assemble(recs, strs.slice(1))
+
+
+def test_route_overrides_one_class_and_restores() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from trace_db.bench.adapters.parquet_unnested import UnnestedConn
+
+    conn = object.__new__(UnnestedConn)
+    conn._alt = {}
+    conn.PIPELINE, conn.ERRTEXT, conn.pool = True, True, ThreadPoolExecutor(2)
+    conn.texts = SimpleNamespace(requests=ThreadPoolExecutor(2), keep=32)  # type: ignore[assignment]
+    seen: list[tuple[bool, bool, int, int]] = []
+
+    def fake(q: dict[str, object]) -> str:
+        seen.append((conn.PIPELINE, conn.ERRTEXT, conn.texts.keep, conn.pool._max_workers))
+        return "ok"
+
+    conn._run = fake  # type: ignore[method-assign]
+    own = conn.pool
+    try:
+        UnnestedConn.ROUTE = {"Q1": {"pipeline": False, "errtext": False, "pool": 3, "keep": 250}}
+        assert conn.run({"class": "Q1"}) == "ok" and conn.run({"class": "Q9"}) == "ok"
+        assert seen == [(False, False, 250, 3), (True, True, 32, 2)]
+        assert conn.pool is own and conn.texts.keep == 32
+    finally:
+        UnnestedConn.ROUTE = {}
+        for p in (own, conn.texts.requests, *conn._alt.values()):
+            p.shutdown()
