@@ -123,6 +123,15 @@ new kind of output is created, add it to the entry's `artifacts` when the entry 
 iteration; SeaweedFS refuses writes when the disk is nearly full (compact it with
 `curl "http://127.0.0.1:9333/vol/vacuum?garbageThreshold=0.05"` after deleting from it).
 
+**Source copy.** Since 2026-12-15 the Parquet store `data/stores/v3-full/parquet_unnested` is the source copy of
+the v3 corpus: `rebuild_corpus verify` showed all 1923 corpus shards rebuild byte for byte (16.6M lines, 1.33 TB
+decompressed), so the 208 GB of zstd shards were deleted. Never rewrite or delete the store's base files;
+experiments only add files. Anything that reads `data/corpus/v3-pool/shards` needs them exported first:
+`python -m trace_db.bench.rebuild_corpus export --store data/stores/v3-full/parquet_unnested --corpus
+data/corpus/v3-pool --layout data/corpus/v3-pool/layout.parquet --out data/corpus/v3-pool/shards`, checked
+against `shards.sha256.jsonl`. See `data/corpus/v3-pool/SOURCE.md`. The raw downloads (`data/raw/hf`,
+`data/raw/leaderboard`) were deleted the same day.
+
 ## Tracker steps (Sonnet, low effort)
 
 Run from `/Users/mathiasl/src/trace_db-worktrees/leaderboard` with
