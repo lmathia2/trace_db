@@ -110,4 +110,4 @@ def test_scorecard_reports_median_warmup_s() -> None:
 
 
 def test_instruments() -> None:
-    assert s3local.INSTRUMENT == "s3-v6" and warmup.INSTRUMENTS == ("s3-v6",)  # s3-v5 runs set TRACE_DB_INSTRUMENT
+    assert s3local.INSTRUMENT == "s3-v5" and warmup.INSTRUMENTS == ("s3-v6",)  # s3-v6 is opt-in (TRACE_DB_INSTRUMENT)

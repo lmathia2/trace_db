@@ -111,9 +111,11 @@ DUCK = {"autoinstall_known_extensions": "false", "autoload_known_extensions": "f
 # ------------------------------------------------------------------------ proxy
 
 
-# Version of the simulated S3 (the model below); experiments are only comparable within one. s3-v6 is s3-v5 plus
-# an untimed warm-up per process (warmup.py); TRACE_DB_INSTRUMENT=s3-v5 reproduces s3-v5.
-INSTRUMENT = os.environ.get("TRACE_DB_INSTRUMENT", "s3-v6")
+# Version of the simulated S3 (the model below); experiments are only comparable within one. s3-v6 (opt-in,
+# TRACE_DB_INSTRUMENT=s3-v6) adds an untimed warm-up per process (warmup.py); it was abandoned as the default because
+# the warm-up's text searches cost minutes per process on the baseline. Warm-up is instead set aside in scoring:
+# the first query of each class in a process is timed on its repeat run (ledger.mark_firsts), for every experiment.
+INSTRUMENT = os.environ.get("TRACE_DB_INSTRUMENT", "s3-v5")
 # The bandwidth model of the simulated S3, in one place (sources and reasoning: docs/BENCHMARK.md, "Simulated S3").
 MODEL: dict[str, float] = {
     "first_byte_ms": 30.0,  # wait before each request is passed on (S3 first-byte latency, assumed)
