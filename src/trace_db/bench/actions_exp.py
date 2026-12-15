@@ -427,6 +427,32 @@ def main(job: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def extra(job: dict[str, Any]) -> dict[str, Any]:
+    """Second pass, after the first showed (a) the baseline batch found no pairs (it grouped by a task field the root
+    span does not have) and (b) almost every pass/fail pair parts at the first action: the corrected baseline batch,
+    and two coarser keys as probes for the next experiment (tool alone; tool and first word of a shell command)."""
+    exp = ledger.load(EXP)
+    out: dict[str, Any] = {"baseline_batch": baseline_batch()}
+    b = out["baseline_batch"]
+    arm = exp.arm("steps-table baseline")
+    arm.event("divergence-all-pairs", **b)
+    arm.query({"qid": "divergence-all-pairs", "class": "batch", "s": b["s"], "right": b["agree"] >= 0.99,
+               "agree": b["agree"], "pairs": b["pairs"]})  # fmt: skip
+    act = Actions(ab.OUT, ab.LABELS)
+    for k in ("exact", "normalized", "coarse"):
+        for by in (False, True):
+            t0 = time.perf_counter()
+            c = act.failed_only_counts(k, by)
+            out[f"Q2 all {'task+harness' if by else 'task'} {k}"] = c | {"s": round(time.perf_counter() - t0, 2)}
+    act.close()
+    for k in ("tool", "coarse"):
+        out[f"separation {k}"] = separation(k)
+    exp.arm("normalized").event("probes", **{k: v for k, v in out.items() if k != "baseline_batch"})
+    res = json.loads((ab.OUT / "results.json").read_text())
+    (ab.OUT / "results.json").write_text(json.dumps(res | {"extra": out}, indent=1, default=str))
+    return out
+
+
 def start() -> tuple[ledger.Experiment, Path]:
     import duckdb
 
@@ -454,6 +480,13 @@ def start() -> tuple[ledger.Experiment, Path]:
 
 
 if __name__ == "__main__":
+    if "--extra" in sys.argv:
+        lim = guarded.Limits(budget=8 * GB, min_free=8 * GB, workers=1)
+        (r,) = guarded.run(extra, [guarded.Job("x0005-extra", {}, 6 * GB)], lim)
+        ledger.load(EXP).arm("normalized").event("job-extra", status=r.status, peak_gb=round(r.peak / GB, 2),
+                                                  seconds=round(r.seconds, 1))  # fmt: skip
+        print(json.dumps(r.value, indent=1, default=str))
+        raise SystemExit(0 if r.status == "ok" else 1)
     exp, f = start()
     progress(2)
     lim = guarded.Limits(budget=8 * GB, min_free=8 * GB, workers=1)

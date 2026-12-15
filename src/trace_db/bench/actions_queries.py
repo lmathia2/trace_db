@@ -15,7 +15,14 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
-KEYS = {"exact": "args_fp", "normalized": "args_nfp"}
+_FIRST_WORD = r'"(?:command|cmd|script)":"(?:cd <PATH> ?(?:&&|;) ?)?([^ "\\]+)'
+KEYS = {
+    "exact": "args_fp",
+    "normalized": "args_nfp",
+    # probes, batch only: the tool alone; the tool and the first word of a shell command
+    "tool": "hash(tool)",
+    "coarse": "hash(tool, regexp_extract(args_norm, '" + _FIRST_WORD + "', 1))",
+}
 COMMON, RARE, MIN_FAILED, TOP = 0.2, 0.05, 3, 10  # Q2: in >= 20% of failed attempts, <= 5% of passed, >= 3 failed
 
 
@@ -56,7 +63,7 @@ class Actions:
         rows = self.con.execute(f"""
             WITH r AS (SELECT run_no, v.verdict FROM runs JOIN verdicts v USING (trace_id)
                        WHERE run_no BETWEEN $lo AND $hi),
-                 d AS (SELECT DISTINCT a.run_no, r.verdict, a.{k} AS k FROM actions a JOIN r USING (run_no)
+                 d AS (SELECT DISTINCT a.run_no, r.verdict, {k} AS k FROM actions a JOIN r USING (run_no)
                        WHERE a.run_no BETWEEN $lo AND $hi),
                  n AS (SELECT count(*) FILTER (WHERE verdict = 'fail') AS nf,
                               count(*) FILTER (WHERE verdict = 'pass') AS np FROM r)
@@ -138,6 +145,25 @@ class Actions:
         cols = [d[0] for d in self.con.execute(q).description]
         return [dict(zip(cols, r, strict=True)) for r in self.con.fetchall()]
 
+    def failed_only_counts(self, arm: str, by_harness: bool) -> dict[str, int]:
+        """Q2 for every task (or task and harness) at once: how many groups have at least one failed-only action."""
+        k = KEYS[arm]
+        g = "benchmark, task, harness" if by_harness else "benchmark, task"
+        row = self.con.execute(f"""
+            WITH rv AS (SELECT r.run_no, r.benchmark, r.task, r.harness, v.verdict FROM runs r JOIN verdicts v USING (trace_id)),
+                 d AS (SELECT DISTINCT a.run_no, rv.benchmark, rv.task, rv.harness, rv.verdict, {k} AS k
+                       FROM actions a JOIN rv USING (run_no)),
+                 n AS (SELECT {g}, count(*) FILTER (WHERE verdict = 'fail') AS nf,
+                              count(*) FILTER (WHERE verdict = 'pass') AS np FROM rv GROUP BY ALL),
+                 m AS (SELECT {g}, k, count(*) FILTER (WHERE verdict = 'fail') AS f,
+                              count(*) FILTER (WHERE verdict = 'pass') AS p FROM d GROUP BY ALL),
+                 hit AS (SELECT {g}, count(*) AS markers FROM m JOIN n USING ({g})
+                         WHERE f >= {MIN_FAILED} AND f >= {COMMON} * nf AND p <= {RARE} * greatest(np, 1) GROUP BY ALL)
+            SELECT (SELECT count(*) FROM n WHERE nf > 0 AND np > 0), (SELECT count(*) FROM hit),
+                   (SELECT coalesce(sum(markers), 0) FROM hit)""").fetchone()  # noqa: E501
+        assert row is not None
+        return {"groups_with_both": row[0], "groups_with_failed_only": row[1], "failed_only_actions": int(row[2])}
+
     def divergences(self, arm: str) -> list[tuple[int, int, str, str, int | None, int, int]]:
         """First divergence of every pair of attempts in a mixed setup.
 
@@ -151,8 +177,9 @@ class Actions:
                  p AS (SELECT x.run_no AS a, y.run_no AS b, x.verdict AS va, y.verdict AS vb FROM m x JOIN m y
                        USING (benchmark, task, harness, model, effort) WHERE x.run_no < y.run_no),
                  n AS (SELECT run_no, count(*) AS n FROM actions GROUP BY run_no),
-                 xa AS (SELECT p.a, p.b, s.pos, s.tool, s.{k} AS k FROM p JOIN actions s ON s.run_no = p.a),
-                 yb AS (SELECT p.a, p.b, s.pos, s.tool, s.{k} AS k FROM p JOIN actions s ON s.run_no = p.b),
+                 s AS (SELECT run_no, pos, tool, {k} AS k FROM actions),
+                 xa AS (SELECT p.a, p.b, s.pos, s.tool, s.k FROM p JOIN s ON s.run_no = p.a),
+                 yb AS (SELECT p.a, p.b, s.pos, s.tool, s.k FROM p JOIN s ON s.run_no = p.b),
                  d AS (SELECT a, b, min(pos) AS pos FROM xa FULL JOIN yb USING (a, b, pos)
                        WHERE xa.k IS DISTINCT FROM yb.k OR xa.tool IS DISTINCT FROM yb.tool GROUP BY a, b)
             SELECT p.a, p.b, p.va, p.vb, d.pos, coalesce(na.n, 0), coalesce(nb.n, 0) FROM p
@@ -214,7 +241,7 @@ class Spans:
         return self.con.execute(f"""
             WITH tr AS (SELECT trace_id, {a.format("harness")} AS h, {a.format("model")} AS m,
                                {a.format("effort")} AS e,
-                               {a.format("benchmark")} AS b, {a.format("task")} AS t
+                               {a.format("benchmark")} AS b, map_extract(attributes, 'trace_db.task_id')[1] AS t
                         FROM read_parquet('{files}') WHERE name = 'trajectory'),
                  v AS (SELECT trace_id, verdict FROM read_json('{labels}/outcomes-leaderboard.jsonl',
                                                     columns={{'trace_id': 'VARCHAR', 'verdict': 'VARCHAR'}})),

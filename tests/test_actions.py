@@ -114,6 +114,7 @@ def _synthetic(root: Path, labels: Path) -> None:
                     k = rng.randint(0, 3) if v == "pass" else rng.randint(0, 5)
                     rows.append({"run_no": no, "pos": p, "step": p, "tool": rng.choice(["bash", "read"]),
                                  "args_fp": k * 10 + rng.randint(0, 1), "args_nfp": k,
+                                 "args_norm": f'{{"command":"cd <PATH> && cmd{k} <PATH>"}}',
                                  "failed": rng.choice([True, False, None])})  # fmt: skip
     root.mkdir()
     pq.write_table(pa.Table.from_pylist(runs), root / "runs.parquet")
@@ -145,6 +146,10 @@ def test_sql_matches_plain_python(tmp_path: Path) -> None:
         div = q.divergences(arm)
         for a, b, _va, _vb, pos, _la, _lb in div:
             assert pos == c.first_divergence(a, b, arm)["pos"]
+    for probe in ("tool", "coarse"):
+        assert len(q.signals(probe)) == len(q.signals("exact"))
+        assert len(q.divergences(probe)) == len(q.divergences("exact"))
+    assert q.failed_only_counts("normalized", True)["groups_with_both"] == 4
     full = bytes_for(root / "actions.parquet", "run_no", [1, 16], ("run_no",), span=True)
     one = bytes_for(root / "actions.parquet", "run_no", [3], ("run_no",))
     assert 0 < one < full
