@@ -44,7 +44,7 @@ def rows() -> list[dict[str, Any]]:
         status = e.get("status", "planned")
         if meta.get("status") == "done":
             status = "done"
-        pct = 100.0 if status == "done" else (round(100 * done / total, 1) if done is not None and total else None)
+        pct = 100.0 if status == "done" else (min(99.9, round(100 * done / total, 1)) if done is not None and total else None)
         head = "; ".join(
             f"{a}: {h.get('right')}/{h.get('queries')} right, median {h.get('median_s')} s, max {h.get('max_s')} s"
             for a, h in card.get("headline", {}).items()
