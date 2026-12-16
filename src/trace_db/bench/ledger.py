@@ -543,12 +543,16 @@ STOP_ONLY = ("p50_time",)  # measured for the stop rule only, never part of the 
 STOP_BAR = 0.90  # a round is progress if a kept arm reaches p50, p95 or store <= 0.90x the best (whole interval)
 
 
+STOP_OVER5 = -3.0  # at least 3 fewer queries over 5 s, whole interval (user, 2026-12-16)
+
+
 def progress(v: dict[str, Any]) -> list[str]:
-    """Stop rule (user, 2026-12-15): the metrics on which a kept candidate moved the best by at least 10% with its
-    whole 95% interval: median query time (p50), tail (p95) or store size. A round with none of these ends the loop."""
-    return [
-        k for k in ("p50_time", "p95_time", "store_gb") if (v.get("metrics", {}).get(k) or {}).get("hi", 9) <= STOP_BAR
-    ]
+    """Stop rule (user, 2026-12-15/16): the metrics on which a kept candidate moved the best with its whole 95%
+    interval: median query time (p50), tail (p95) or store size by at least 10%, or at least 3 fewer queries over
+    5 s (the slow text searches sit above p95, so p95 cannot see them). A round with none of these ends the loop."""
+    m = v.get("metrics", {})
+    out = [k for k in ("p50_time", "p95_time", "store_gb") if (m.get(k) or {}).get("hi", 9) <= STOP_BAR]
+    return out + (["over5"] if (m.get("over5") or {}).get("hi", 9) <= STOP_OVER5 else [])
 
 
 def compare(best_rows: list[dict[str, Any]], cand_rows: list[dict[str, Any]], best_card: dict[str, Any],

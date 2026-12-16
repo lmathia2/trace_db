@@ -122,6 +122,10 @@ counted on the repeat run. Every scorecard was recomputed from stored rows, and 
 s3-v4 (runs/experiments/replay_first_run.json): X0009, X0011 and X0018 become DISCARD, the best is X0014. X0015+
 (look-up CPU cut) load hint tables at start: ~19-24 s per process against ~0.25 s before.
 
+**Slow queries in the stop rule** (user, 2026-12-16): a round also counts as progress if a kept arm removes at
+least 3 queries over 5 s with its whole interval (``ledger.STOP_OVER5``). The 12 slow text searches are 2% of the
+587 queries, above p95, so p50/p95 alone cannot see them.
+
 **Deployment target** (user, 2026-12-15): a long-running query service, so process start-up and one-off
 per-class warm-up (hint tables loaded on the first query of a class) do not count. Scoring sets them aside for every
 experiment, from stored rows: the first query of each class in each process is timed on its repeat run

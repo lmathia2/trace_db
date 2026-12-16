@@ -188,3 +188,9 @@ def test_first_of_class_in_a_process_is_timed_on_its_repeat_run(
     assert marks == {"Q1-0": (True, True), "Q1-1": (False, False), "Q5-0": (False, True), "Q1-2": (False, False),
                      "Q5-1": (False, False)}  # fmt: skip
     assert max(ledger.secs(r) or 0 for r in rows) == 0.1  # the 20 s warm-ups are not timed
+
+
+def test_progress_counts_slow_queries_removed() -> None:
+    m = {"p50_time": {"hi": 0.95}, "p95_time": {"hi": 0.99}, "store_gb": {"hi": 1.0}, "over5": {"hi": -3.0}}
+    assert ledger.progress({"metrics": m}) == ["over5"]
+    assert ledger.progress({"metrics": m | {"over5": {"hi": -2.0}}}) == []
