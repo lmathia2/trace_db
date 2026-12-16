@@ -71,7 +71,7 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <section>
 <h2>3 Results</h2>
 <h3>3.1 The final design</h3>
-<p>Six changes were kept and one simplification merged (Table 1). No query class became slower (Table 12); weighting each class equally, the gain is 0.24 (Appendix C).</p>
+<p>Six changes were kept and one simplification merged (Table 1). No query class became slower (Table 13); weighting each class equally, the gain is 0.24 (Appendix C).</p>
 
 
 <h3>3.2 What the search kept</h3>
@@ -108,7 +108,7 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <h3>3.3 Robustness</h3>
 <p><i>Held-out queries.</i> On 583 new queries drawn afterwards with a new seed, the typical gain holds, 0.32 against 0.30 (Table 1, last column), but the tail gain is about half as large, so part of it was fitted to the original set. The new set also exposed a bug: the final design missed rows on three exact-string queries whose string spans JSON quotes or escapes. It is fixed, and every original query keeps its code path (Appendix E).</p>
 <p><i>Cold client and concurrent users.</i> A fresh process of the final design (X0049) starts in 0.8 s and has the scorecard's 12 slow queries, against the baseline's 19. With eight concurrent clients, the 95th percentile of queries other than scans is 0.68 s, against 3.3 s for the baseline (Appendix E).</p>
-<p><i>Ablation, A/A calibration and other S3 models.</i> <span class="todo">To come (Appendices D and E).</span></p>
+<p><i>Ablation and A/A calibration.</i> Without the run hint tables a query takes 1.56 times as long, without column projection 1.25; footer prewarming alone gives the baseline 0.80 of its time. Three runs of identical code differ by up to 2%, and the rule kept none of them (Appendices D, E). <span class="todo">Other S3 models to come.</span></p>
 <figure style="width:min(1000px,96vw);position:relative;left:50%;transform:translateX(-50%)">
 <svg viewBox="0 0 990 790" role="img" aria-label="The final architecture: a long-running query service with the run locator, run hints and all file footers in memory, an embedded DuckDB, and a pipelined text fetcher, reading a store on S3 made of small tables, per-shard steps, records and strings files, and one merged word index. A look-up takes one wave of requests; a text search reads the word index and then coalesced ranges." style="width:100%;height:auto;font-family:var(--sans)">
 <defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
@@ -498,16 +498,29 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 
 <section class="appx">
 <h2>Appendix D: Ablation</h2>
-<p><span class="todo">To come.</span> Leave-one-out runs of the final design, and the baseline store with the two reader-side ideas added, separate the gain due to the store layout from the gain any DuckDB reader on S3 would get from caching footers and projecting columns.</p>
+<p>Two kinds of run separate what each part of the final design contributes. Leave-one-out runs (X0052–X0055) switch off one component of the final design (X0049) and keep the rest; 3 repetitions each, all 587 of 587 right, all with the same 12 queries over 5 s. Two runs add the reader-side ideas to the baseline store (X0056, X0057), to measure how much of the gain any DuckDB reader on S3 would get without the new layout. Table 9 gives the ratios.</p>
+<div class="scroll"><table>
+<caption>Table 9: Ablation. Leave-one-out rows: the final design with one component off ÷ the final design (X0049); above 1 means the component helps. Baseline rows: the baseline store with reader ideas added ÷ the baseline (X0033); below 1 means the idea helps without the new layout. 95% intervals in brackets.</caption>
+<tr><th class="l">Run</th><th>Per-query time</th><th>Look-ups</th><th>Scans</th><th>95th pct.</th><th>Requests</th><th>GB read</th><th>Peak memory</th></tr>
+<tr><td class="l">X0055: no run hint tables</td><td>1.56 (1.50–1.63)</td><td>1.77 (1.69–1.86)</td><td>1.30 (1.23–1.38)</td><td>1.18 (0.98–1.25)</td><td>0.91 (0.83–1.02)</td><td>0.99 (0.97–1.00)</td><td>1.02</td></tr>
+<tr><td class="l">X0052: no column projection</td><td>1.25 (1.20–1.29)</td><td>1.40 (1.33–1.47)</td><td>1.05 (1.01–1.09)</td><td>1.07 (0.97–1.18)</td><td>1.01 (1.00–1.02)</td><td>1.00 (1.00–1.00)</td><td>1.05</td></tr>
+<tr><td class="l">X0053: no eager input fetch</td><td>1.06 (1.04–1.07)</td><td>1.12 (1.09–1.14)</td><td>0.97 (0.96–0.98)</td><td>1.08 (0.97–1.23)</td><td>1.01 (1.00–1.03)</td><td>1.00 (1.00–1.00)</td><td>1.03</td></tr>
+<tr><td class="l">X0054: no text pipeline</td><td>0.98 (0.97–0.99)</td><td>0.98 (0.97–0.98)</td><td>0.99 (0.97–1.01)</td><td>0.99 (0.95–1.08)</td><td>1.65 (1.44–1.96)</td><td>1.15 (1.09–1.22)</td><td>1.38</td></tr>
+<tr><td class="l">X0056: baseline + footer prewarm</td><td>0.80 (0.74–0.82)</td><td>0.83 (0.79–0.83)</td><td>0.75 (0.65–0.85)</td><td>0.56 (0.28–0.82)</td><td>0.78 (0.53–0.90)</td><td>0.92 (0.76–0.98)</td><td>1.02</td></tr>
+<tr><td class="l">X0057: baseline + prewarm + projection</td><td colspan="7"><span class="todo">To come.</span></td></tr>
+<tr><td class="l">Final design (X0049) for reference</td><td>0.315 (0.290–0.332)</td><td colspan="6" class="l">÷ baseline</td></tr>
+</table></div>
+<p><i>Every kept component of the final design pays for itself, but not all in time.</i> The run hint tables matter most: without them a query takes 1.56 times as long and a look-up 1.77 times, because the reader again discovers row groups file by file, one round trip after another; it sends 9% fewer requests but waits for more of them in sequence. Column projection is next, 1.25, almost all on look-ups (1.40), at unchanged bytes and requests: its gain is decoding work between round trips, as in its original step (X0035). The eager input fetch of Q2 is a small look-up gain (1.12) bought with a small scan cost (0.97); on balance it saves 5%. Switching off the text pipeline makes queries 2% faster on this machine, but sends 65% more requests, reads 15% more bytes and needs 38% more memory, and three text classes (Q4, Q14, Q16) get worse; its value is in requests and memory, which cost money on real S3, not in time on the simulated one. The search kept it at 0.95 on an earlier parent (X0014); on the final design that time gain has gone.</p>
+<p><i>Generic reader tuning explains a minority of the gain.</i> Loading the footers into DuckDB's caches helps the baseline store too: 0.80 of its time per query, 4 fewer queries over 5 s (18 to 14; 0 to 8 fewer) and 22% fewer requests. That is the gain any DuckDB reader on S3 can have without changing the store. The final design takes 0.315 of the baseline's time, so on a log scale footer prewarming accounts for about a fifth of the total gain; the store layout and the indexes that it allows (hints, side tables, the shape and strings split) account for the rest. <span class="todo">X0057 (projection on the baseline) to come.</span></p>
 
 </section>
 
 <section class="appx">
 <h2>Appendix E: Robustness in detail</h2>
-<p><i>A/A calibration.</i> <span class="todo">To come.</span></p>
-<p><i>Held-out queries.</i> Every decision in the search was made on the same 587 queries, so the gains may be fitted to them. A second set of 583 queries was drawn afterwards with a new seed from the same generators, sharing no query and no trace with the first: the same count per class, except Q6, whose four cohort queries have no free parameter and so cannot differ. The classes the first set fixes by hand (Q4, Q9, Q10, Q12, Q13, Q16, Q17) got new constants of the same kinds. The baseline (X0059) and the final design (X0060) each ran it 3 times. Table 9 sets the result against the first set.</p>
+<p><i>A/A calibration.</i> X0043's code and settings were run twice more (X0050, X0051, 3 repetitions each), so any difference between the three runs is noise. Compared as the loop would compare a candidate with the best, no pair would have been kept: X0050 against X0043 is better on 2 metrics of 10, with time per query 0.982 (0.980–0.989); X0051 against X0043 on 2, with 0.995 (0.990–0.998); X0051 against X0050 on none, with 1.013 (1.006–1.015). None is worse on any metric or query class. The rule therefore made no false decision, but the intervals are too narrow: identical code differs by up to 2% with intervals that exclude 1, because the bootstrap over queries and repetitions within one run misses the variation between runs, such as the state of the machine and of the S3 server. Differences under about 2% should not be read as real; they can count toward the majority, but cannot reach it alone, and the 5% margin for "worse" absorbs them. X0049's 3% slowdown against X0043 (Appendix C) is just above this floor.</p>
+<p><i>Held-out queries.</i> Every decision in the search was made on the same 587 queries, so the gains may be fitted to them. A second set of 583 queries was drawn afterwards with a new seed from the same generators, sharing no query and no trace with the first: the same count per class, except Q6, whose four cohort queries have no free parameter and so cannot differ. The classes the first set fixes by hand (Q4, Q9, Q10, Q12, Q13, Q16, Q17) got new constants of the same kinds. The baseline (X0059) and the final design (X0060) each ran it 3 times. Table 10 sets the result against the first set.</p>
 <div class="scroll"><table>
-<caption>Table 9: Final design ÷ baseline on the 583 held-out queries and on the original 587, with 95% intervals. Held-out: 3 repetitions per design.</caption>
+<caption>Table 10: Final design ÷ baseline on the 583 held-out queries and on the original 587, with 95% intervals. Held-out: 3 repetitions per design.</caption>
 <tr><th>Measure</th><th>Held-out set</th><th>Original set</th></tr>
 <tr><td>Per-query time, geometric mean</td><td>0.32 (0.30–0.34)</td><td>0.30 (0.28–0.32)</td></tr>
 <tr><td>Look-ups</td><td>0.32 (0.31–0.34)</td><td>0.31 (0.29–0.33)</td></tr>
@@ -520,9 +533,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 
 <p>The typical gain holds out of sample: 0.32 of the baseline's time per query, against 0.30 on the queries the search was tuned on. The tail gain is smaller: three fewer slow queries rather than six, with an interval that touches zero, and a 95th percentile at 0.45 rather than 0.33. Part of the tail gain on the original set was fitted to it. The held-out set also found an error. One held-out query (Q16-001) was invalid by construction, a pattern the reference answer reads as a literal string, and both designs answered it the same way. But the final design returned wrong answers on three exact-string queries of Q8, which the baseline answered correctly, identically on all three repetitions; all four Q8 queries of the original set were right. The gate of all answers right therefore does not hold for the final design on new queries. The cause was a mismatch of definitions. The unnested store keeps a record as its long strings, unescaped, and a compact shape of the rest, and the reader looked for a phrase in each part on its own, while the reference answer looks in the record's whole JSON text. A Q8 phrase is a random slice of that text, and the three that failed held quotes or escapes, so they lay across parts; none of the four original Q8 phrases did. The fix sends such phrases to a second path, which searches for their longest part and checks the whole record text of each candidate, and leaves every other phrase on the old path. With it, all 28 queries of both sets that use text search match their reference answers, apart from the invalid Q16-001 (checked untimed on a local copy of the store). Every phrase of the original set takes the old path, so the scorecards of X0043 and X0049 stand; the three held-out Q8 queries were not re-timed. Patterns (Q16) are still matched per part, and are right on every valid query of both sets, but the same mismatch could arise for them. Leaving the four queries out changes none of the ratios above beyond rounding.</p>
 <p><i>Other S3 models.</i> <span class="todo">To come.</span></p>
-<p><i>Cold client.</i> The scorecard sets aside start-up and the first query of each class, as a long-running service would (Appendix B.4). Table 10 re-scores the same stored rows as a client that starts fresh: every query timed on its first run, and start-up counted separately. The median gain holds: the final design takes 0.35 (0.32–0.39) of the baseline's time per query under cold timing, against 0.30 under service timing, and look-ups 0.36 (0.32–0.40). The tail does not. X0035 and X0043 build their run locator at start, which takes about 23 seconds per process, and the first queries of a fresh process wait for it. Under cold timing the final design has 26 queries over 5 s against the baseline's 19, and its 95th percentile is no clearly better: 1.28 (0.27–11.0). The locator of X0046b loads in under a second, and its full suite (X0049) shows that this removes the cost: start-up falls to 0.81 s per process, and a fresh client has the same 12 queries over 5 s as the scorecard, against the baseline's 19. Against the baseline under cold timing, X0049 takes 0.335 (0.309–0.355) of the time per query, has 7 fewer queries over 5 s (3 to 12 fewer), and its 95th percentile is 0.79 s against 1.21 s.</p>
+<p><i>Cold client.</i> The scorecard sets aside start-up and the first query of each class, as a long-running service would (Appendix B.4). Table 11 re-scores the same stored rows as a client that starts fresh: every query timed on its first run, and start-up counted separately. The median gain holds: the final design takes 0.35 (0.32–0.39) of the baseline's time per query under cold timing, against 0.30 under service timing, and look-ups 0.36 (0.32–0.40). The tail does not. X0035 and X0043 build their run locator at start, which takes about 23 seconds per process, and the first queries of a fresh process wait for it. Under cold timing the final design has 26 queries over 5 s against the baseline's 19, and its 95th percentile is no clearly better: 1.28 (0.27–11.0). The locator of X0046b loads in under a second, and its full suite (X0049) shows that this removes the cost: start-up falls to 0.81 s per process, and a fresh client has the same 12 queries over 5 s as the scorecard, against the baseline's 19. Against the baseline under cold timing, X0049 takes 0.335 (0.309–0.355) of the time per query, has 7 fewer queries over 5 s (3 to 12 fewer), and its 95th percentile is 0.79 s against 1.21 s.</p>
 <div class="scroll"><table>
-<caption>Table 10: Cold-client view of the same suites: every query timed on its first run, nothing set aside, 3 repetitions in 45 to 48 fresh processes each (X0049: 5 repetitions, 75 processes). In brackets, the service-timing value from the scorecard. Start-up and time to first answer: median per process, with the range.</caption>
+<caption>Table 11: Cold-client view of the same suites: every query timed on its first run, nothing set aside, 3 repetitions in 45 to 48 fresh processes each (X0049: 5 repetitions, 75 processes). In brackets, the service-timing value from the scorecard. Start-up and time to first answer: median per process, with the range.</caption>
 <tr><th>Measure</th><th>Baseline X0033</th><th>X0032</th><th>X0035</th><th>X0043</th><th>Final X0049</th></tr>
 <tr><td>Median query</td><td>0.287 s (0.280)</td><td>0.284 s (0.279)</td><td>0.153 s (0.148)</td><td>0.100 s (0.096)</td><td>0.100 s (0.097)</td></tr>
 <tr><td>95th percentile</td><td>1.21 s (0.77)</td><td>0.51 s (0.50)</td><td>1.65 s (0.33)</td><td>1.54 s (0.25)</td><td>0.79 s (0.25)</td></tr>
@@ -531,9 +544,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <tr><td>Start-up</td><td>0.33 s (0.00–13.5)</td><td>0.27 s (0.00–0.51)</td><td>23.0 s (0.05–28.1)</td><td>22.8 s (0.08–33.2)</td><td>0.81 s (0.08–1.04)</td></tr>
 <tr><td>Time to first answer</td><td>0.42 s (0.01–23.7)</td><td>0.34 s (0.01–0.73)</td><td>23.0 s (0.05–28.2)</td><td>22.8 s (0.09–33.2)</td><td>0.83 s (0.09–1.05)</td></tr>
 </table></div>
-<p><i>Concurrent users.</i> The scorecard runs one query at a time. To see how the design serves several users, one service process per design answered 200 queries from the suite at each of 1, 2, 4 and 8 closed-loop clients, on the same simulated S3, with the same admission rule for both: one query of a scanning class (text search, pattern, structure, conjunction) at a time. All 1,600 answers were right on both designs. Throughput hardly changes with the number of clients (Table 11): the few scanning queries run one at a time and set the wall time, so queries per second measures them rather than look-ups. The latency of the other queries is the better measure. Their 95th percentile rises from 0.63 s at one client to 3.3 s at eight on the baseline, and from 0.23 s to 0.68 s on the final design, which also stays below 10 GB of memory. Each design ran once, and each level holds only 5 scanning queries, so the tail over all queries is noisy: the baseline's 16.5 s at 4 clients is one query.</p>
+<p><i>Concurrent users.</i> The scorecard runs one query at a time. To see how the design serves several users, one service process per design answered 200 queries from the suite at each of 1, 2, 4 and 8 closed-loop clients, on the same simulated S3, with the same admission rule for both: one query of a scanning class (text search, pattern, structure, conjunction) at a time. All 1,600 answers were right on both designs. Throughput hardly changes with the number of clients (Table 12): the few scanning queries run one at a time and set the wall time, so queries per second measures them rather than look-ups. The latency of the other queries is the better measure. Their 95th percentile rises from 0.63 s at one client to 3.3 s at eight on the baseline, and from 0.23 s to 0.68 s on the final design, which also stays below 10 GB of memory. Each design ran once, and each level holds only 5 scanning queries, so the tail over all queries is noisy: the baseline's 16.5 s at 4 clients is one query.</p>
 <div class="scroll"><table>
-<caption>Table 11: One service process under 1 to 8 concurrent clients, 200 queries per level, one run per design. Non-scan p95: the 95th percentile of the 195 queries outside the scanning classes. Requests and GB are those the proxy saw for the whole level.</caption>
+<caption>Table 12: One service process under 1 to 8 concurrent clients, 200 queries per level, one run per design. Non-scan p95: the 95th percentile of the 195 queries outside the scanning classes. Requests and GB are those the proxy saw for the whole level.</caption>
 <tr><th>Clients</th><th>Queries/s<br>base · final</th><th>Median<br>base · final</th><th>Non-scan p95<br>base · final</th><th>Peak memory<br>base · final</th><th>Requests<br>base · final</th><th>GB read<br>base · final</th></tr>
 <tr><td>1</td><td>0.57 · 1.97</td><td>0.24 s · 0.068 s</td><td>0.63 s · 0.23 s</td><td>10.7 · 7.8 GB</td><td>331,849 · 101,544</td><td>75.8 · 41.5</td></tr>
 <tr><td>2</td><td>0.61 · 2.07</td><td>0.22 s · 0.079 s</td><td>0.69 s · 0.32 s</td><td>11.4 · 9.1 GB</td><td>392,461 · 132,542</td><td>81.4 · 55.3</td></tr>
@@ -545,9 +558,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 
 <section class="appx">
 <h2>Appendix F: Results by class</h2>
-<p>No class became slower from baseline to final (Table 12). Look-ups and links gained most. Text searches gained about threefold but remain far from the target.</p>
+<p>No class became slower from baseline to final (Table 13). Look-ups and links gained most. Text searches gained about threefold but remain far from the target.</p>
 <div class="scroll"><table class="nw">
-<caption>Table 12: Median time per class, baseline and final, and the geometric mean of per-query ratios with its 95% interval.</caption>
+<caption>Table 13: Median time per class, baseline and final, and the geometric mean of per-query ratios with its 95% interval.</caption>
 <tr><th>Class</th><th>Queries</th><th>Baseline</th><th>Final</th><th>Final ÷ baseline</th></tr>
 <tr><td>Q1</td><td>121</td><td>0.267 s</td><td>0.053 s</td><td>0.18 (0.15–0.19)</td></tr>
 <tr><td>Q2</td><td>105</td><td>0.370 s</td><td>0.112 s</td><td>0.36 (0.35–0.38)</td></tr>
@@ -572,9 +585,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 
 <section class="appx">
 <h2>Appendix G: What did not work</h2>
-<p>Table 13 lists the ideas of the last phase that were stopped, with the number each was judged on. They fall into three groups. Moving work into the engine's own structures was slower on S3 or would not fit. Making the store smaller by adding a step on the read path cost a round trip per step. Finer text indexes helped one or two queries each, too few to meet the stop rule.</p>
+<p>Table 14 lists the ideas of the last phase that were stopped, with the number each was judged on. They fall into three groups. Moving work into the engine's own structures was slower on S3 or would not fit. Making the store smaller by adding a step on the read path cost a round trip per step. Finer text indexes helped one or two queries each, too few to meet the stop rule.</p>
 <div class="scroll"><table>
-<caption>Table 13: Ideas that reached a screen or pilot late in the loop or after it, and were not kept.</caption>
+<caption>Table 14: Ideas that reached a screen or pilot late in the loop or after it, and were not kept.</caption>
 <tr><th>Idea</th><th class="l">What it tried</th><th class="l">Stopped at</th><th class="l">What we measured</th></tr>
 <tr><td>X0036</td><td class="l">look-up tables in one DuckDB database file on S3</td><td class="l">pilot</td><td class="l">0.90 to 0.94 of the best on first runs, against a gate of 0.85; 11% larger</td></tr>
 <tr><td>X0037</td><td class="l">route each class to the reader settings best for it</td><td class="l">screen</td><td class="l">0.99 in cross-validation: most per-class winners were noise</td></tr>
@@ -601,7 +614,7 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <figcaption>Figure 8: The twelve queries over 5 s in the final design. Bars are the median of three repetitions. Hover for the shape of each query and its numbers.</figcaption>
 </figure>
 <p>No query runs at its floor; all are 2 to 5 times above it. They fall into two groups. Six cannot go under 5 s on this layout with any reader. Five are text searches over all text: the word index cannot narrow their candidates further (using more of a pattern's words removes nothing), and their floors are 7.4 to 18.9 s. Even an ideal index would leave four of them at 6.5 to 10.4 s, because the matches themselves are that large. The four dense ones are also bound by the CPU: decompressing and matching runs at about 1 GB/s on 16 threads, half the modelled bandwidth. The sixth, a count over every steps file, is slow only as the first query of a fresh process, when it makes about 28,000 requests; in a warm process it takes 3.3 s.</p>
-<p>The other six have floors of 1 to 3 s and are bound by the reader: it runs phases one after another (the long-word tables before the texts; the three searches of a Q13 query in turn), and keeps too few requests in flight, 15 to 28 where the model allows hundreds. The record-level index of X0044, not kept, takes three of them under 5 s. A reader that overlaps the phases of a text search (X0079) cut the dense queries by 10% to 45% in its pilot (Q4-001 from 34.9 to 19.0 s, Q16-000 from 48.7 to 39.3 s) but took at most one query under 5 s, and the variant with more requests in flight used 1.3 GB more memory; it failed its gate (Table 13). These six are the clearest target for further work: their floors say a reader could answer them in 1 to 3 s.</p>
+<p>The other six have floors of 1 to 3 s and are bound by the reader: it runs phases one after another (the long-word tables before the texts; the three searches of a Q13 query in turn), and keeps too few requests in flight, 15 to 28 where the model allows hundreds. The record-level index of X0044, not kept, takes three of them under 5 s. A reader that overlaps the phases of a text search (X0079) cut the dense queries by 10% to 45% in its pilot (Q4-001 from 34.9 to 19.0 s, Q16-000 from 48.7 to 39.3 s) but took at most one query under 5 s, and the variant with more requests in flight used 1.3 GB more memory; it failed its gate (Table 14). These six are the clearest target for further work: their floors say a reader could answer them in 1 to 3 s.</p>
 </section>
 
 <section class="appx">
@@ -619,7 +632,7 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <p><i>The S3 model is a model.</i> Its first byte is fixed at 30 ms with no slow tail, errors or throttling, and its total bandwidth is set by this machine, not a cloud network. Ratios between designs are more robust than absolute times; Appendix E tests both.</p>
 <p><i>One machine, one workload.</i> All runs shared one machine under a memory guard. The text classes, which decide the slow-query count, have only 2 to 5 queries each, and SWE-ZERO dominates the runs.</p>
 <p><i>Selection on the same queries.</i> The best design was chosen on the same 587 queries it is reported on. The held-out set in Appendix E addresses this.</p>
-<p><i>A service, not a client.</i> The scorecard assumes a long-running service. A client that starts fresh pays the start-up of Table 10, and under cold timing the final design's tail is not better than the baseline's.</p>
+<p><i>A service, not a client.</i> The scorecard assumes a long-running service. A client that starts fresh pays the start-up of Table 11, and under cold timing the final design's tail is not better than the baseline's.</p>
 <p><i>Few repetitions.</i> Suites stopped after 3 repetitions once the comparison was settled, so some intervals are coarse.</p>
 <p><i>Hypotheses not pre-registered.</i> H1 to H4 guided the queue but were not fixed as formal tests before the loop, and the rules changed during it (Appendix J).</p>
 
@@ -632,7 +645,7 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <section class="appx">
 <h2>Appendix J: Departures from the rules</h2>
 <div class="scroll"><table>
-<caption>Table 14: Where the loop departed from the rules of Table 6, and why.</caption>
+<caption>Table 15: Where the loop departed from the rules of Table 6, and why.</caption>
 <tr><th>What</th><th class="l">Departure</th><th class="l">Decided by</th></tr>
 <tr><td>Timing rules</td><td class="l">first-run timing, then the per-class warm-up rule, introduced during the loop; every suite re-scored; X0009 and X0018 changed from keep to discard</td><td class="l">person, on evidence of cache effects</td></tr>
 <tr><td>Stop rule</td><td class="l">"at least 3 fewer queries over 5 s" added as a fourth criterion during the loop</td><td class="l">person</td></tr>
@@ -647,7 +660,7 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <section class="appx">
 <h2>Appendix K: All ideas</h2>
 <div class="scroll"><table>
-<caption>Table 15: Every idea in the queue, with how far it went.</caption>
+<caption>Table 16: Every idea in the queue, with how far it went.</caption>
 <tr><th>Idea</th><th class="l">What it tried</th><th class="l">Outcome</th></tr>
 <tr><td>X0001</td><td class="l">baseline: indexed Parquet store on S3</td><td class="l">reference (measured as X0033)</td></tr>
 <tr><td>X0002</td><td class="l">each string once; one merged word index</td><td class="l">kept: store 0.70</td></tr>
@@ -662,9 +675,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <tr><td>X0017, X0019–X0027</td><td class="l">memory floor; fixes and combinations; faster text matching; three-letter maps; shared strings; stronger compression</td><td class="l">dropped at screen or pilot</td></tr>
 <tr><td>X0028–X0034, X0038–X0041</td><td class="l">re-measures of earlier designs when the S3 model gained bandwidth limits</td><td class="l">X0032 (X0014) became the best; X0028 (X0018) discarded for memory; X0029, X0031, X0034 re-run for this report</td></tr>
 <tr><td>X0035</td><td class="l">decode only the columns a query names</td><td class="l">kept</td></tr>
-<tr><td>X0036, X0037</td><td class="l">DuckDB database file; per-class route</td><td class="l">stopped (Table 13)</td></tr>
+<tr><td>X0036, X0037</td><td class="l">DuckDB database file; per-class route</td><td class="l">stopped (Table 14)</td></tr>
 <tr><td>X0043</td><td class="l">preload every steps footer into DuckDB's caches</td><td class="l">kept; final best</td></tr>
-<tr><td>X0042, X0044–X0046, X0048</td><td class="l">compaction; text indexes; engine full-text search; sorted files</td><td class="l">stopped (Table 13)</td></tr>
+<tr><td>X0042, X0044–X0046, X0048</td><td class="l">compaction; text indexes; engine full-text search; sorted files</td><td class="l">stopped (Table 14)</td></tr>
 <tr><td>X0047</td><td class="l">one row per run with nested steps</td><td class="l">dropped: look-ups already fast</td></tr>
 <tr><td>X0046b</td><td class="l">run locator as a DuckDB table</td><td class="l">merged as a simplification</td></tr>
 </table></div>
@@ -672,9 +685,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 
 <section class="appx">
 <h2>Appendix L: Cost</h2>
-<p>Table 16 prices both designs at assumed S3 Standard list prices (us-east-1, December 2026): $0.023 per GB-month of storage, $0.0004 per 1,000 GET requests, and no charge for transfer within a region. Request counts are those of the scorecard, counted on the second run of each query; a client without caches makes more requests (for X0043, 259,509 instead of 153,191 for one pass, or $0.104 instead of $0.061).</p>
+<p>Table 17 prices both designs at assumed S3 Standard list prices (us-east-1, December 2026): $0.023 per GB-month of storage, $0.0004 per 1,000 GET requests, and no charge for transfer within a region. Request counts are those of the scorecard, counted on the second run of each query; a client without caches makes more requests (for X0043, 259,509 instead of 153,191 for one pass, or $0.104 instead of $0.061).</p>
 <div class="scroll"><table>
-<caption>Table 16: Cost of storage and of queries.</caption>
+<caption>Table 17: Cost of storage and of queries.</caption>
 <tr><th>Measure</th><th>Baseline X0033</th><th>Final X0043</th></tr>
 <tr><td>Storage per month</td><td>182.4 GB, $4.20</td><td>137.8 GB, $3.17</td></tr>
 <tr><td>One pass of the 587 queries</td><td>535,463 requests, 212 GB read, $0.214</td><td>153,191 requests, 127 GB read, $0.061</td></tr>
@@ -692,7 +705,7 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 
 <section class="appx">
 <h2>Appendix M: Reproducibility</h2>
-<p>Python 3.12.10, DuckDB 2.0.1, PyArrow 26.0.1, NumPy 2.5.5, zstandard 0.26.0; macOS 26.6.2 on an Apple M4 Max with 16 cores and 64 GB. Every experiment keeps its command, commit and code patch, one row per query and repetition, job events, a log of every S3 request, and its scorecard. Kept code: X0035 at c1e5e8d, X0043 at 788223b, X0046b merged at 50ae13e. X0044 is on branch <code>exp/x-textidx</code> at b72317e.</p>
+<p>Python 3.12.10, DuckDB 2.0.1, PyArrow 26.0.1, NumPy 2.5.5, zstandard 0.26.0; macOS 26.6.2 on an Apple M4 Max with 16 cores and 64 GB. Every experiment keeps its command, commit and code patch, one row per query and repetition, job events, a log of every S3 request, and its scorecard. Kept code: X0035 at 3749f11 (its idea, c1e5e8d, merged with main), X0043 at 788223b, X0046b merged at 50ae13e. X0044 is on branch <code>exp/x-textidx</code> at b72317e.</p>
 <pre># simulated S3: local server behind the counting proxy, loopback only
 python -m trace_db.bench.s3local serve DIR --delay-ms 30
 # one suite (resumable), then its scorecard and decision

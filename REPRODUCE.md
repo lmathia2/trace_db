@@ -396,5 +396,4 @@ pass of the 587 queries.
   recorded. Running `service baseline` from main uses the baseline reader of main instead.
 - The figures of the paper were drawn from these results by hand-written page code; there is no script that
   regenerates the HTML.
-- The paper cites X0035 at `c1e5e8d`, the commit of the idea; the suite ran on `3749f11`, the merge of main into its
-  branch, which is the tag X0035.
+- X0035 ran on `3749f11`, the merge of main into its branch (tag X0035); the idea itself is commit `c1e5e8d`.
