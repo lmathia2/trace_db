@@ -32,8 +32,13 @@ EDGE_GROUPS = 400  # row groups worth reading for a word of which only the begin
 Word = tuple[str, bool, bool]
 OWN_LISTS_BELOW = 0.5  # share of all shards under which the shards' own word lists are cheaper than the vocabulary
 FINGERPRINT_ABOVE = 2000  # strings with very long words left after all other words: fewer are simply looked at
-# the steps columns the search queries read through ``_steps(name=...)`` (``_spans_with``, ``_search_errtext``)
-STEP_COLS = ("trace_id", "span_id", "step", "source", "record_id", "gen_ai_tool_call_result_id")
+# the steps columns (and the id columns that may name a hit record) that the search queries read through
+# ``_steps(name=...)``: ``_spans_with`` (Q8, Q10, Q13, Q16) and ``_search_errtext`` (Q4)
+STEP_COLS = {
+    "spans": (("trace_id", "span_id", "step", "source", "record_id"), ("record_id",)),
+    "errtext": (("trace_id", "source", "record_id", "gen_ai_tool_call_result_id"),
+                ("record_id", "gen_ai_tool_call_result_id")),
+}  # fmt: skip
 EMPTY_HITS = pa.table({"shard": pa.array([], pa.int32()), "text": pa.array([], pa.int32())})
 
 
@@ -863,14 +868,21 @@ class UnnestedConn(IndexedConn):
 
     # ------------------------------------------------------------------- streamed search (``text_overlap``)
 
-    def _steps_of(self, s: int, records: pa.Array) -> pa.Table:
-        """The steps rows of shard ``s`` that name one of these records (as record or as tool result), with the
-        columns the search queries use (``STEP_COLS``), on a cursor of its own."""
-        cols = ", ".join(STEP_COLS)
-        sql = (
-            f"SELECT {cols}, shard FROM {IndexedConn._steps(self, [s])} "
-            "WHERE record_id IN (SELECT unnest($1)) OR gen_ai_tool_call_result_id IN (SELECT unnest($1))"
-        )
+    _steps_for = "spans"  # which query reads the hits' steps rows (``STEP_COLS``)
+
+    def _search(self, p: dict[str, Any]) -> list[tuple[Any, ...]]:
+        self._steps_for = "errtext" if self.ERRTEXT and self.has_errtext and p["phrase"] else "spans"
+        try:
+            return super()._search(p)
+        finally:
+            self._steps_for = "spans"
+
+    def _steps_of(self, s: int, records: pa.Array, use: str) -> pa.Table:
+        """The steps rows of shard ``s`` that name one of these records, with only the columns the query that reads
+        them uses (``STEP_COLS``), on a cursor of its own."""
+        cols, keys = STEP_COLS[use]
+        named = " OR ".join(f"{k} IN (SELECT unnest($1))" for k in keys)
+        sql = f"SELECT {', '.join(cols)}, shard FROM {IndexedConn._steps(self, [s])} WHERE {named}"
         cur = self.con.cursor()
         try:
             return cur.sql(sql, params=[records.to_pylist()]).to_arrow_table()
@@ -885,12 +897,13 @@ class UnnestedConn(IndexedConn):
         held: list[Future[pa.Table]] = []
         steps: list[Future[pa.Table]] = []
         lock = threading.Lock()
+        use = self._steps_for
 
         def chain(s: int, strings: list[pa.Array]) -> pa.Table:
             t = self._holders(s, strings)
             if t.num_rows:
                 with lock:
-                    steps.append(ovs.submit(self._steps_of, s, t.column("text")))
+                    steps.append(ovs.submit(self._steps_of, s, t.column("text"), use))
             return t
 
         def shard_done(s: int, strings: list[pa.Array]) -> None:
