@@ -152,15 +152,22 @@ def _job(a: dict[str, Any]) -> int:
     return len(a["queries"])
 
 
-def _proxy(owner: str, port: int, *, strict: bool = False) -> tuple[subprocess.Popen[bytes] | None, int]:
+def _proxy_cmd(port: int, model: dict[str, Any] | None) -> list[str]:
+    """The command of a proxy: the default model, or the experiment's own (``s3_model``)."""
+    extra = ["--model-json", json.dumps(model)] if model else []
+    return [sys.executable, "-m", "trace_db.bench.s3local", "proxy", "--port", str(port), *extra]
+
+
+def _proxy(owner: str, port: int, *, strict: bool = False,
+           model: dict[str, Any] | None = None) -> tuple[subprocess.Popen[bytes] | None, int]:  # fmt: skip
     """Claim a proxy port for ``owner`` (the experiment) and make sure a proxy runs on it. Returns the proxy process
     (None if one this experiment left behind is reused) and the port actually used: the first free unclaimed port
     from ``port`` on. A proxy someone else claimed, or that nobody claimed, is never shared (``strict``: an error)."""
     port, reuse = ports.acquire(owner, port, strict=strict)
     if reuse:
         return None, port
-    p = subprocess.Popen([sys.executable, "-m", "trace_db.bench.s3local", "proxy", "--port", str(port)],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)  # fmt: skip
+    p = subprocess.Popen(_proxy_cmd(port, model), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)  # fmt: skip
     if not _wait_up(port):
         p.kill()
         ports.release(port, owner)
@@ -198,16 +205,16 @@ def _stop_proxy(proxy: subprocess.Popen[bytes] | None, port: int) -> None:
         time.sleep(0.2)
 
 
-def ensure_proxy(proxy: subprocess.Popen[bytes] | None, port: int, owner: str,
-                 log: ledger.Arm | None = None) -> tuple[subprocess.Popen[bytes] | None, bool]:  # fmt: skip
+def ensure_proxy(proxy: subprocess.Popen[bytes] | None, port: int, owner: str, log: ledger.Arm | None = None,
+                 model: dict[str, Any] | None = None) -> tuple[subprocess.Popen[bytes] | None, bool]:  # fmt: skip
     """Check the proxy with a cheap request (a few seconds); if it does not answer, restart it on the same port (we
     own the claim) and record a ``proxy_restart`` event. Returns the proxy process and whether it was restarted."""
     if s3local.healthy(port):
         return proxy, False
     t0 = time.time()
     _stop_proxy(proxy, port)
-    p = subprocess.Popen([sys.executable, "-m", "trace_db.bench.s3local", "proxy", "--port", str(port)],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)  # fmt: skip
+    p = subprocess.Popen(_proxy_cmd(port, model), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)  # fmt: skip
     ok = _wait_up(port) and s3local.healthy(port)
     if log is not None:
         log.event("proxy_restart", port=port, ok=ok, seconds=round(time.time() - t0, 1), pid=p.pid)
@@ -218,8 +225,8 @@ def ensure_proxy(proxy: subprocess.Popen[bytes] | None, port: int, owner: str,
 
 
 def _requeue_if_proxy_died(proxy: subprocess.Popen[bytes] | None, port: int, owner: str, log: ledger.Arm, rep: int,
-                           chunk: list[dict[str, Any]], a: dict[str, Any],
-                           limits: guarded.Limits) -> subprocess.Popen[bytes] | None:  # fmt: skip
+                           chunk: list[dict[str, Any]], a: dict[str, Any], limits: guarded.Limits,
+                           model: dict[str, Any] | None = None) -> subprocess.Popen[bytes] | None:  # fmt: skip
     """After a job: if the proxy is down now, the failed queries of the job failed because of it, not the reader's:
     mark them transient (a resume reruns them), restart the proxy, and run them again once."""
     if s3local.healthy(port):
@@ -231,7 +238,7 @@ def _requeue_if_proxy_died(proxy: subprocess.Popen[bytes] | None, port: int, own
         log.query({"qid": r["qid"], "class": r["class"], "variant": r.get("variant"), "rep": rep, "s": None,
                    "right": False, "digest": None,
                    "error": f"TimeoutError: simulated S3 proxy was down ({r['error'][:100]})"})  # fmt: skip
-    proxy, _ = ensure_proxy(proxy, port, owner, log)
+    proxy, _ = ensure_proxy(proxy, port, owner, log, model)
     again = [q for q in chunk if q["qid"] in {r["qid"] for r in bad}]
     if again:
         _guarded(guarded.Job(f"{owner}-{rep}-redo", a | {"queries": again}, int(13 * GB)), limits)
@@ -308,7 +315,9 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
     qs = [q for q in queries() if not only or q["qid"] in only]
     os.environ["TRACE_DB_NICE"] = "0"  # timed: normal CPU priority, never paused by the governor
     slot = _take_timed_slot()
-    proxy, port = _proxy(exp_id, port, strict=strict)
+    model = exp.meta.get("s3_model")  # the experiment's own S3 model, if it has one
+    inst = ledger.instrument_of(exp.meta) if model else s3local.INSTRUMENT
+    proxy, port = _proxy(exp_id, port, strict=strict, model=model)
     rj = ledger.ROOT / exp_id / ("run.json" if arm == "main" else f"run-{arm}.json")
     rj.write_text(json.dumps((json.loads(rj.read_text()) if rj.exists() else {"pid": os.getpid(), "at": time.time()})
                              | {"port": port, "arm": arm}))  # fmt: skip
@@ -323,22 +332,22 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
             for i in range(0, len(todo), CHUNK):
                 chunk = todo[i : i + CHUNK]
                 a = {"exp": exp_id, "arm": arm, "spec": spec, "port": port, "rep": rep}
-                proxy, _ = ensure_proxy(proxy, port, exp_id, log)
+                proxy, _ = ensure_proxy(proxy, port, exp_id, log, model)
                 est = _estimate(seen, chunk[0]["qid"], i if len(todo) == len(qs) else -1)  # same split only
                 r = _guarded(guarded.Job(f"{exp_id}-{rep}-{i}", a | {"queries": chunk}, est), limits)
                 log.event("job", rep=rep, chunk=i, first=chunk[0]["qid"], status=r.status,
                           peak_gb=round(r.peak / GB, 2), reserved_gb=round(est / GB, 1),
                           load=round(os.getloadavg()[0], 1), port=port,
-                          instrument=s3local.INSTRUMENT, exclusive=ports.holds(port, exp_id))  # fmt: skip
-                proxy = _requeue_if_proxy_died(proxy, port, exp_id, log, rep, chunk, a, limits)
+                          instrument=inst, exclusive=ports.holds(port, exp_id))  # fmt: skip
+                proxy = _requeue_if_proxy_died(proxy, port, exp_id, log, rep, chunk, a, limits, model)
                 if r.status == "ok":
                     continue
                 have = {x["qid"] for x in ledger.dedupe(log.rows()) if x.get("rep") == rep and not ledger.transient(x)}
                 for q in (q for q in chunk if q["qid"] not in have):
-                    proxy, _ = ensure_proxy(proxy, port, exp_id, log)
+                    proxy, _ = ensure_proxy(proxy, port, exp_id, log, model)
                     r1 = _guarded(guarded.Job(q["qid"], a | {"queries": [q]}, int(13 * GB)), limits)
                     log.event("job", rep=rep, qid=q["qid"], status=r1.status, peak_gb=round(r1.peak / GB, 2),
-                              port=port, instrument=s3local.INSTRUMENT,
+                              port=port, instrument=inst,
                               exclusive=ports.holds(port, exp_id))  # fmt: skip
                     if r1.status != "ok":
                         log.query({"qid": q["qid"], "class": q["class"], "variant": q["params"].get("variant"),
@@ -363,8 +372,11 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
 
 def launch(exp_id: str, title: str, question: str, spec: dict[str, Any], *, parent: str | None, store_gb: float,
            index_gb: float, reps: int = 5, port: int = 8400,
-           remeasure_of: str | None = None, evaluate_against: str | None = None) -> dict[str, Any]:  # fmt: skip
+           remeasure_of: str | None = None, evaluate_against: str | None = None,
+           s3_model: dict[str, Any] | None = None, only: list[str] | None = None) -> dict[str, Any]:  # fmt: skip
     """Make the experiment, mark it running in the queue, run the suite, score it and decide keep or discard.
+    ``s3_model``: a simulated S3 model of its own for this experiment (instrument ``s3-v5/<label>``, see
+    ``s3local.override_tag``); ``only``: the qids to run (a fixed subset).
     With ``evaluate_against`` (an evaluation run, not a loop candidate): all ``reps`` repetitions run (no early stop),
     the result is compared with that experiment (``ledger.evaluate``: vs_<id>.json, the verdict ``decide`` would
     give, information only) and best.json and decisions.jsonl are never touched."""
@@ -372,11 +384,13 @@ def launch(exp_id: str, title: str, question: str, spec: dict[str, Any], *, pare
         exp = ledger.load(exp_id)  # resume: repetitions and chunks already written are skipped
     else:
         exp = ledger.start(title, question, {"main": spec | {"store_gb": store_gb, "index_gb": index_gb}},
-                           parent=parent, queries=QUERIES, exp_id=exp_id, total=reps * len(queries()),
+                           parent=parent, queries=QUERIES, exp_id=exp_id,
+                           total=reps * sum(1 for q in queries() if not only or q["qid"] in only),
+                           s3_model=s3_model,
                            command=[sys.executable, "-m", "trace_db.bench.suite", exp_id])  # fmt: skip
     (ledger.ROOT / exp_id / "run.json").write_text(json.dumps({"pid": os.getpid(), "port": port, "at": time.time()}))
     ledger.set_status(exp_id, "running", started=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-    run(exp_id, spec, reps=reps, port=port, force_reps=bool(evaluate_against))  # run.json: the port claimed
+    run(exp_id, spec, reps=reps, port=port, only=only, force_reps=bool(evaluate_against))  # run.json: the port claimed
     # decide only against a decided parent
     while (
         parent and not remeasure_of and not evaluate_against and not (ledger.ROOT / parent / "scorecard.json").exists()
@@ -434,7 +448,7 @@ def main() -> None:
     e = next(x for x in ledger.queue() if x["id"] == a.exp)
     launch(a.exp, e["title"], e["question"], e["spec"], parent=e.get("parent"), store_gb=e["store_gb"],
            index_gb=e["index_gb"], reps=a.reps, port=a.port, remeasure_of=e.get("remeasure_of"),
-           evaluate_against=e.get("evaluate_against"))  # fmt: skip
+           evaluate_against=e.get("evaluate_against"), s3_model=e.get("s3_model"), only=e.get("only"))  # fmt: skip
 
 
 if __name__ == "__main__":

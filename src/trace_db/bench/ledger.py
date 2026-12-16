@@ -224,8 +224,11 @@ def start(
     command: list[str] | None = None,
     exp_id: str | None = None,
     total: int | None = None,
+    s3_model: dict[str, Any] | None = None,
 ) -> Experiment:
-    """Create the experiment folder and record everything needed to run it again."""
+    """Create the experiment folder and record everything needed to run it again. ``s3_model``: a model of its own
+    for the simulated S3 (``s3local.override_model``); its instrument is ``s3local.override_tag`` of it, so the
+    experiment is comparable only with experiments of the same model."""
     eid = exp_id or _next_id()
     warm = warmup.info() if s3local.INSTRUMENT in warmup.INSTRUMENTS and warmup.PATH.exists() else None  # service mode
     d = ROOT / eid
@@ -242,9 +245,10 @@ def start(
             "total": total,
             "status": "running",
             "started": _now(),
-            "instrument": s3local.INSTRUMENT,
-            "instrument_model": s3local.MODEL,
+            "instrument": s3local.override_tag(s3_model) if s3_model else s3local.INSTRUMENT,
+            "instrument_model": s3local.override_model(s3_model) if s3_model else s3local.MODEL,
             "warmup": warm,
+            **({"s3_model": s3_model} if s3_model else {}),
         }
     )
     patch = _sh("git", "diff", "HEAD")

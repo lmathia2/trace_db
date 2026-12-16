@@ -71,3 +71,25 @@ def test_requests_log_is_appended_as_frames(tmp_path: Path, monkeypatch: pytest.
     raw = (arm.dir / "requests.jsonl.zst").read_bytes()
     lines = zstandard.ZstdDecompressor().stream_reader(io.BytesIO(raw), read_across_frames=True).read().splitlines()
     assert [json.loads(x)["qid"] for x in lines] == ["Q1", "Q2"]
+
+
+def test_tail_delays_are_seeded_lognormal_and_default_is_fixed() -> None:
+    head = b"GET /traces/a/strings-0001.parquet HTTP/1.1\r\nHost: x\r\nRange: bytes=0-99\r\n\r\n"
+    assert s3local.first_byte_s(s3local.MODEL, head) == 0.030  # no tail: the fixed wait, as before
+    m = s3local.override_model({"first_byte_ms": 30, "tail_p99_ms": 250, "tail_seed": 3})
+    heads = [f"GET /traces/a/f-{i}.parquet HTTP/1.1\r\nRange: bytes=0-{i}\r\nX-Amz-Date: {i}\r\n\r\n".encode()
+             for i in range(20000)]  # fmt: skip
+    ds = sorted(s3local.first_byte_s(m, h) for h in heads)
+    assert ds == sorted(s3local.first_byte_s(m, h) for h in heads)  # same seed, same delays
+    assert ds[len(ds) // 2] == pytest.approx(0.030, rel=0.05)
+    assert ds[int(0.99 * len(ds))] == pytest.approx(0.250, rel=0.15)
+    other = s3local.override_model({"first_byte_ms": 30, "tail_p99_ms": 250, "tail_seed": 4})
+    assert s3local.first_byte_s(other, heads[0]) != s3local.first_byte_s(m, heads[0])
+
+
+def test_override_tag_and_validation() -> None:
+    assert s3local.override_tag({"label": "lat10", "first_byte_ms": 10}) == f"{s3local.INSTRUMENT}/lat10"
+    assert s3local.override_tag({"total_mb_s": 1000}) == f"{s3local.INSTRUMENT}/total_mb_s=1000"
+    assert s3local.override_model(None) == s3local.MODEL
+    with pytest.raises(ValueError):
+        s3local.override_model({"bogus": 1})

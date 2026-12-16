@@ -19,9 +19,11 @@ import hashlib
 import hmac
 import http.client
 import json
+import math
 import os
 import signal
 import socket
+import statistics
 import subprocess
 import sys
 import threading
@@ -125,6 +127,47 @@ MODEL: dict[str, float] = {
 }
 WORKERS = int(os.environ.get("TRACE_DB_PROXY_WORKERS", "6"))
 
+# Sensitivity studies: an experiment may carry its own model (``override``), a dict of MODEL keys plus the optional
+# latency tail. With ``tail_p99_ms`` the first-byte wait of each request is lognormal with median ``first_byte_ms`` and
+# 99th percentile ``tail_p99_ms``; ``tail_seed`` picks the draw (default 0). Without it the wait is fixed, as before.
+OVERRIDE_KEYS = (*MODEL, "tail_p99_ms", "tail_seed")
+_Z99 = statistics.NormalDist().inv_cdf(0.99)
+
+
+def first_byte_s(model: dict[str, float], head: bytes) -> float:
+    """Seconds to wait before a request is passed on. With a tail, the draw is a pure function of the seed and of the
+    request (request line and Range header, not the signature or date), so the same seed gives the same delays for
+    the same requests whatever the order, worker or connection they arrive on."""
+    median = model["first_byte_ms"] / 1000
+    p99 = model.get("tail_p99_ms")
+    if not p99 or p99 <= model["first_byte_ms"]:
+        return median
+    key = head.split(b"\r\n", 1)[0]
+    for line in head.split(b"\r\n")[1:]:
+        if line.lower().startswith(b"range:"):
+            key += b"|" + line.strip().lower()
+    h = hashlib.sha256(f"{int(model.get('tail_seed', 0))}|".encode() + key).digest()
+    u = (int.from_bytes(h[:8], "big") + 0.5) / 2**64  # uniform in (0, 1)
+    sigma = math.log(p99 / model["first_byte_ms"]) / _Z99
+    return median * math.exp(sigma * statistics.NormalDist().inv_cdf(u))
+
+
+def override_tag(override: dict[str, Any]) -> str:
+    """The instrument of an experiment with its own model: ``s3-v5/<label>`` (the label, or the changed values)."""
+    label = override.get("label") or "-".join(
+        f"{k}={override[k]:g}" for k in OVERRIDE_KEYS if k in override and override[k] != MODEL.get(k)
+    )
+    return f"{INSTRUMENT}/{label}"
+
+
+def override_model(override: dict[str, Any] | None) -> dict[str, float]:
+    """MODEL with the override applied (unknown keys are refused); a plain copy of MODEL without one."""
+    extra = {k: float(v) for k, v in (override or {}).items() if k != "label"}
+    bad = sorted(set(extra) - set(OVERRIDE_KEYS))
+    if bad:
+        raise ValueError(f"unknown model keys {bad}; allowed: {list(OVERRIDE_KEYS)}")
+    return dict(MODEL) | extra
+
 
 class Proxy:
     """One worker of the proxy. Bytes go through three token buckets, each a "free at" time that the next reservation
@@ -172,7 +215,7 @@ class Proxy:
             kind = {"GET": "gets", "HEAD": "heads", "PUT": "puts"}.get(verb)
             if kind:
                 self.n[kind] += 1
-            wait = self.model["first_byte_ms"] / 1000
+            wait = first_byte_s(self.model, head)
             if verb in ("GET", "HEAD"):  # the request rate of the prefix: each request takes the next free slot
                 wait = max(wait, self.rate.take(1 / self.model["gets_per_s"]) - 1 / self.model["gets_per_s"])
             await asyncio.sleep(wait)
@@ -726,15 +769,15 @@ def main() -> None:
     ap.add_argument("--conn-mb-s", type=float, default=MODEL["conn_mb_s"])
     ap.add_argument("--total-mb-s", type=float, default=MODEL["total_mb_s"])
     ap.add_argument("--gets-per-s", type=float, default=MODEL["gets_per_s"])
+    ap.add_argument("--model-json", help="a model override (OVERRIDE_KEYS) as JSON, applied over the flags above")
     ap.add_argument("--owner", help="claim the port in the port registry under this name (experiment id or tool)")
     a = ap.parse_args()
     if a.cmd == "proxy":
-        proxy(
-            a.port,
-            a.delay_ms,
-            a.owner,
-            MODEL | {"conn_mb_s": a.conn_mb_s, "total_mb_s": a.total_mb_s, "gets_per_s": a.gets_per_s},
-        )
+        if a.model_json:  # a model override replaces the flags above
+            model = override_model(json.loads(a.model_json))
+        else:
+            model = MODEL | {"conn_mb_s": a.conn_mb_s, "total_mb_s": a.total_mb_s, "gets_per_s": a.gets_per_s}
+        proxy(a.port, model["first_byte_ms"] if a.model_json else a.delay_ms, a.owner, model)
     elif a.directory is None:
         raise SystemExit("serve needs a directory")
     else:
