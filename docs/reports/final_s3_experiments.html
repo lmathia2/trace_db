@@ -90,19 +90,27 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 </figure>
 
 <h3>2.3 Queries</h3>
-<p>The 587 queries fall into seventeen classes (Table 2). They were drawn from the data with a fixed seed, and a separate program that shares no code with any store worked out every answer in advance. For the scorecard, classes Q1, Q2 and Q7 count as look-ups (346 queries) and all others as scans. Applied to the run in Figure 2, Q1 returns its 19 steps in order; Q2 for step 6 returns the messages that call received, 1,019 tokens of which 770 had been sent before; Q5 returns the chain of steps 2 to 4, two failed calls and a successful one with identical input; and Q7 rebuilds the original document byte for byte. The text-search classes (Q4, Q8, Q13, Q16) search all 1.33 TB for a phrase, exact string or pattern. This report names queries by id and describes them by shape. It quotes no query strings, answers or trace text.</p>
+<p>The 587 queries fall into seventeen classes (Table 2). They were drawn from the data with a fixed seed, and a separate program that shares no code with any store worked out every answer in advance. For the scorecard, classes Q1, Q2 and Q7 count as look-ups (346 queries) and all others as scans. Applied to the run in Figure 2, Q1 returns its 19 steps in order; Q2 for step 6 returns the messages that call received, 1,019 tokens of which 770 had been sent before; Q5 returns the chain of steps 2 to 4, two failed calls and a successful one with identical input; and Q7 rebuilds the original document byte for byte. The text-search classes (Q4, Q8, Q13, Q16) search all 1.33 TB for a phrase, exact string or pattern. Elsewhere this report names queries by id. It shows search phrases only where they are generic error messages, and no answers or trace text.</p>
 <div class="scroll"><table class="nw">
-<caption>Table 2: The 587 queries, by class.</caption>
-<tr><th>Class</th><th class="l">What it returns</th><th>Queries</th><th>Class</th><th class="l">What it returns</th><th>Queries</th></tr>
-<tr><td>Q1</td><td class="l">every step of a run</td><td>121</td><td>Q10</td><td class="l">order of events in a run</td><td>12</td></tr>
-<tr><td>Q2</td><td class="l">one call's full input</td><td>105</td><td>Q11</td><td class="l">steps around a step</td><td>36</td></tr>
-<tr><td>Q3</td><td class="l">steps by filters</td><td>34</td><td>Q12</td><td class="l">parent and sibling links</td><td>4</td></tr>
-<tr><td>Q4</td><td class="l">phrase search over all text</td><td>5</td><td>Q13</td><td class="l">combined conditions in a run</td><td>4</td></tr>
-<tr><td>Q5</td><td class="l">retries of a run</td><td>90</td><td>Q14</td><td class="l">follow a tool result</td><td>8</td></tr>
-<tr><td>Q6</td><td class="l">counts over all runs</td><td>4</td><td>Q15</td><td class="l">all runs of a task</td><td>9</td></tr>
-<tr><td>Q7</td><td class="l">rebuild a run, byte for byte</td><td>120</td><td>Q16</td><td class="l">pattern search over all text</td><td>2</td></tr>
-<tr><td>Q8</td><td class="l">exact string or id</td><td>17</td><td>Q17</td><td class="l">trend over time</td><td>3</td></tr>
-<tr><td>Q9</td><td class="l">numeric range and largest items</td><td>13</td><td></td><td></td><td></td></tr>
+<caption>Table 2: The 587 queries, by class, with one real query of each class. Identifiers are shown as ⟨run id⟩, ⟨step id⟩ and ⟨task id⟩; the Q8 string, copied from a trace, is not shown.</caption>
+<tr><th>Class</th><th class="l">What it returns</th><th class="l">Example</th><th>Queries</th></tr>
+<tr><td>Q1</td><td class="l">every step of a run, in order</td><td class="l" style="white-space:normal">Open run ⟨run id⟩.</td><td>121</td></tr>
+<tr><td>Q2</td><td class="l">one call's full input</td><td class="l" style="white-space:normal">The messages model call ⟨step id⟩ of run ⟨run id⟩ received.</td><td>105</td></tr>
+<tr><td>Q3</td><td class="l">steps by filters</td><td class="l" style="white-space:normal">Model calls to Kimi-K2.5 that ended in an error on 9 April 2026.</td><td>34</td></tr>
+<tr><td>Q4</td><td class="l">phrase search over all text</td><td class="l" style="white-space:normal">Every step whose text contains “Segmentation fault”, counted by source.</td><td>5</td></tr>
+<tr><td>Q5</td><td class="l">retries of a run</td><td class="l" style="white-space:normal">In run ⟨run id⟩, the calls repeated with identical input, and how each attempt ended.</td><td>90</td></tr>
+<tr><td>Q6</td><td class="l">counts over all runs</td><td class="l" style="white-space:normal">Runs, model calls and errors for each source.</td><td>4</td></tr>
+<tr><td>Q7</td><td class="l">rebuild a run, byte for byte</td><td class="l" style="white-space:normal">Run ⟨run id⟩ as its original document.</td><td>120</td></tr>
+<tr><td>Q8</td><td class="l">exact string or id</td><td class="l" style="white-space:normal">The steps that hold one given 60-character string taken from a trace.</td><td>17</td></tr>
+<tr><td>Q9</td><td class="l">numeric range and largest items</td><td class="l" style="white-space:normal">Bash tool calls that took longer than 10 minutes.</td><td>13</td></tr>
+<tr><td>Q10</td><td class="l">order of events in a run</td><td class="l" style="white-space:normal">Runs whose first tool call is Read and whose last is Write.</td><td>12</td></tr>
+<tr><td>Q11</td><td class="l">steps around a step</td><td class="l" style="white-space:normal">The 5 steps before and after step ⟨step id⟩ of run ⟨run id⟩.</td><td>36</td></tr>
+<tr><td>Q12</td><td class="l">parent and sibling links</td><td class="l" style="white-space:normal">Steps with at least 2 failed child steps.</td><td>4</td></tr>
+<tr><td>Q13</td><td class="l">combined conditions in a run</td><td class="l" style="white-space:normal">Runs that contain errors and also call the webfetch tool.</td><td>4</td></tr>
+<tr><td>Q14</td><td class="l">follow a tool result</td><td class="l" style="white-space:normal">The later model calls that received the result of tool call ⟨step id⟩.</td><td>8</td></tr>
+<tr><td>Q15</td><td class="l">all runs of a task</td><td class="l" style="white-space:normal">Every attempt at task ⟨task id⟩, with its outcome.</td><td>9</td></tr>
+<tr><td>Q16</td><td class="l">pattern search over all text</td><td class="l" style="white-space:normal">Every match of the pattern <code>exit code:? [1-9][0-9]*</code>, counted by source.</td><td>2</td></tr>
+<tr><td>Q17</td><td class="l">trend over time</td><td class="l" style="white-space:normal">Model calls, errors and tokens per month in 2026.</td><td>3</td></tr>
 </table></div>
 </section>
 
