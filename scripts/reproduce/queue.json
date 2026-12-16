@@ -1,0 +1,862 @@
+[
+ {
+  "id": "X0001",
+  "title": "Baseline: indexed Parquet store (the report's) on S3",
+  "question": "Scorecard v4 of the report's indexed store: 587 queries x 5 repetitions from simulated S3.",
+  "parent": null,
+  "spec": {
+   "reader": "indexed",
+   "root": "s3://traces/full"
+  },
+  "store_gb": 182.4,
+  "index_gb": 60.6,
+  "memory_gb": 4,
+  "commit": "b0dd9792b86d69b9f47c8cc7394d3e8d9f127f9a",
+  "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "instrument": "s3-v4",
+  "reps": 4,
+  "status": "next"
+ },
+ {
+  "id": "X0002",
+  "title": "Unnested JSON strings, one merged word index per batch",
+  "question": "Does the unnested store (127 GB) beat the baseline on the v4 scorecard from S3?",
+  "parent": "X0001",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested"
+  },
+  "store_gb": 126.96,
+  "index_gb": 41.32,
+  "memory_gb": 4,
+  "commit": "b0dd9792b86d69b9f47c8cc7394d3e8d9f127f9a",
+  "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "instrument": "s3-v4",
+  "reps": 4,
+  "status": "next"
+ },
+ {
+  "id": "X0003",
+  "title": "Unnested + tool-span edges + one-round-trip run reads + shard term lists on S3 (first KEEP attempt)",
+  "question": "With its three known gaps closed, does the unnested store beat the indexed baseline on more than half of the headline metrics with no class worse?",
+  "parent": "X0002",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested"
+  },
+  "store_gb": 137.2,
+  "index_gb": 51.6,
+  "memory_gb": 4,
+  "branch": "exp/x-c1",
+  "commit": "b9ef5998c520955e82b3bd2804d82b39b53b03a4",
+  "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "instrument": "s3-v4",
+  "reps": 3,
+  "status": "next"
+ },
+ {
+  "id": "X0009",
+  "title": "Shard skipping: per-shard summary + tool-call-id map",
+  "question": "Does pruning shards with a small summary cut the p95 plateau and scan time?",
+  "parent": "X0003",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested"
+  },
+  "store_gb": 137.36,
+  "index_gb": 51.6,
+  "memory_gb": 4,
+  "branch": "exp/x-skip",
+  "commit": "6f0dd4894643dee9d85c5e2d122ec41e524f2363",
+  "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "instrument": "s3-v4",
+  "reps": 3,
+  "status": "next"
+ },
+ {
+  "id": "X0010",
+  "title": "Text path: more requests in flight, error-text table, zstd 12",
+  "question": "Does a wider, single-pass text reader cut the over-5 s queries?",
+  "parent": "X0003",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pool": 32,
+    "s3_requests": 192,
+    "long_memo_gb": 1
+   }
+  },
+  "store_gb": 137.2,
+  "index_gb": 51.6,
+  "memory_gb": 13,
+  "branch": "exp/x-text",
+  "commit": "8487d05b42e36fd2a3097753bc0b3d37e0a4e11f",
+  "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "instrument": "s3-v4",
+  "reps": 3,
+  "status": "next"
+ },
+ {
+  "id": "X0011",
+  "title": "Run look-up hint: one round trip",
+  "question": "Does fetching steps, records and strings in one round trip cut look-up time?",
+  "parent": "X0009",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested"
+  },
+  "store_gb": 137.8,
+  "index_gb": 51.6,
+  "memory_gb": 4,
+  "branch": "exp/x-hint",
+  "commit": "0845daa586c6051d2f893ca42bdf2f74b86bdef3",
+  "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "instrument": "s3-v4",
+  "reps": 3,
+  "status": "next"
+ },
+ {
+  "id": "X0012",
+  "title": "Combination: skip zones + text path",
+  "question": "Do X0009's shard skipping and X0010's text path add up?",
+  "parent": "X0009",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pool": 32,
+    "s3_requests": 192,
+    "long_memo_gb": 1
+   }
+  },
+  "store_gb": 137.36,
+  "index_gb": 51.6,
+  "memory_gb": 13,
+  "branch": "exp/x-combo",
+  "commit": "35c5e5f34efa5ec2845a094965a6fdb0104053e7",
+  "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "instrument": "s3-v4",
+  "reps": 4,
+  "status": "next"
+ },
+ {
+  "id": "X0013",
+  "title": "Combination with the low-memory text path",
+  "question": "Does X0012 keep its time gains at pool 16 / 64 requests, within the peak tolerance?",
+  "parent": "X0011",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pool": 16,
+    "s3_requests": 64,
+    "long_memo_gb": 1
+   }
+  },
+  "store_gb": 137.8,
+  "index_gb": 51.6,
+  "memory_gb": 12,
+  "branch": "exp/x-combo",
+  "commit": "a1de7c0210a7e41b64d95a3ca02ea6030df17bfa",
+  "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "instrument": "s3-v4",
+  "reps": 3,
+  "status": "next"
+ },
+ {
+  "id": "X0014",
+  "title": "Text I/O pipeline: fetch decoupled from decode, coalesced spans, no footer wave",
+  "question": "Do 64-96 requests in flight (instead of the 10-31 the 16-thread pool allows) and 3-5x fewer dense-scan requests take Q10-009, Q4-004, Q13-003 and Q4-000 under 5 s, within X0011's peak?",
+  "parent": "X0011",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128
+   }
+  },
+  "store_gb": 137.82,
+  "index_gb": 51.6,
+  "memory_gb": 11.7,
+  "branch": "exp/x-pipe",
+  "commit": "1f5e7d9edf151b49eeafa42a148dd5f5a5b73096",
+  "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "instrument": "s3-v4",
+  "reps": 3,
+  "status": "next"
+ },
+ {
+  "id": "X0015",
+  "title": "Look-up CPU diet for run reads",
+  "question": "With the round trip gone, a run read is one 30 ms wave plus ~30-50 ms CPU; does halving the CPU make Q1/Q2/Q7 and Q5/Q11/Q14 (480 queries) 20-30% faster?",
+  "parent": "X0011",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested"
+  },
+  "store_gb": 137.8,
+  "index_gb": 51.6,
+  "memory_gb": 11.7,
+  "branch": "exp/x-cpu",
+  "commit": "8d95a5e04adebd829931c02ed99cd29d82351e31",
+  "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "instrument": "s3-v4",
+  "reps": 3,
+  "status": "next"
+ },
+ {
+  "id": "X0016",
+  "title": "Combination: text I/O pipeline + look-up CPU diet",
+  "question": "Do X0014 (with X0017) and X0015, which touch disjoint code and queries, together beat X0011 on a majority of headline metrics?",
+  "parent": "X0014",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128
+   }
+  },
+  "store_gb": 137.82,
+  "index_gb": 51.6,
+  "memory_gb": 11.7,
+  "branch": "exp/x-both",
+  "commit": "be9f1696d5d09904d520f8a007fe6a6b9722b98f",
+  "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "instrument": "s3-v4",
+  "reps": 3,
+  "status": "next"
+ },
+ {
+  "id": "X0018",
+  "title": "X0016 rerun on a quiet machine",
+  "question": "Was X0016's Q3/Q8 slowdown machine noise? (no code cause found; A/B of X0014 vs X0016 code gives equal Q3/Q8 times)",
+  "parent": "X0014",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128
+   }
+  },
+  "store_gb": 137.82,
+  "index_gb": 51.6,
+  "memory_gb": 11.7,
+  "branch": "exp/x-both",
+  "commit": "be9f1696d5d09904d520f8a007fe6a6b9722b98f",
+  "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "instrument": "s3-v4",
+  "reps": 3,
+  "status": "next"
+ },
+ {
+  "id": "X0028",
+  "title": "Re-measure X0018 (current best) on instrument s3-v5",
+  "question": "What does the current best score when the simulated S3 has an explicit bandwidth model instead of the proxy's ~3 GB/s cap?",
+  "parent": "X0018",
+  "remeasure_of": "X0018",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128
+   }
+  },
+  "store_gb": 137.82,
+  "index_gb": 51.6,
+  "memory_gb": 11.5,
+  "branch": "main",
+  "commit": "f7ca5432c210e87ab0a888002a85df5ba47b5e71",
+  "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "instrument": "s3-v5",
+  "reps": 3,
+  "status": "next"
+ },
+ {
+  "id": "X0029",
+  "title": "Re-measure X0003 on instrument s3-v5",
+  "question": "X0003's scorecard on the s3-v5 bandwidth model (same code and spec)",
+  "parent": "X0003",
+  "remeasure_of": "X0003",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested"
+  },
+  "store_gb": 137.2,
+  "index_gb": 51.6,
+  "memory_gb": 4,
+  "branch": "exp/x-c1",
+  "commit": "b9ef5998c520955e82b3bd2804d82b39b53b03a4",
+  "patch_sha256": "35cff5d23344c532c527c165443487e8b7a8b0edee5ff99c742cbb2a3d3c93dd",
+  "instrument": "s3-v5",
+  "reps": 3,
+  "status": "next"
+ },
+ {
+  "id": "X0031",
+  "title": "Re-measure X0011 on instrument s3-v5",
+  "question": "X0011's scorecard on the s3-v5 bandwidth model (same code and spec)",
+  "parent": "X0011",
+  "remeasure_of": "X0011",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested"
+  },
+  "store_gb": 137.8,
+  "index_gb": 51.6,
+  "memory_gb": 4,
+  "branch": "exp/x-hint",
+  "commit": "0845daa586c6051d2f893ca42bdf2f74b86bdef3",
+  "patch_sha256": "f9e6054542e1e3b32c34b8473ba606ff1b7220cf5cc74955ccdb3f2397da9c92",
+  "instrument": "s3-v5",
+  "reps": 3,
+  "status": "next"
+ },
+ {
+  "id": "X0032",
+  "title": "Re-measure X0014 on instrument s3-v5",
+  "question": "X0014's scorecard on the s3-v5 bandwidth model (same code and spec)",
+  "parent": "X0014",
+  "remeasure_of": "X0014",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128
+   }
+  },
+  "store_gb": 137.82,
+  "index_gb": 51.6,
+  "memory_gb": 11.7,
+  "branch": "exp/x-pipe",
+  "commit": "1f5e7d9edf151b49eeafa42a148dd5f5a5b73096",
+  "patch_sha256": "d9912f9d74311cdad38bfe5a2681de9d1aba0458ddfc867e591812be6855138b",
+  "instrument": "s3-v5",
+  "reps": 3,
+  "status": "next"
+ },
+ {
+  "id": "X0033",
+  "title": "Re-measure X0001 on instrument s3-v5",
+  "question": "X0001's scorecard on the s3-v5 bandwidth model",
+  "parent": "X0001",
+  "remeasure_of": "X0001",
+  "spec": {
+   "reader": "indexed",
+   "root": "s3://traces/full"
+  },
+  "store_gb": 182.4,
+  "index_gb": 60.6,
+  "memory_gb": 13.0,
+  "branch": "main",
+  "commit": "b0dd9792b86d69b9f47c8cc7394d3e8d9f127f9a",
+  "patch_sha256": "f0b54171c3fb798c3b55911077dbebda40fac7f64b993bb1d6bda76a8367b8d0",
+  "instrument": "s3-v5",
+  "reps": 3,
+  "status": "next"
+ },
+ {
+  "id": "X0034",
+  "title": "Re-measure X0002 on instrument s3-v5",
+  "question": "X0002's scorecard on the s3-v5 bandwidth model",
+  "parent": "X0002",
+  "remeasure_of": "X0002",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested"
+  },
+  "store_gb": 126.96,
+  "index_gb": 41.32,
+  "memory_gb": 13.0,
+  "branch": "main",
+  "commit": "b0dd9792b86d69b9f47c8cc7394d3e8d9f127f9a",
+  "patch_sha256": "f0b54171c3fb798c3b55911077dbebda40fac7f64b993bb1d6bda76a8367b8d0",
+  "instrument": "s3-v5",
+  "reps": 3,
+  "status": "next"
+ },
+ {
+  "id": "X0035",
+  "title": "Look-up CPU floor: run reads decode only the steps columns the query names (projection), and Q2 starts its text fetch with its steps",
+  "question": "Run reads decode the whole 54-59k-row steps row group with SELECT * (resource-attribute maps are 58% of its uncompressed bytes) to return 8-280 rows: Q1 is 14 ms of pure CPU (0 requests in the counted run), Q2 spends 14 ms before its first request. Do projected run reads plus an eager Q2 text fetch take time_all to <= 0.80 for the whole interval (decisive KEEP), which also clears the R006 stop bar (<= 0.90)?",
+  "parent": "X0028",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128,
+    "steps_projection": true,
+    "eager_input": true
+   }
+  },
+  "store_gb": 137.82,
+  "index_gb": 51.6,
+  "memory_gb": 11.5,
+  "branch": "exp/x-cols",
+  "commit": "3749f11be019ac507b5d35fed12d1324b1407c16",
+  "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "instrument": "s3-v5",
+  "reps": 3,
+  "status": "next"
+ },
+ {
+  "id": "X0038",
+  "title": "Re-measure X0033 on instrument s3-v6 (service mode)",
+  "question": "Same code, store and spec as X0033, measured on s3-v6: an untimed warm-up set runs in every fresh process, so per-process warm-up is not charged to any query.",
+  "parent": "X0001",
+  "remeasure_of": "X0033",
+  "spec": {
+   "reader": "indexed",
+   "root": "s3://traces/full"
+  },
+  "store_gb": 182.4,
+  "index_gb": 60.6,
+  "memory_gb": 13.0,
+  "branch": "main",
+  "commit": "b0dd9792b86d69b9f47c8cc7394d3e8d9f127f9a",
+  "patch_sha256": "dfa52d2f5f06856a7eb849817a083a39a558bdf50ca23b9a3f47931756878f8d",
+  "instrument": "s3-v6",
+  "status": "next"
+ },
+ {
+  "id": "X0043",
+  "title": "DuckDB metadata prewarm for steps: every steps footer and file size loaded into DuckDB's own parquet/HTTP metadata caches at service start",
+  "question": "Under first-run timing X0035's p50 is the Q1 band (0.148 s) and its p95 the Q7 band (0.334 s); 1,056 of 1,668 timed rows open a steps file cold (HEAD + 2 footer GETs before the data, measured 145.8 -> 43.9 ms projected and 230.7 -> 130.8 ms SELECT * on the s3-v5 proxy when footers are cached). Does filling DuckDB's parquet_metadata_cache and HTTP metadata cache with all 1,242 steps footers at start (2.0 s, not scored) move p50 to <= 0.90x of X0035 for the whole interval and keep with a decisive time_all (top <= 0.80), within the peak guard?",
+  "parent": "X0035",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128,
+    "steps_projection": true,
+    "eager_input": true,
+    "steps_prewarm": true
+   }
+  },
+  "store_gb": 137.82,
+  "index_gb": 51.6,
+  "memory_gb": 11.5,
+  "branch": "exp/x-footcache",
+  "commit": "788223bb7d235833202ccef21a91dba42bb84ec5",
+  "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "instrument": "s3-v5",
+  "reps": 3,
+  "status": "next"
+ },
+ {
+  "id": "X0049",
+  "title": "Final design (X0043 + X0046b), full suite",
+  "question": "Full scorecard of the merged design; reference for the leave-one-out ablations.",
+  "parent": "X0043",
+  "evaluate_against": "X0043",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128,
+    "steps_projection": true,
+    "eager_input": true,
+    "steps_prewarm": true
+   }
+  },
+  "store_gb": 137.82,
+  "index_gb": 51.6,
+  "memory_gb": 11.5,
+  "reps": 5,
+  "branch": "exp/ablate",
+  "commit": "5282fb62bf5c9c1f6191d70d9a2a2603bf05e5c3",
+  "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "instrument": "s3-v5",
+  "status": "next"
+ },
+ {
+  "id": "X0050",
+  "title": "A/A calibration 1: X0043's code and spec, repeated",
+  "question": "Same code and spec as X0043: how often does the decision rule call it better or worse?",
+  "parent": "X0043",
+  "evaluate_against": "X0043",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128,
+    "steps_projection": true,
+    "eager_input": true,
+    "steps_prewarm": true
+   }
+  },
+  "store_gb": 137.82,
+  "index_gb": 51.6,
+  "memory_gb": 11.5,
+  "reps": 3,
+  "branch": "exp/eval-aa",
+  "commit": "28d30be2b2ebbd149d054c886693b39d037e6c5c",
+  "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "instrument": "s3-v5",
+  "status": "next"
+ },
+ {
+  "id": "X0051",
+  "title": "A/A calibration 2: X0043's code and spec, repeated",
+  "question": "As X0050.",
+  "parent": "X0043",
+  "evaluate_against": "X0043",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128,
+    "steps_projection": true,
+    "eager_input": true,
+    "steps_prewarm": true
+   }
+  },
+  "store_gb": 137.82,
+  "index_gb": 51.6,
+  "memory_gb": 11.5,
+  "reps": 3,
+  "branch": "exp/eval-aa",
+  "commit": "28d30be2b2ebbd149d054c886693b39d037e6c5c",
+  "patch_sha256": "e76d052961e3a2700657156329dc061ace8656bd58db18deebce9361c207457b",
+  "instrument": "s3-v5",
+  "status": "next"
+ },
+ {
+  "id": "X0052",
+  "title": "Leave-one-out: steps_projection off",
+  "question": "Final design with steps_projection off.",
+  "parent": "X0049",
+  "evaluate_against": "X0049",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128,
+    "steps_projection": false,
+    "eager_input": true,
+    "steps_prewarm": true
+   }
+  },
+  "store_gb": 137.82,
+  "index_gb": 51.6,
+  "memory_gb": 11.5,
+  "reps": 3,
+  "branch": "exp/ablate",
+  "commit": "5282fb62bf5c9c1f6191d70d9a2a2603bf05e5c3",
+  "patch_sha256": "2b193dea213dfb5b3f9dc7b89b6b2bce03a0e3aa9ff46a769806028ae82a0bb8",
+  "instrument": "s3-v5",
+  "status": "next"
+ },
+ {
+  "id": "X0053",
+  "title": "Leave-one-out: eager_input off",
+  "question": "Final design with eager_input off.",
+  "parent": "X0049",
+  "evaluate_against": "X0049",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128,
+    "steps_projection": true,
+    "eager_input": false,
+    "steps_prewarm": true
+   }
+  },
+  "store_gb": 137.82,
+  "index_gb": 51.6,
+  "memory_gb": 11.5,
+  "reps": 3,
+  "branch": "exp/ablate",
+  "commit": "5282fb62bf5c9c1f6191d70d9a2a2603bf05e5c3",
+  "patch_sha256": "2b193dea213dfb5b3f9dc7b89b6b2bce03a0e3aa9ff46a769806028ae82a0bb8",
+  "instrument": "s3-v5",
+  "status": "next"
+ },
+ {
+  "id": "X0054",
+  "title": "Leave-one-out: pipeline off",
+  "question": "Final design with the text I/O pipeline off.",
+  "parent": "X0049",
+  "evaluate_against": "X0049",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": false,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128,
+    "steps_projection": true,
+    "eager_input": true,
+    "steps_prewarm": true
+   }
+  },
+  "store_gb": 137.82,
+  "index_gb": 51.6,
+  "memory_gb": 11.5,
+  "reps": 3,
+  "branch": "exp/ablate",
+  "commit": "5282fb62bf5c9c1f6191d70d9a2a2603bf05e5c3",
+  "patch_sha256": "2b193dea213dfb5b3f9dc7b89b6b2bce03a0e3aa9ff46a769806028ae82a0bb8",
+  "instrument": "s3-v5",
+  "status": "next"
+ },
+ {
+  "id": "X0055",
+  "title": "Leave-one-out: run hint tables off (runloc false)",
+  "question": "Final design with runloc off: look-up through the baseline runs table and the older rungroups hints.",
+  "parent": "X0049",
+  "evaluate_against": "X0049",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128,
+    "steps_projection": true,
+    "eager_input": true,
+    "steps_prewarm": true,
+    "runloc": false
+   }
+  },
+  "store_gb": 137.82,
+  "index_gb": 51.6,
+  "memory_gb": 11.5,
+  "reps": 3,
+  "branch": "exp/ablate",
+  "commit": "5282fb62bf5c9c1f6191d70d9a2a2603bf05e5c3",
+  "patch_sha256": "2b193dea213dfb5b3f9dc7b89b6b2bce03a0e3aa9ff46a769806028ae82a0bb8",
+  "instrument": "s3-v5",
+  "status": "next"
+ },
+ {
+  "id": "X0056",
+  "title": "Baseline store + footer/file-size prewarm",
+  "question": "Baseline indexed reader (X0033) with steps_prewarm.",
+  "parent": "X0033",
+  "evaluate_against": "X0033",
+  "spec": {
+   "reader": "indexed",
+   "root": "s3://traces/full",
+   "settings": {
+    "steps_prewarm": true
+   }
+  },
+  "store_gb": 182.4,
+  "index_gb": 60.6,
+  "memory_gb": 11.5,
+  "reps": 3,
+  "branch": "exp/ablate",
+  "commit": "5282fb62bf5c9c1f6191d70d9a2a2603bf05e5c3",
+  "patch_sha256": "2b193dea213dfb5b3f9dc7b89b6b2bce03a0e3aa9ff46a769806028ae82a0bb8",
+  "instrument": "s3-v5",
+  "status": "next"
+ },
+ {
+  "id": "X0057",
+  "title": "Baseline store + prewarm + projected run reads",
+  "question": "As X0056 plus steps_projection.",
+  "parent": "X0033",
+  "evaluate_against": "X0033",
+  "spec": {
+   "reader": "indexed",
+   "root": "s3://traces/full",
+   "settings": {
+    "steps_prewarm": true,
+    "steps_projection": true
+   }
+  },
+  "store_gb": 182.4,
+  "index_gb": 60.6,
+  "memory_gb": 11.5,
+  "reps": 3,
+  "branch": "exp/ablate",
+  "commit": "5282fb6",
+  "status": "next"
+ },
+ {
+  "id": "X0058",
+  "title": "X0044 record-level text index, full suite (evaluation)",
+  "question": "Full suite of X0044 against X0043.",
+  "parent": "X0043",
+  "evaluate_against": "X0043",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128,
+    "steps_projection": true,
+    "eager_input": true,
+    "steps_prewarm": true,
+    "textidx": true
+   }
+  },
+  "store_gb": 139.4,
+  "index_gb": 53.18,
+  "memory_gb": 11.5,
+  "reps": 3,
+  "branch": "exp/eval-textidx",
+  "commit": "38cb958",
+  "status": "next"
+ },
+ {
+  "id": "X0059",
+  "title": "Held-out queries: baseline design (X0033 spec, indexed reader)",
+  "question": "Baseline design on 583 held-out queries (seed 20261216, disjoint from the frozen 587), s3-v5, 3 repetitions.",
+  "parent": null,
+  "evaluate_against": "",
+  "spec": {
+   "reader": "indexed",
+   "root": "s3://traces/full"
+  },
+  "store_gb": 182.4,
+  "index_gb": 60.6,
+  "memory_gb": 13.0,
+  "reps": 3,
+  "queries": "data/workload/v3-full-heldout/queries.json",
+  "branch": "exp/heldout",
+  "commit": "ee2fbac4ab87ca7cce4afa133f5b098f3c9be8c8",
+  "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "instrument": "s3-v5",
+  "status": "next"
+ },
+ {
+  "id": "X0060",
+  "title": "Held-out queries: final design (X0043 spec, main with X0046b)",
+  "question": "Final design on the same held-out queries, compared pairwise with X0059.",
+  "parent": "X0043",
+  "evaluate_against": "X0059",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128,
+    "steps_projection": true,
+    "eager_input": true,
+    "steps_prewarm": true
+   }
+  },
+  "store_gb": 137.82,
+  "index_gb": 51.6,
+  "memory_gb": 11.5,
+  "reps": 3,
+  "queries": "data/workload/v3-full-heldout/queries.json",
+  "branch": "exp/heldout",
+  "commit": "ee2fbac4ab87ca7cce4afa133f5b098f3c9be8c8",
+  "patch_sha256": "9236784a907ba2572b776e7b9d2e66b1a7b8d4dfd1dcb134d1afe3fd7b80f241",
+  "instrument": "s3-v5",
+  "status": "next"
+ },
+ {
+  "id": "X0082",
+  "title": "Shared local read-through disk cache for the store's small structures (cold-client evaluation)",
+  "question": "For a client that starts fresh processes, does a bounded on-disk cache shared by reader processes (small objects keyed by key+ETag, and the run locator built once as a DuckDB file) cut start-up and first-run time against main HEAD without the cache, with 587/587 right?",
+  "parent": "X0049",
+  "evaluate_against": "X0049",
+  "spec": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128,
+    "steps_projection": true,
+    "eager_input": true,
+    "steps_prewarm": true,
+    "disk_cache": {
+     "dir": "data/cache/X0082",
+     "gb": 4
+    }
+   }
+  },
+  "store_gb": 137.82,
+  "index_gb": 51.6,
+  "memory_gb": 11.5,
+  "reps": 5,
+  "branch": "exp/x0082",
+  "commit": "b9a1b70aaeb6c4b7d3806e3f9cfdf8400bb28238",
+  "patch_sha256": "df86428e61d19bd2f55ca53f2db5f2b5439e96837e0482f496e12ccc698d86a4",
+  "instrument": "s3-v5",
+  "status": "next"
+ }
+]

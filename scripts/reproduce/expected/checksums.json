@@ -1,0 +1,159 @@
+{
+ "schema": "trace_db/reproduce-expected/v1",
+ "note": "Values recorded on the machine that ran the paper's experiments. sha256 entries of files are of the file bytes; 'rows' and 'bytes' come from the build manifests.",
+ "files": {
+  "data/workload/v3-full/queries.json": {
+   "sha256": "4f3658c96abf10c0a34859b2d617d579a820422038b0bb68bc80d58f31089e24",
+   "queries": 587
+  },
+  "data/workload/v3-full/cohorts.json": {
+   "sha256": "c7fee7e03db95d8433a5637aa47e0bc7eefe44d3b00a5b52ec72cd1566ca1c9b"
+  },
+  "data/workload/v3-full-heldout/queries.json": {
+   "sha256": "fd7d8cd1ac68481fc9629890f507bf1d61fec541321e07485fab9c7db9963a5c",
+   "queries": 583
+  },
+  "data/workload/v3-full-heldout/queries-raw.json": {
+   "sha256": "a05407ca7e12ebf31875115000d1d1d9d0fc901388553bce7442efa4a0c77f4e"
+  },
+  "data/workload/v3-full-heldout/cohorts.json": {
+   "sha256": "66cc6c3dd860ce1b1027de806dcffd55ac2b0cfa8ca41d74eee0de998b7b2c7d"
+  },
+  "data/stores/v3-full/parquet_indexed/batches/00000/ident.json": {
+   "sha256": "22c52c01d9eafcfcf3e6d0e16026e42078d788738c7941af02d3690df1451c2f"
+  },
+  "runs/s3sens/subset.json": {
+   "sha256": "f135308acbad4cf495bec31d38b31906ef5b076252a6baf8fb6360dac389f1c9",
+   "queries": 138
+  },
+  "docs/data_sources.json": {
+   "sha256": "f1fd93d384c76a8a2f89c45981286a7c8e78d6aa1f80e418f645793fc5d7c371"
+  }
+ },
+ "fields": {
+  "data/workload/v3-full/queries.json": {
+   "pool": "f79e6c4577f12b1af985a9c754fae4ac7b49d72f03e3226b6ff3bd12378ef19a",
+   "seed": 0,
+   "n_per_stratum": 15,
+   "n_search": 4
+  },
+  "data/stores/v3-full/parquet_indexed/batches/00000/built.json": {
+   "runs": 16644638,
+   "shards": 1242,
+   "rows": 770789773,
+   "texts": 348375695,
+   "raw_text": 456669889961,
+   "given_text": 810417867795,
+   "postings": 23135904142,
+   "bytes": {
+    "postings": 37194609684,
+    "texts": 96535202520,
+    "terms": 10801868373,
+    "steps": 22669523999,
+    "long": 2636113814,
+    "rterms": 9961789138
+   },
+   "runs_bytes": 2627392095,
+   "old_store_bytes": 176407617126
+  },
+  "data/stores/v3-full/parquet_unnested/batches/00000/built.json": {
+   "shards": 1242,
+   "bytes": {
+    "records": 1758631225,
+    "long": 1751421501,
+    "steps": 22669523999,
+    "strings": 58588965617,
+    "index": 31227537660,
+    "vocab": 8336737431,
+    "runs": 2627392095
+   },
+   "total_bytes": 126960209528,
+   "records": 348375695,
+   "as_is": 573999,
+   "strings": 481596626,
+   "raw": 325222961448,
+   "postings": 19832564708
+  },
+  "data/stores/v3-full/parquet_unnested/x0044/batches/00000/textidx.json": {
+   "rows": 891168,
+   "shards_with_rows": 1236,
+   "bytes": 1579586882,
+   "sha256": "17a6b67e2a53c6725d1ddd5470187b5e2a1421855927afd9bc597db79764eb96",
+   "row_groups": 821
+  }
+ },
+ "side_tables": {
+  "edges.json": {
+   "tools.parquet": {
+    "bytes": 218086865,
+    "rows": 9138906,
+    "sha256": "6c6f85261b24a836707522f6cc4bf0bbc96cde28d29d829fa9f31f3efc55863e"
+   },
+   "errors.parquet": {
+    "bytes": 973527,
+    "rows": 70794,
+    "sha256": "6334bc86ca9724219dbe82b407f0ef1ec7d471d7d6a83bed41fd9dd17d07a50f"
+   }
+  },
+  "extras.json": {
+   "rungroups.parquet": {
+    "bytes": 80444619,
+    "rows": 16644630,
+    "sha256": "7830e92fac089e68ad1382bab74abbb6e11bc1b8e91347111a0f50891a2b59dd"
+   },
+   "terms": {
+    "bytes": 9888380027
+   }
+  },
+  "skip.json": {
+   "zones.parquet": {
+    "bytes": 540722,
+    "rows": 31053,
+    "sha256": "2ff6df3f13ac7d521ade8d81686b42ef090fa24b001ecb0a9684b840f9ea2771"
+   },
+   "callids.parquet": {
+    "bytes": 158318830,
+    "rows": 8919018,
+    "sha256": "7db10387d1ef41392a7ff81ed3026182dffcfa92a883e5365009383125016155"
+   }
+  },
+  "errtext.json": {
+   "errtext.parquet": {
+    "bytes": 2718333,
+    "rows": 210988,
+    "sha256": "9d830499df96338add83b0d6789d29a795f0eaee30d641e78bd1dbb73a6783d5"
+   }
+  },
+  "runloc.json": {
+   "runloc.parquet": {
+    "bytes": 438691902,
+    "rows": 16644638,
+    "sha256": "8540f05ec2b80ac0f52debee416f239320571bf8df2aa683de7e6e54c49e4098"
+   }
+  },
+  "footers.json": {
+   "footers.parquet": {
+    "bytes": 15537095,
+    "rows": 3726,
+    "sha256": "ac4764898f4491d22ec5f2b91f75ae9d4e67f23227a5f01802e9a7381be16463"
+   }
+  }
+ },
+ "pool": {
+  "shard_checksums": "scripts/reproduce/expected/pool_shards.sha256.jsonl",
+  "shard_files": 1923,
+  "shards_with_runs": 1826,
+  "lines": 16644630,
+  "decompressed_bytes": 1333539700077,
+  "compressed_bytes": 223818940922
+ },
+ "parquet_pool": {
+  "files": 1752,
+  "bytes": 176407617126,
+  "traces": 16644630,
+  "spans": 770789773
+ },
+ "catalogs": {
+  "data/stores/v3-full/parquet_unnested/catalog.json": "c36609f07c922d62959d11ba7b02b4219a01778b1d1b0c74f254c214b2f9de0d"
+ }
+}
