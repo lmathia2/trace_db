@@ -32,10 +32,17 @@ EDGE_GROUPS = 400  # row groups worth reading for a word of which only the begin
 Word = tuple[str, bool, bool]
 OWN_LISTS_BELOW = 0.5  # share of all shards under which the shards' own word lists are cheaper than the vocabulary
 FINGERPRINT_ABOVE = 2000  # strings with very long words left after all other words: fewer are simply looked at
-# the steps columns (and the id columns that may name a hit record) that the search queries read through
-# ``_steps(name=...)``: ``_spans_with`` (Q8, Q10, Q13, Q16) and ``_search_errtext`` (Q4)
+# per search query, the steps columns its SQL reads through ``_steps(name=...)`` (``_spans_with`` in
+# ``_text_query``, ``_search_errtext`` for Q4), and the id columns that may name a hit record. A streamed search reads
+# no other column: DuckDB's one-query read decodes only the columns the SQL uses, and so must this one
+_SPANS = ("record_id",)
 STEP_COLS = {
-    "spans": (("trace_id", "span_id", "step", "source", "record_id"), ("record_id",)),
+    "needle": (("trace_id", "span_id", "record_id"), _SPANS),
+    "regex": (("trace_id", "source", "record_id"), _SPANS),
+    "text_then": (("trace_id", "step", "source", "record_id"), _SPANS),
+    "text_without": (("trace_id", "source", "record_id"), _SPANS),
+    "failed_run": (("trace_id", "record_id"), _SPANS),
+    "spans": (("trace_id", "span_id", "step", "source", "record_id"), _SPANS),  # any other use of _spans_with
     "errtext": (("trace_id", "source", "record_id", "gen_ai_tool_call_result_id"),
                 ("record_id", "gen_ai_tool_call_result_id")),
 }  # fmt: skip
@@ -99,7 +106,8 @@ class UnnestedConn(IndexedConn):
         self._edge: list[Word] = []
         self._cpu = ThreadPoolExecutor(self.CPU) if self.PIPELINE else None
         self._io = (self.texts.requests or ThreadPoolExecutor(8)) if self.PIPELINE else None
-        self._pre_steps: dict[str, str] = {}  # hits table -> temp table of the steps rows that name its records
+        self._pre_steps: dict[str, tuple[str, str]] = {}  # hits table -> (temp table of the steps rows that name
+        # its records, the query's entry in ``STEP_COLS``)
         self._ov = ThreadPoolExecutor(16) if self.PIPELINE and self.OVERLAP else None
         self._ovs = ThreadPoolExecutor(self.OVERLAP_STEPS) if self.PIPELINE and self.OVERLAP else None
 
@@ -805,6 +813,8 @@ class UnnestedConn(IndexedConn):
         """Register a table ``name`` (shard, text) of the records with a string that contains the phrase or
         matches the pattern."""
         shards = list(range(len(self.shards))) if shards is None else shards
+        if self.PIPELINE and self.OVERLAP:  # long tables are then fetched whole (size from the sidecar) from the start
+            self.texts.use_sidecar(self.batches)
         keys = [phrase] if phrase is not None else literals(regex or "")
         cand = self.candidates(max(keys, key=len, default=""), shards)
         peaks.mark("candidates")
@@ -877,6 +887,13 @@ class UnnestedConn(IndexedConn):
         finally:
             self._steps_for = "spans"
 
+    def _text_query(self, variant: str, p: dict[str, Any]) -> list[Any]:
+        self._steps_for = variant if variant in STEP_COLS else "spans"
+        try:
+            return super()._text_query(variant, p)
+        finally:
+            self._steps_for = "spans"
+
     def _steps_of(self, s: int, records: pa.Array, use: str) -> pa.Table:
         """The steps rows of shard ``s`` that name one of these records, with only the columns the query that reads
         them uses (``STEP_COLS``), on a cursor of its own."""
@@ -921,13 +938,17 @@ class UnnestedConn(IndexedConn):
             self.con.register("pre", pa.concat_tables(got))
             self.con.execute(f"CREATE OR REPLACE TEMP TABLE {pre} AS SELECT * FROM pre")
             self.con.unregister("pre")
-            self._pre_steps[name] = pre
+            self._pre_steps[name] = (pre, use)
         peaks.mark("steps")
 
     def _steps(self, shards: list[int] | None = None, name: str = "") -> str:
         """As in ``parquet_indexed``; for a hits table read by the streamed search, the steps rows it found."""
         if name and name in self._pre_steps:
-            return f"(SELECT * FROM {self._pre_steps[name]})"
+            pre, use = self._pre_steps[name]
+            have = STEP_COLS[use][0]
+            every = dict.fromkeys(c for v in STEP_COLS.values() for c in v[0])
+            cols = [c if c in have else f"NULL AS {c}" for c in every]
+            return f"(SELECT {', '.join(cols)}, shard FROM {pre})"  # columns the query does not read are NULL
         return super()._steps(shards, name)
 
 
