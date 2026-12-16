@@ -21,7 +21,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from trace_db.bench import peaks, runloc, skip_zones, textio
+from trace_db.bench import peaks, runloc, runseq, skip_zones, textio
 from trace_db.bench.adapters import parquet_pool, pool_search
 from trace_db.bench.adapters.base import Mode
 from trace_db.bench.adapters.parquet_indexed import POSTING_SHARE, IndexedConn, ParquetIndexed, literals, needles
@@ -73,6 +73,9 @@ class UnnestedConn(IndexedConn):
     # at connect, load every steps footer and file size into DuckDB's own metadata caches (``steps_prewarm``), so a
     # first run read skips the HEAD and the footer reads
     PREWARM: ClassVar[bool] = False
+    # the order, failure and parent queries on tool calls from the run tool-sequence table (``runseq``, X0080), one
+    # scan of one small file per batch, instead of the tool-span tables
+    RUNSEQ: ClassVar[bool] = False
 
     def __init__(self, root: Path | str, mode: Mode, threads: int, memory_gb: float, port: int | None = None,
                  cache: Path | None = None) -> None:  # fmt: skip
@@ -81,6 +84,7 @@ class UnnestedConn(IndexedConn):
         self._open_skip()
         if self.PREWARM:
             self._prewarm_steps()
+        self.runseq = runseq.Reader(self.con, self.place, self.batches) if self.RUNSEQ else None
         self._lw: dict[int, dict[Word, Any]] = {}
         self._edge: list[Word] = []
         self._cpu = ThreadPoolExecutor(self.CPU) if self.PIPELINE else None
@@ -182,6 +186,9 @@ class UnnestedConn(IndexedConn):
         return NotImplemented
 
     def run(self, q: dict[str, Any]) -> Any:
+        if self.runseq is not None and self.runseq.ok and q["params"].get("variant") in runseq.VARIANTS:
+            self.answer = None
+            return self.runseq.run(q)
         if self.has_skip and not self.no_skip:
             got = self._skip_run(q)
             if got is not NotImplemented:
