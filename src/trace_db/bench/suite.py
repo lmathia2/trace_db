@@ -36,8 +36,17 @@ CHUNK = 40
 FOOTERS = "SET GLOBAL parquet_metadata_cache = true"
 
 
-def queries() -> list[dict[str, Any]]:
-    return list(json.loads(QUERIES.read_text())["queries"])
+def query_path(exp_id: str | None = None) -> Path:
+    """The query file of an experiment: the one recorded in its setup.json (``queries.path``), else the frozen set."""
+    if exp_id:
+        setup = ledger.ROOT / exp_id / "setup.json"
+        if setup.exists() and (q := (json.loads(setup.read_text()).get("queries") or {}).get("path")):
+            return Path(q)
+    return QUERIES
+
+
+def queries(exp_id: str | None = None) -> list[dict[str, Any]]:
+    return list(json.loads(query_path(exp_id).read_text())["queries"])
 
 
 def _connect(spec: dict[str, Any], port: int) -> Any:
@@ -316,7 +325,7 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
     """Run the suite into the experiment's arm (``ledger.start`` must have made the experiment). Returns the proxy
     port used (the first free one from ``port``; also written to run.json)."""
     exp = ledger.load(exp_id)
-    qs = [q for q in queries() if not only or q["qid"] in only]
+    qs = [q for q in queries(exp_id) if not only or q["qid"] in only]
     os.environ["TRACE_DB_NICE"] = "0"  # timed: normal CPU priority, never paused by the governor
     slot = _take_timed_slot()
     model = exp.meta.get("s3_model")  # the experiment's own S3 model, if it has one
@@ -377,19 +386,24 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
 def launch(exp_id: str, title: str, question: str, spec: dict[str, Any], *, parent: str | None, store_gb: float,
            index_gb: float, reps: int = 5, port: int = 8400,
            remeasure_of: str | None = None, evaluate_against: str | None = None,
-           s3_model: dict[str, Any] | None = None, only: list[str] | None = None) -> dict[str, Any]:  # fmt: skip
+           s3_model: dict[str, Any] | None = None, only: list[str] | None = None,
+           query_file: str | None = None) -> dict[str, Any]:  # fmt: skip
     """Make the experiment, mark it running in the queue, run the suite, score it and decide keep or discard.
     ``s3_model``: a simulated S3 model of its own for this experiment (instrument ``s3-v5/<label>``, see
     ``s3local.override_tag``); ``only``: the qids to run (a fixed subset).
     With ``evaluate_against`` (an evaluation run, not a loop candidate): all ``reps`` repetitions run (no early stop),
     the result is compared with that experiment (``ledger.evaluate``: vs_<id>.json, the verdict ``decide`` would
-    give, information only) and best.json and decisions.jsonl are never touched."""
+    give, information only) and best.json and decisions.jsonl are never touched.
+    ``query_file`` (a queue entry's ``queries``): another query file (same format as the frozen set) for this
+    experiment; its path and sha256 are recorded in setup.json. Default: the frozen set."""
+    qpath = Path(query_file) if query_file else QUERIES
     if (ledger.ROOT / exp_id / "experiment.json").exists():
         exp = ledger.load(exp_id)  # resume: repetitions and chunks already written are skipped
     else:
         exp = ledger.start(title, question, {"main": spec | {"store_gb": store_gb, "index_gb": index_gb}},
-                           parent=parent, queries=QUERIES, exp_id=exp_id,
-                           total=reps * sum(1 for q in queries() if not only or q["qid"] in only),
+                           parent=parent, queries=qpath, exp_id=exp_id,
+                           total=reps * sum(1 for q in json.loads(qpath.read_text())["queries"]
+                                            if not only or q["qid"] in only),
                            s3_model=s3_model,
                            command=[sys.executable, "-m", "trace_db.bench.suite", exp_id])  # fmt: skip
     (ledger.ROOT / exp_id / "run.json").write_text(json.dumps({"pid": os.getpid(), "port": port, "at": time.time()}))
@@ -452,7 +466,8 @@ def main() -> None:
     e = next(x for x in ledger.queue() if x["id"] == a.exp)
     launch(a.exp, e["title"], e["question"], e["spec"], parent=e.get("parent"), store_gb=e["store_gb"],
            index_gb=e["index_gb"], reps=a.reps, port=a.port, remeasure_of=e.get("remeasure_of"),
-           evaluate_against=e.get("evaluate_against"), s3_model=e.get("s3_model"), only=e.get("only"))  # fmt: skip
+           evaluate_against=e.get("evaluate_against"), s3_model=e.get("s3_model"), only=e.get("only"),
+           query_file=e.get("queries"))  # fmt: skip
 
 
 if __name__ == "__main__":

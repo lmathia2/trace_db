@@ -193,12 +193,13 @@ def _docs(path: Path) -> Iterator[dict[str, Any]]:
             yield json.loads(line)
 
 
-def scan_shard(a: tuple[str, str]) -> None:
+def scan_shard(a: tuple[str, str] | tuple[str, str, tuple[str, ...]]) -> None:
     """Partial aggregates of one shard (``.json``) and its filterable spans (``.parquet``)."""
     import pyarrow as pa
     import pyarrow.parquet as pq
 
     src, out = Path(a[0]), Path(a[1])
+    phrases = a[2] if len(a) > 2 else PHRASES
     by_source: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0, 0, 0])
     by_model: dict[tuple[str, Any], list[Any]] = {}
     by_tool: dict[Any, list[int]] = defaultdict(lambda: [0, 0])
@@ -255,7 +256,7 @@ def scan_shard(a: tuple[str, str]) -> None:
                     outcomes[(source, label)] += 1
                 fields = [status.get("message"), at.get("trace_db.record", {}).get("stringValue"),
                           promoted_value(at, "gen_ai.tool.call.result"), promoted_value(at, "error.type")]  # fmt: skip
-                for ph in PHRASES:
+                for ph in phrases:
                     if any(f and ph in f for f in fields):
                         hits[(ph, source)][0] += 1
                         found[(ph, source)].add(tid)
@@ -276,14 +277,18 @@ def scan_shard(a: tuple[str, str]) -> None:
     os.replace(tmp, out.with_suffix(".json"))  # the done marker
 
 
-def scan(pool: Path, wdir: Path, limits: guarded.Limits) -> None:
+def scan(pool: Path, wdir: Path, limits: guarded.Limits, phrases: tuple[str, ...] = PHRASES) -> None:
     parts = wdir / "parts"
     parts.mkdir(parents=True, exist_ok=True)
     jobs = []
     for p in sorted((pool / "shards").glob("*.jsonl.zst")):
         out = parts / p.name.removesuffix(".jsonl.zst")
         if not Path(f"{out}.json").exists():
-            jobs.append(guarded.Job(p.name, (str(p), str(out)), SCAN_BYTES))
+            jobs.append(
+                guarded.Job(
+                    p.name, (str(p), str(out)) if phrases == PHRASES else (str(p), str(out), phrases), SCAN_BYTES
+                )
+            )
     print(f"scan: {len(jobs)} shards to do", flush=True)
     for n, r in enumerate(guarded.run(scan_shard, jobs, limits), 1):
         if r.status != "ok":
@@ -292,7 +297,7 @@ def scan(pool: Path, wdir: Path, limits: guarded.Limits) -> None:
             print(f"[{n}/{len(jobs)}]", flush=True)
 
 
-def _cohorts(wdir: Path) -> dict[str, list[list[Any]]]:
+def _cohorts(wdir: Path, phrases: tuple[str, ...] = PHRASES) -> dict[str, list[list[Any]]]:
     """Reduce: add up the partial aggregates."""
     src: dict[Any, list[int]] = {}
     model: dict[Any, list[Any]] = {}
@@ -325,14 +330,16 @@ def _cohorts(wdir: Path) -> dict[str, list[list[Any]]]:
         "by_source_model": [[*k, *v] for k, v in model.items()],
         "by_tool": [[k, *v] for k, v in tool.items()],
         "by_outcome": [[*k, v] for k, v in outc.items()],
-        **{f"phrase:{ph}": [[s, *v] for (p_, s), v in hits.items() if p_ == ph] for ph in PHRASES},
+        **{f"phrase:{ph}": [[s, *v] for (p_, s), v in hits.items() if p_ == ph] for ph in phrases},
     }
 
 
 # --------------------------------------------------------------------------- filters (Q3)
 
 
-def _filter_queries(wdir: Path, seed: int) -> tuple[list[dict[str, Any]], list[list[list[str]]]]:
+def _filter_queries(
+    wdir: Path, seed: int, skip: frozenset[str] = frozenset()
+) -> tuple[list[dict[str, Any]], list[list[list[str]]]]:
     """Choose Q3 instances from what occurs in the data, then answer them by scanning the facts."""
     import pyarrow as pa
     import pyarrow.compute as pc
@@ -369,20 +376,33 @@ def _filter_queries(wdir: Path, seed: int) -> tuple[list[dict[str, Any]], list[l
             models[(s, m)] += n
     rng = random.Random(f"{seed}:Q3")
 
-    def pick(c: Counter[Any], n: int, size: Any) -> list[Any]:
-        ok = sorted(k for k in c if size(k) <= Q3_MAX_ROWS)
+    def pick(c: Counter[Any], n: int, size: Any, params: Any) -> list[Any]:
+        """``params(k)`` is the instance of a key; instances in ``skip`` (canonical JSON) are never drawn."""
+        ok = sorted(k for k in c if size(k) <= Q3_MAX_ROWS and json.dumps(params(k), sort_keys=True) not in skip)
         return rng.sample(ok, min(n, len(ok)))
 
     qs: list[dict[str, Any]] = []
     none = {"model": None, "status": None, "tool": None, "source": None}
     for k in sorted(errs):
-        for d, m in pick(errs[k], 4, lambda x: day_err[x]):
-            qs.append({**none, "t0": d * DAY_NS, "t1": (d + 1) * DAY_NS, "op": "chat", "model": m, "status": 2})
+
+        def err_q(x: Any) -> dict[str, Any]:
+            return {**none, "t0": x[0] * DAY_NS, "t1": (x[0] + 1) * DAY_NS, "op": "chat", "model": x[1], "status": 2}
+
+        for d, m in pick(errs[k], 4, lambda x: day_err[x], err_q):
+            qs.append(err_q((d, m)))
     for k in sorted(tools):
-        for d, tl in pick(tools[k], 4, lambda x: sum(day_tool[(x[0] + i, x[1])] for i in range(7))):
-            qs.append({**none, "t0": d * DAY_NS, "t1": (d + 7) * DAY_NS, "op": "execute_tool", "tool": tl})
-    for s, m in pick(models, 10, lambda x: models[x]):
-        qs.append({**none, "t0": None, "t1": None, "op": "chat", "model": m, "source": s})
+
+        def tool_q(x: Any) -> dict[str, Any]:
+            return {**none, "t0": x[0] * DAY_NS, "t1": (x[0] + 7) * DAY_NS, "op": "execute_tool", "tool": x[1]}
+
+        for d, tl in pick(tools[k], 4, lambda x: sum(day_tool[(x[0] + i, x[1])] for i in range(7)), tool_q):
+            qs.append(tool_q((d, tl)))
+
+    def model_q(x: Any) -> dict[str, Any]:
+        return {**none, "t0": None, "t1": None, "op": "chat", "model": x[1], "source": x[0]}
+
+    for s, m in pick(models, 10, lambda x: models[x], model_q):
+        qs.append(model_q((s, m)))
     answers: list[list[list[str]]] = [[] for _ in qs]
     for f in files:
         t = pq.read_table(f)
@@ -401,7 +421,9 @@ def _filter_queries(wdir: Path, seed: int) -> tuple[list[dict[str, Any]], list[l
 # --------------------------------------------------------------------------- point queries
 
 
-def _sample(pool: Path, seed: int, per_stratum: int) -> dict[str, list[dict[str, Any]]]:
+def _sample(
+    pool: Path, seed: int, per_stratum: int, exclude: frozenset[str] = frozenset()
+) -> dict[str, list[dict[str, Any]]]:
     """Traces per stratum in a fixed pseudo-random order, sources taking turns."""
     import duckdb
 
@@ -432,7 +454,8 @@ def _sample(pool: Path, seed: int, per_stratum: int) -> dict[str, list[dict[str,
     out: dict[str, list[dict[str, Any]]] = {s: [] for s in STRATA}
     for s, *v in rows:
         keys = ("source", "trace_id", "file", "offset", "length", "canonical_bytes", "sha256")
-        out[s].append(dict(zip(keys, v, strict=True)))
+        if v[1] not in exclude:  # traces of another query set (a held-out set) are never drawn
+            out[s].append(dict(zip(keys, v, strict=True)))
     return out
 
 
@@ -444,14 +467,15 @@ def _entry(qclass: str, params: dict[str, Any], answer: Any, stratum: str | None
             "expected": {"digest": digest(r), "size": size, "result_bytes": nbytes}}  # fmt: skip
 
 
-def _points(a: tuple[str, int, int]) -> list[dict[str, Any]]:
+def _points(a: tuple[str, int, int] | tuple[str, int, int, frozenset[str]]) -> list[dict[str, Any]]:
     """Q1, Q2, Q5 and Q7 instances with answers, ``n`` per stratum."""
     import zstandard
 
     pool, seed, n = Path(a[0]), a[1], a[2]
+    exclude = a[3] if len(a) > 3 else frozenset()
     rng = random.Random(f"{seed}:points")
     out: list[dict[str, Any]] = []
-    for stratum, metas in _sample(pool, seed, 6 * n).items():
+    for stratum, metas in _sample(pool, seed, 6 * n, exclude).items():
         done: Counter[str] = Counter()
         plain: list[dict[str, Any]] = []
         for m in metas:
@@ -485,19 +509,25 @@ def _points(a: tuple[str, int, int]) -> list[dict[str, Any]]:
                 elif not e["expected"]["size"]:
                     plain.append(e)
         out += plain[: n - done["Q5"]]
-    out.append(_entry("Q1_trace_open", {"trace_id": MISSING_TRACE}, []))
+    missing = (
+        MISSING_TRACE
+        if MISSING_TRACE not in exclude
+        else MISSING_TRACE[:-1] + ("1" if MISSING_TRACE[-1] != "1" else "2")
+    )
+    out.append(_entry("Q1_trace_open", {"trace_id": missing}, []))  # a trace that is not there
     return out
 
 
 # --------------------------------------------------------------------------- build
 
 
-def _reduce(a: tuple[str, int]) -> list[dict[str, Any]]:
+def _reduce(a: tuple[str, int] | tuple[str, int, frozenset[str], tuple[str, ...]]) -> list[dict[str, Any]]:
     wdir = Path(a[0])
-    co = _cohorts(wdir)
-    qs, answers = _filter_queries(wdir, a[1])
+    skip, phrases = (a[2], a[3]) if len(a) > 2 else (frozenset(), PHRASES)
+    co = _cohorts(wdir, phrases)
+    qs, answers = _filter_queries(wdir, a[1], skip)
     out = [_entry("Q3_filter", q, r) for q, r in zip(qs, answers, strict=True)]
-    out += [_entry("Q4_text_search", {"phrase": ph}, co[f"phrase:{ph}"]) for ph in PHRASES]
+    out += [_entry("Q4_text_search", {"phrase": ph}, co[f"phrase:{ph}"]) for ph in phrases]
     out += [_entry("Q6_cohort", {"variant": v}, co[v]) for v in Q6_VARIANTS]
     (wdir / "cohorts.json").write_text(json.dumps({k: normalize("Q6_cohort", v) for k, v in co.items()}))
     return out
@@ -507,10 +537,25 @@ def workload_dir() -> Path:
     return paths.SHARED / "workload" / TIER
 
 
-def build(pool: Path = POOL, wdir: Path | None = None, seed: int = 0, n: int = 15, n_search: int = 4, workers: int = 8,
-          max_gb: float = 16.0, min_free_gb: float = 8.0) -> Path:  # fmt: skip
+def build(
+    pool: Path = POOL,
+    wdir: Path | None = None,
+    seed: int = 0,
+    n: int = 15,
+    n_search: int = 4,
+    workers: int = 8,
+    max_gb: float = 16.0,
+    min_free_gb: float = 8.0,
+    phrases: tuple[str, ...] = PHRASES,
+    fixed: list[tuple[str, str, dict[str, Any], bool]] | None = None,
+    exclude_traces: frozenset[str] = frozenset(),
+    skip_q3: frozenset[str] = frozenset(),
+    exclude_ids: frozenset[str] = frozenset(),
+) -> Path:
     """Write ``queries.json`` (instances with expected digests). Resumable; when the pool gained
-    sources, only their shards are scanned."""
+    sources, only their shards are scanned. The last five arguments make another query set from the same
+    generator (``workload_heldout``): its own Q4 phrases and fixed search queries, and what must not be drawn
+    (trace ids, Q3 instances as canonical JSON, tool call ids)."""
     from trace_db.bench.adapters.parquet_pool import _files_id, _pool_files, added_files
 
     wdir = wdir or workload_dir()
@@ -518,15 +563,18 @@ def build(pool: Path = POOL, wdir: Path | None = None, seed: int = 0, n: int = 1
     limits = guarded.Limits(budget=int(max_gb * GB), min_free=int(min_free_gb * GB), workers=workers)
     with guarded.exclusive(wdir / ".lock"):
         files = _pool_files(pool)
-        ident = {"pool": _files_id(files), "phrases": list(PHRASES), "schema": "trace-bench/pool-queries/v1"}
+        ident = {"pool": _files_id(files), "phrases": list(phrases), "schema": "trace-bench/pool-queries/v1"}
         ident_p = wdir / "parts.json"
         if ident_p.exists() and (new := added_files(pool, ident_p, ident, files)):
             print(f"the pool gained {len(new)} shards", flush=True)
         ident_p.write_text(json.dumps({**ident, "index": files}))
-        scan(pool, wdir, limits)
+        scan(pool, wdir, limits, phrases)
         queries: list[dict[str, Any]] = []
         est = int(min(9.0, max_gb * 0.75) * GB)  # one at a time: both are large
-        for target, payload in ((_points, (str(pool), seed, n)), (_reduce, (str(wdir), seed))):
+        for target, payload in (
+            (_points, (str(pool), seed, n, exclude_traces)),
+            (_reduce, (str(wdir), seed, skip_q3, phrases)),
+        ):
             (r,) = guarded.run(target, [guarded.Job(target.__name__, payload, est)], limits)
             if r.status != "ok":
                 raise RuntimeError(f"{r.id} {r.status}: {r.value}")
@@ -535,7 +583,7 @@ def build(pool: Path = POOL, wdir: Path | None = None, seed: int = 0, n: int = 1
         from trace_db.bench import workload_search
 
         queries.sort(key=lambda q: (q["class"], STRATA.index(q["stratum"]) if q["stratum"] else -1))
-        queries += workload_search.build(pool, wdir, seed, limits, n_search)
+        queries += workload_search.build(pool, wdir, seed, limits, n_search, fixed, exclude_traces, exclude_ids)
         count: Counter[str] = Counter()
         for q in queries:
             c = q["class"].split("_")[0]

@@ -409,7 +409,7 @@ def mark_firsts(exp: Experiment, arm: str, rows: list[dict[str, Any]]) -> list[d
         if e.get("first"):
             starts.add((e["first"], rep))
         elif e.get("chunk") is not None:
-            order = order or [q["qid"] for q in suite.queries()]
+            order = order or [q["qid"] for q in suite.queries(exp.dir.name)]
             c = int(e["chunk"])
             if e.get("status") == "ok":
                 starts.add((order[c], rep))
