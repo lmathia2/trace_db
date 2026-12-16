@@ -84,6 +84,27 @@ def test_scan_reads_wanted_groups_only_and_matches_a_plain_read(tmp_path: Path, 
     assert all(hi > lo for lo, hi in fetched)
 
 
+def test_scan_calls_done_once_per_item_after_all_its_groups(tmp_path: Path) -> None:
+    files = {i: tmp_path / f"{i}.parquet" for i in range(4)}
+    mds = {i: _file(f, groups=7) for i, f in files.items()}
+    want = {0: [0, 1, 2], 1: [3], 2: [0, 6], 3: []}
+    seen: dict[int, int] = {}
+    finished: list[int] = []
+
+    def decode(i: int, t: Any) -> int:
+        seen[i] = seen.get(i, 0) + t.num_rows
+        return t.num_rows
+
+    def done(i: int) -> None:
+        assert seen.get(i, 0) == 50 * len(want[i])  # every group of the item is decoded before
+        finished.append(i)
+
+    with ThreadPoolExecutor(8) as io, ThreadPoolExecutor(4) as cpu:
+        textio.scan(list(files), lambda i: str(files[i]), lambda i: textio.Plan(mds[i], want[i]), decode,
+                    textio.fetcher(None), io, cpu, budget=1 << 12, unit=1, gap=0, done=done)  # type: ignore[arg-type]  # fmt: skip
+    assert sorted(finished) == [0, 1, 2, 3]
+
+
 def test_scan_reports_a_failed_fetch(tmp_path: Path) -> None:
     md = _file(tmp_path / "a.parquet")
 
@@ -143,10 +164,11 @@ from trace_db.bench.workload import digest  # noqa: E402
 
 
 def _answers(home: Path, qs: list[dict[str, Any]], **flags: Any) -> list[str]:
-    old = (UnnestedConn.BLOCKED, UnnestedConn.PIPELINE, IndexedConn.ERRTEXT)
+    old = (UnnestedConn.BLOCKED, UnnestedConn.PIPELINE, IndexedConn.ERRTEXT, UnnestedConn.OVERLAP)
     UnnestedConn.BLOCKED = flags.get("blocked", False)
     UnnestedConn.PIPELINE = flags.get("pipeline", False)
     IndexedConn.ERRTEXT = flags.get("errtext", False)
+    UnnestedConn.OVERLAP = flags.get("overlap", False)
     try:
         conn = UnnestedConn(home, "warm", 2, 1.0)
         try:
@@ -154,7 +176,7 @@ def _answers(home: Path, qs: list[dict[str, Any]], **flags: Any) -> list[str]:
         finally:
             conn.close()
     finally:
-        UnnestedConn.BLOCKED, UnnestedConn.PIPELINE, IndexedConn.ERRTEXT = old
+        UnnestedConn.BLOCKED, UnnestedConn.PIPELINE, IndexedConn.ERRTEXT, UnnestedConn.OVERLAP = old
 
 
 @pytest.mark.engines
@@ -172,6 +194,8 @@ def test_pipeline_blocked_and_errtext_give_the_oracle_answers(world: dict[str, A
     assert _answers(home, text, blocked=True) == want
     assert _answers(home, text, errtext=True) == want
     assert _answers(home, text, blocked=True, pipeline=True, errtext=True) == want
+    assert _answers(home, text, blocked=True, pipeline=True, errtext=True, overlap=True) == want
+    assert _answers(home, text, pipeline=True, overlap=True) == want
     conn = UnnestedConn(home, "warm", 2, 1.0)
     assert conn.has_errtext and conn.texts.use_sidecar(conn.batches)
     conn.close()
