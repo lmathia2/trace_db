@@ -222,3 +222,10 @@ def test_assemble_matches_the_per_record_join() -> None:
     assert unnested.UnnestedConn._assemble(recs, strs).equals(_old_assemble(recs, strs))
     with pytest.raises(KeyError):
         unnested.UnnestedConn._assemble(recs, strs.slice(1))
+
+
+def test_steps_prewarm_keeps_the_answers(world: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(UnnestedConn, "PREWARM", True)
+    got, conn = _digests(world["home"], world["queries"])
+    conn.close()
+    assert got == [q["expected"]["digest"] for q in world["queries"]]
