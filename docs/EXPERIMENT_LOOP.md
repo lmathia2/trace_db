@@ -122,6 +122,11 @@ counted on the repeat run. Every scorecard was recomputed from stored rows, and 
 s3-v4 (runs/experiments/replay_first_run.json): X0009, X0011 and X0018 become DISCARD, the best is X0014. X0015+
 (look-up CPU cut) load hint tables at start: ~19-24 s per process against ~0.25 s before.
 
+**Division of labor** (user, 2026-12-16, matching the evidence so far): DuckDB does SQL execution, vectorized
+Parquet decoding, column projection and HTTP/footer caching; small external indexes (in-memory run hints,
+X0044's record-level text index) decide which byte ranges DuckDB reads. An arm that moves locating into DuckDB
+(X0046) must match this on look-ups, not only on code size.
+
 **Slow queries in the stop rule** (user, 2026-12-16): a round also counts as progress if a kept arm removes at
 least 3 queries over 5 s with its whole interval (``ledger.STOP_OVER5``). The 12 slow text searches are 2% of the
 587 queries, above p95, so p50/p95 alone cannot see them.
