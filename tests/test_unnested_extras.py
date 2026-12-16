@@ -175,21 +175,11 @@ def test_runloc_names_shard_run_and_hints_in_one_row(world: dict[str, Any]) -> N
         assert digest(wp.normalize(q["class"], conn.run(q))) == q["expected"]["digest"]
     assert "rungroups.parquet" not in reads and "records.parquet" in reads and "strings.parquet" in reads
     assert used and all(x is not None for x in used)
-    # the in-memory look-up gives what the file says, for every run
-    loc = conn._locator_table()
+    # the DuckDB table gives what the file says, for every run, hints included
     rows = duckdb.execute(f"SELECT trace_id, shard, run, rec, strs FROM '{f}'").fetchall()
-    assert len(loc) == len(rows)
     for tid, shard, run, rec, strs in rows:
-        assert (shard, run, rec, strs or []) in loc.find(tid)
-    assert loc.find("0" * 32) == [] and loc.find("not hex") == [] and loc.find("ab") == []
-    # the DuckDB table (``runloc_duckdb``) gives the same rows, hints included, and the same answers
-    for tid in {r[0] for r in rows}:
-        assert conn._locate_sql(tid) == loc.find(tid)
+        assert (shard, run, rec, strs or []) in conn._locate_sql(tid)
     assert conn._locate_sql("0" * 32) == [] and conn._locate_sql("not hex") == [] and conn._locate_sql("ab") == []
-    conn.RUNLOC_DUCKDB = True
-    conn.locs.clear()
-    for q in qs:
-        assert digest(wp.normalize(q["class"], conn.run(q))) == q["expected"]["digest"]
     conn.close()
 
 
