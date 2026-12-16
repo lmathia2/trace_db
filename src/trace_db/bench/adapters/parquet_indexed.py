@@ -180,6 +180,11 @@ class IndexedConn(parquet_pool.PoolConn):
     POOL: ClassVar[int] = 16
     REQUESTS: ClassVar[int] = S3_REQUESTS
     ERRTEXT: ClassVar[bool] = False  # Q4 reads error text from the side table, if the store has it
+    # run reads decode only the steps columns the query's SQL names (``steps_projection``)
+    PROJECT: ClassVar[bool] = False
+    # at connect, load every steps footer and file size into DuckDB's own metadata caches (``steps_prewarm``), so a
+    # first run read skips the HEAD and the footer reads
+    PREWARM: ClassVar[bool] = False
 
     def __init__(self, root: Path | str, mode: Mode, threads: int, memory_gb: float, port: int | None = None,
                  cache: Path | None = None) -> None:  # fmt: skip
@@ -249,6 +254,15 @@ class IndexedConn(parquet_pool.PoolConn):
         self.has_tools = tool_edges.open_views(self.con, place, cat["batches"])
         # the error-text side table (``errtext``), if every batch has it
         self.has_errtext = errtext.open_view(self.con, place, cat["batches"])
+        if self.PREWARM:
+            self._prewarm_steps()
+
+    def _prewarm_steps(self) -> None:
+        """Footers and sizes of all steps files into ``parquet_metadata_cache`` / the HTTP metadata cache (a count is
+        answered from footers alone; the byte cache stays off meanwhile, so only parsed footers stay in memory)."""
+        self.con.execute("SET enable_external_file_cache = false")
+        self.con.execute(f"SELECT count(*) FROM {self.files('steps')}")
+        self.con.execute("SET enable_external_file_cache = true")
 
     def _open_words(self, dirs: list[str]) -> None:
         """Make the word lists of all shards known to DuckDB."""
@@ -286,7 +300,26 @@ class IndexedConn(parquet_pool.PoolConn):
         """Run a query of the span table on the rows of ``$trace_id`` alone."""
         return self.run_rel(sql, p).fetchall()  # type: ignore[no-any-return]
 
+    _names: list[str] | None = None
+    _want: list[str] | None = None  # the steps columns the current run read decodes (None: all)
+
+    def step_columns(self, *sqls: str) -> list[str] | None:
+        """The steps columns the SQLs name, with the keys every run read needs and the id of each text column used;
+        None if one of them selects every column."""
+        if any("SELECT *" in sql for sql in sqls):
+            return None
+        if self._names is None:
+            self._names = [c for c in self.con.sql("SELECT * FROM spans LIMIT 0").columns if c != "shard"]
+        cols = {c for c in self._names if any(re.search(rf"\b{c}\b", sql) for sql in sqls)}
+        cols |= {"trace_id", "span_id", "run", "start_time", "step", "record_id"}
+        cols |= {f"{c}_id" for c in TEXT_COLS if any(re.search(rf"\b{c}\b", sql) for sql in sqls)}
+        return [c for c in self._names if c in cols]
+
+    def _columns(self, sql: str) -> list[str] | None:
+        return self.step_columns(sql) if self.PROJECT else None
+
     def run_rel(self, sql: str, p: dict[str, Any]) -> Any:
+        self._want = self._columns(sql)
         where = self._where(p["trace_id"])
         used = [c for c in TEXT_COLS if re.search(rf"\b{c}\b", sql)]
         if "SELECT *" in sql and "FROM spans WHERE trace_id = $trace_id ORDER" in sql:
@@ -321,7 +354,8 @@ class IndexedConn(parquet_pool.PoolConn):
         return self.con.execute("SELECT shard, run FROM runs WHERE trace_id = $1", [trace_id]).fetchall()
 
     def _run_steps(self, shard: int, run: int) -> pa.Table:
-        sql = f"SELECT *, {shard}::INTEGER AS shard FROM {self.files('steps', [shard])} WHERE run = {run}"
+        sel = "*" if self._want is None else ", ".join(f'"{c}"' for c in self._want)
+        sql = f"SELECT {sel}, {shard}::INTEGER AS shard FROM {self.files('steps', [shard])} WHERE run = {run}"
         return self.con.sql(sql).to_arrow_table()
 
     def _read_texts(self, shard: int, ids: pa.Array) -> pa.Table:

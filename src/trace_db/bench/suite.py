@@ -48,6 +48,8 @@ def _connect(spec: dict[str, Any], port: int) -> Any:
     IndexedConn.POOL = int(st.get("pool", 16))
     IndexedConn.REQUESTS = int(st.get("s3_requests", 64))
     IndexedConn.ERRTEXT = bool(st.get("errtext", False))
+    IndexedConn.PROJECT = bool(st.get("steps_projection", False))
+    IndexedConn.PREWARM = bool(st.get("steps_prewarm", False))
     if spec["reader"] == "indexed":
         conn: Any = IndexedConn(spec["root"], "warm", THREADS, DUCK_GB, port)
     else:
@@ -55,6 +57,7 @@ def _connect(spec: dict[str, Any], port: int) -> Any:
         UnnestedConn.BLOCKED = bool(st.get("blocked", False))
         UnnestedConn.PIPELINE = bool(st.get("pipeline", False))
         UnnestedConn.PROJECT = bool(st.get("steps_projection", False))
+        UnnestedConn.use_runloc = bool(st.get("runloc", True))  # False: the pre-X0011 look-up and run hints
         UnnestedConn.EAGER_INPUT = bool(st.get("eager_input", False))
         UnnestedConn.PREWARM = bool(st.get("steps_prewarm", False))
         UnnestedConn.CPU = int(st.get("cpu_threads", 12))

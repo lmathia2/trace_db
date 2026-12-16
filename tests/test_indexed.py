@@ -180,3 +180,12 @@ def test_python_and_duckdb_fold_every_character_alike() -> None:
     theirs = con.execute(sql).fetchall()[0][0].split("|")
     ours = ["".join(x if re.fullmatch("[a-z0-9_]", x) else "." for x in indexed_build.fold(c)) for c in chars]
     assert [c for c, a, b in zip(chars, ours, theirs, strict=True) if a != b and (a.strip(".") or b.strip("."))] == []
+
+
+def test_steps_projection_and_prewarm_keep_the_answers(
+    plain: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(IndexedConn, "PROJECT", True)
+    monkeypatch.setattr(IndexedConn, "PREWARM", True)
+    _whole(plain, tmp_path)
+    assert _same(plain, tmp_path) > 100
