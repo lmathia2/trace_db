@@ -143,7 +143,8 @@ from trace_db.bench.workload import digest  # noqa: E402
 
 
 def _answers(home: Path, qs: list[dict[str, Any]], **flags: Any) -> list[str]:
-    old = (UnnestedConn.BLOCKED, UnnestedConn.PIPELINE, IndexedConn.ERRTEXT)
+    old = (UnnestedConn.BLOCKED, UnnestedConn.PIPELINE, IndexedConn.ERRTEXT, UnnestedConn.TEXTIDX)
+    UnnestedConn.TEXTIDX = flags.get("textidx", False)
     UnnestedConn.BLOCKED = flags.get("blocked", False)
     UnnestedConn.PIPELINE = flags.get("pipeline", False)
     IndexedConn.ERRTEXT = flags.get("errtext", False)
@@ -154,7 +155,7 @@ def _answers(home: Path, qs: list[dict[str, Any]], **flags: Any) -> list[str]:
         finally:
             conn.close()
     finally:
-        UnnestedConn.BLOCKED, UnnestedConn.PIPELINE, IndexedConn.ERRTEXT = old
+        UnnestedConn.BLOCKED, UnnestedConn.PIPELINE, IndexedConn.ERRTEXT, UnnestedConn.TEXTIDX = old
 
 
 @pytest.mark.engines
@@ -175,3 +176,56 @@ def test_pipeline_blocked_and_errtext_give_the_oracle_answers(world: dict[str, A
     conn = UnnestedConn(home, "warm", 2, 1.0)
     assert conn.has_errtext and conn.texts.use_sidecar(conn.batches)
     conn.close()
+
+
+def test_longcat_passing_keeps_what_the_shard_tables_keep(tmp_path: Path) -> None:
+    """``textidx.passing`` on the merged file = ``_long_from`` on each shard's table, for words of every kind."""
+    from trace_db.bench import textidx
+
+    rng = np.random.default_rng(5)
+    root = tmp_path / "store"
+    shards = [0, 2, 5]
+    for s in shards:
+        d = root / "batches/00000/shards" / f"{s:05d}"
+        d.mkdir(parents=True)
+        n = 0 if s == 2 else 300
+        bits = [rng.integers(0, 256, int(rng.integers(1, 3000)), dtype=np.uint8).tobytes() for _ in range(n)]
+        pq.write_table(pa.table({"text": pa.array(rng.permutation(5000)[:n].astype(np.int32)),
+                                 "bits": pa.array(bits, pa.large_binary())}), d / "long.parquet")  # fmt: skip
+    (root / "catalog.json").write_text(json.dumps({"batches": [{"dir": "batches/00000", "shards": shards}]}))
+    old = textidx.GROUP_BYTES
+    textidx.GROUP_BYTES = 50_000  # several row groups, a shard split over some
+    try:
+        (man,) = textidx.build(root)
+    finally:
+        textidx.GROUP_BYTES = old
+    assert man["rows"] == 600 and man["row_groups"] > 3
+    cat = pq.read_table(root / textidx.PREFIX / "batches/00000" / textidx.FILE).combine_chunks()
+    assert cat.column("shard").to_pylist() == sorted(cat.column("shard").to_pylist())
+    for word in [("ab", True, True), ("abc", False, True), ("x", True, False), ("q1", False, False)]:
+        got = cat.filter(pa.array(np.isin(np.arange(cat.num_rows), textidx.passing(cat.column("bits").chunk(0),
+                                                                                   textidx.grams(word)))))  # fmt: skip
+        for i, s in enumerate(shards):
+            t = pq.read_table(root / "batches/00000/shards" / f"{s:05d}" / "long.parquet")
+            t = t.combine_chunks() if t.num_rows else t
+            want = sorted(UnnestedConn._long_from(t, word).to_pylist()) if t.num_rows else []
+            mine = got.filter(pa.compute.equal(got.column("shard"), i)).column("text").to_pylist()
+            assert sorted(mine) == want
+
+
+@pytest.mark.engines
+def test_textidx_gives_the_oracle_answers(world: dict[str, Any]) -> None:  # noqa: F811
+    from trace_db.bench import textidx
+
+    home, qs = world["home"], world["queries"]
+    textidx.build(home)
+    text = [q for q in qs if q["class"].startswith(("Q4", "Q8", "Q10", "Q13", "Q16"))]
+    want = [q["expected"]["digest"] for q in text]
+    assert _answers(home, text, pipeline=True, textidx=True) == want
+    UnnestedConn.TEXTIDX = True
+    try:
+        conn = UnnestedConn(home, "warm", 2, 1.0)
+        assert conn.longcat is not None
+        conn.close()
+    finally:
+        UnnestedConn.TEXTIDX = False
