@@ -268,17 +268,171 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 </figure>
 
 <h3>4.3 What moved the needle, and why</h3>
-<p>Six ideas were kept and one simplification merged. Figure 7 shows the final design with each change marked; each removed a specific cost that the request logs of the previous best made visible.</p>
-<figure>
-<div class="flow">
-<div><b>Query process</b>, long-running service<div class="parts"><div class="new">every steps footer and file size preloaded into DuckDB's caches <span class="tag">X0043</span></div><div class="new">run locator is a DuckDB in-memory table <span class="tag">X0046b</span></div><div class="new">run reads decode only the columns the query names <span class="tag">X0035</span></div><div class="new">hint tables loaded at start <span class="tag">X0028→X0035</span></div></div></div>
-<div><b>Small tables</b><div class="parts"><div>run table</div><div class="new">run hints: the row groups of every part of a run <span class="tag">X0003</span> <span class="tag">X0011</span></div><div class="new">tool and error tables (typed edges) <span class="tag">X0003</span></div><div class="new">skip zones per shard <span class="tag">X0003</span></div></div></div>
-<div><b>Per shard on S3</b>, 1,242 shards<div class="parts"><div>steps, one row per step</div><div class="new">records: the shape of each large JSON text <span class="tag">X0002</span></div><div class="new">strings: each distinct string once <span class="tag">X0002</span></div><div class="new">one merged word index for all shards, with long-word tables <span class="tag">X0002</span></div></div></div>
-<div><b>Look-up</b> (open a run)<div class="path"><div>locator and hints from memory, no requests</div><div>steps, records and strings of the run requested in one wave, no footer reads</div></div></div>
-<div><b>Text search</b><div class="parts"><div class="new">fetch separated from decoding: 8 MB coalesced requests, about 96 in flight; one footer file instead of a footer wave <span class="tag">X0014</span></div></div></div>
-<div class="foot">137.8 GB on S3, of which 51.6 GB index · one pass of the 587 queries reads 127 GB in 153,191 requests</div>
-</div>
-<figcaption>Figure 7: The final design. Highlighted boxes were added or changed by the experiment named in the tag; compare with Figure 3. A look-up goes from four serial request steps to one.</figcaption>
+<p>Six ideas were kept and one simplification merged. Figure 7 shows the final architecture with each change marked; each removed a specific cost that the request logs of the previous best made visible.</p>
+<figure style="width:min(1000px,96vw);position:relative;left:50%;transform:translateX(-50%)">
+<svg viewBox="0 0 990 790" role="img" aria-label="The final architecture: a long-running query service with the run locator, run hints and all file footers in memory, an embedded DuckDB, and a pipelined text fetcher, reading a store on S3 made of small tables, per-shard steps, records and strings files, and one merged word index. A look-up takes one wave of requests; a text search reads the word index and then coalesced ranges." style="width:100%;height:auto;font-family:var(--sans)">
+<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+<text x="10" y="24" font-size="13" font-weight="600" text-anchor="start" fill="currentColor" style="">587 queries, 17 classes</text>
+<text x="228" y="24" font-size="13" font-weight="600" text-anchor="start" fill="currentColor" style="">Query service: one long-running process</text>
+<text x="228" y="40" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">Python trace library + embedded DuckDB</text>
+<text x="718" y="24" font-size="13" font-weight="600" text-anchor="start" fill="currentColor" style="">S3 bucket (simulated)</text>
+<text x="718" y="40" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">30 ms to first byte · 90 MB/s per connection</text>
+<rect x="220" y="52" width="400" height="608" rx="6" style="stroke:currentColor;fill:none" stroke-width="1.2"/>
+<rect x="710" y="52" width="270" height="608" rx="6" style="stroke:currentColor;fill:none" stroke-width="1.2"/>
+<text x="232" y="72" font-size="11.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Trace library: plans each query, routes it by class</text>
+<rect x="10" y="90" width="185" height="112" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="19" y="108" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Look-ups</text>
+<text x="19" y="125" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q1 open a run</text>
+<text x="19" y="140" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q2 one call’s input</text>
+<text x="19" y="155" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q7 rebuild · Q11 window</text>
+<text x="19" y="170" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q14 · Q15 (+ Q5)</text>
+<rect x="10" y="232" width="185" height="112" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="19" y="250" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Filters, counts, links</text>
+<text x="19" y="267" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q3 Q6 Q9 Q17 filters, counts</text>
+<text x="19" y="282" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q10 order in a run</text>
+<text x="19" y="297" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q12 links · Q13 conditions</text>
+<rect x="10" y="374" width="185" height="112" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="19" y="392" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Text search</text>
+<text x="19" y="409" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q4 phrase · Q16 pattern</text>
+<text x="19" y="424" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q8 exact string</text>
+<text x="19" y="439" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">over all 1.3 TB of text</text>
+<rect x="232" y="90" width="180" height="112" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="241" y="108" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">1  Find the run</text>
+<text x="241" y="125" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">locator: DuckDB table</text>
+<text x="241" y="140" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">hints: every row group</text>
+<text x="241" y="155" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">the run needs</text>
+<text x="241" y="170" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">no S3 request</text>
+<rect x="241" y="183" width="50" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
+<text x="266.0" y="194" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0046b</text>
+<rect x="295" y="183" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
+<text x="316.5" y="194" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0003</text>
+<rect x="430" y="90" width="178" height="112" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="439" y="108" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">2  Read the run</text>
+<text x="439" y="125" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">DuckDB decodes only</text>
+<text x="439" y="140" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">the columns asked for;</text>
+<text x="439" y="155" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">footers already cached,</text>
+<text x="439" y="170" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">so no footer reads</text>
+<rect x="439" y="183" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
+<text x="460.5" y="194" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0035</text>
+<rect x="486" y="183" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
+<text x="507.5" y="194" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0043</text>
+<polyline points="412,135 428,135" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<rect x="232" y="232" width="376" height="112" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="241" y="250" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">DuckDB SQL</text>
+<text x="241" y="267" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">filters, joins, windows and exact counts in SQL</text>
+<text x="241" y="282" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">over the small tables; skip zones prune shards;</text>
+<text x="241" y="297" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">links and order from the tool and error tables,</text>
+<text x="241" y="312" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">without reading any text</text>
+<rect x="241" y="325" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
+<text x="262.5" y="336" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0003</text>
+<rect x="232" y="374" width="180" height="112" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="241" y="392" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">2  Decode and check</text>
+<text x="241" y="409" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">candidates matched</text>
+<text x="241" y="424" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">exactly; the word index</text>
+<text x="241" y="439" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">only narrows the search</text>
+<rect x="430" y="374" width="178" height="112" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="439" y="392" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">1  Fetch</text>
+<text x="439" y="409" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">8 MB coalesced ranges,</text>
+<text x="439" y="424" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">about 96 in flight,</text>
+<text x="439" y="439" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">separate from decoding</text>
+<rect x="439" y="467" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
+<text x="460.5" y="478" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0014</text>
+<polyline points="428,419 414,419" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<text x="232" y="520" font-size="12" font-weight="600" text-anchor="start" fill="currentColor" style="">Loaded once at start, then shared by every query</text>
+<rect x="232" y="530" width="180" height="56" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="241" y="548" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Run locator</text>
+<text x="241" y="565" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">all 16.6 M runs, &lt; 1 s</text>
+<rect x="430" y="530" width="178" height="56" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="439" y="548" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Run hints</text>
+<text x="439" y="565" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">row groups of every run</text>
+<rect x="232" y="594" width="180" height="56" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="241" y="612" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Footers</text>
+<text x="241" y="629" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">all 1,242 steps files, 2 s</text>
+<rect x="430" y="594" width="178" height="56" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="439" y="612" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Text footer file</text>
+<text x="439" y="629" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">one read, not 1,242</text>
+<rect x="356" y="537" width="50" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
+<text x="381.0" y="548" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0046b</text>
+<rect x="559" y="537" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
+<text x="580.5" y="548" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0035</text>
+<rect x="363" y="601" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
+<text x="384.5" y="612" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0043</text>
+<rect x="559" y="601" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
+<text x="580.5" y="612" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0014</text>
+<polyline points="195,146.0 230,146.0" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<polyline points="195,288.0 230,288.0" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<polyline points="195,430.0 230,430.0" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<rect x="722" y="90" width="246" height="112" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="731" y="108" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Per shard, × 1,242</text>
+<text x="731" y="125" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">steps: one row per step</text>
+<text x="731" y="140" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">records: the shape of</text>
+<text x="731" y="155" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">each JSON text</text>
+<text x="731" y="170" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">strings: each distinct string once</text>
+<rect x="731" y="183" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
+<text x="752.5" y="194" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0002</text>
+<rect x="722" y="232" width="246" height="112" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="731" y="250" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Small tables</text>
+<text x="731" y="267" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">run table</text>
+<text x="731" y="282" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">run hints</text>
+<text x="731" y="297" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">tool and error tables</text>
+<text x="731" y="312" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">skip zones per shard</text>
+<rect x="731" y="325" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
+<text x="752.5" y="336" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0003</text>
+<rect x="778" y="325" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
+<text x="799.5" y="336" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0011</text>
+<rect x="722" y="374" width="246" height="112" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="731" y="392" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Text index</text>
+<text x="731" y="409" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">one word index merged over</text>
+<text x="731" y="424" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">all shards, with long-word</text>
+<text x="731" y="439" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">tables; one footer file</text>
+<rect x="731" y="467" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
+<text x="752.5" y="478" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0002</text>
+<rect x="778" y="467" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
+<text x="799.5" y="478" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0014</text>
+<polyline points="608,130 720,130" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<text x="644" y="104" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">one wave of</text>
+<text x="644" y="117" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">requests</text>
+<polyline points="608,288 720,288" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<text x="644" y="280" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">scans</text>
+<polyline points="608,404 720,404" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<text x="644" y="396" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">① word list</text>
+<polyline points="608,454 634,454 634,180 720,180" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<text x="640" y="250" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">② ranges</text>
+<text x="640" y="263" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">of texts</text>
+<polyline points="608,558 709,558" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)" stroke-dasharray="5 4"/>
+<text x="644" y="534" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">at start:</text>
+<text x="644" y="547" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">~3,700 requests</text>
+<text x="734" y="512" font-size="12" font-weight="600" text-anchor="start" fill="currentColor" style="">Store</text>
+<text x="734" y="528" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">137.8 GB, of which 51.6 GB index</text>
+<text x="734" y="543" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">(baseline 182.4 GB, 60.6 GB index)</text>
+<text x="734" y="572" font-size="12" font-weight="600" text-anchor="start" fill="currentColor" style="">One pass of the 587 queries</text>
+<text x="734" y="588" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">153,191 requests, 127 GB read</text>
+<text x="734" y="603" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">(baseline 535,463 requests, 212 GB)</text>
+<text x="734" y="628" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Median query 0.096 s (baseline 0.280 s)</text>
+<text x="734" y="643" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Queries over 5 s: 12 (baseline 18)</text>
+<text x="10" y="692" font-size="13" font-weight="600" text-anchor="start" fill="currentColor" style="">Build: offline, once</text>
+<rect x="10" y="702" width="170" height="72" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="19" y="720" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">OTLP traces</text>
+<text x="19" y="737" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">1.33 TB, 16.6 M runs</text>
+<rect x="205" y="702" width="170" height="72" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="214" y="720" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Sort and cut</text>
+<text x="214" y="737" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">by task; 1,242 shards</text>
+<rect x="400" y="702" width="170" height="72" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="409" y="720" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Split JSON texts</text>
+<text x="409" y="737" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">into shape + strings;</text>
+<text x="409" y="752" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">each string once</text>
+<rect x="595" y="702" width="170" height="72" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="604" y="720" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Write Parquet</text>
+<text x="604" y="737" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">steps, records, strings,</text>
+<text x="604" y="752" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">index, small tables</text>
+<polyline points="180,738 203,738" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<polyline points="375,738 398,738" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<polyline points="570,738 593,738" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<polyline points="765,738 845,738 845,662" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<text x="852" y="716" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">upload</text>
+<text x="10" y="788" font-size="1" font-weight="400" text-anchor="start" fill="currentColor" style=""></text>
+</svg>
+<figcaption>Figure 7: The final architecture. Left, the 17 query classes in three groups; middle, the long-running query service and what it holds in memory; right, the store on S3; bottom, the offline build. Arrows to S3 are requests: a look-up needs one wave, where the baseline needed four steps in series (Figure 3); a text search reads the word list, then fetches the candidate texts in large coalesced ranges. Shaded boxes and tags mark what an experiment added or changed. Store and request totals are those of the scorecard (Table 8).</figcaption>
 </figure>
 <p><i>Store each string once (X0002).</i> Large texts in traces are JSON documents whose fields repeat across steps and runs. Splitting each into its shape and its strings, and storing each distinct string once per shard, made the store 30% smaller and the word index 32% smaller. Reading a text now takes one more piece, so look-ups became about 12% slower. The rule that time is worth three times space allowed the trade, and later steps more than recovered it.</p>
 <p><i>Read a run in one round trip (X0003, X0011).</i> Opening a run used to take several requests in series: find the run, read the steps, then read their texts. A small table of hints now names every row group a run needs, so all of them are requested at once. Tables of tool calls and errors answer link and order questions without reading texts. Five queries fell below 5 s, and the link queries of Q12 fell under one second.</p>
