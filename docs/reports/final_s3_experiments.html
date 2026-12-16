@@ -494,21 +494,23 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <tr><td>X0037</td><td class="l">route each class to the reader settings best for it</td><td class="l">screen</td><td class="l">0.99 in cross-validation: most per-class winners were noise</td></tr>
 <tr><td>X0042</td><td class="l">compact index with term ids, coded lists and chunk dedup</td><td class="l">pilot</td><td class="l">store 0.88, but text 1.63 (1.37–1.95) and look-ups 1.14 slower</td></tr>
 <tr><td>X0044</td><td class="l">text index at the level of single records</td><td class="l">pilot</td><td class="l">2 fewer slow queries (0 to 5 fewer), store +1.1%; the rule asks for 3. <span class="todo">Full suite to come.</span></td></tr>
+<tr><td>X0079</td><td class="l">overlap the phases of a text search, with more requests in flight</td><td class="l">pilot, 41 queries</td><td class="l">dense queries 10% to 45% faster, but at most 1 fewer query over 5 s; +1.3 GB peak with more requests in flight. Text searches are bound by CPU and by the layout's candidates (Section 4.8)</td></tr>
 <tr><td>X0045</td><td class="l">the engines' own full-text search (DuckDB, SQLite, Lance)</td><td class="l">screen</td><td class="l">whole words only, or 1.9 to 20 times the size of the strings</td></tr>
 <tr><td>X0046</td><td class="l">steps sorted by run, with bloom filters instead of a locator</td><td class="l">screen</td><td class="l">56 to 60 ms of planning per look-up: Q1 about twice as slow</td></tr>
 <tr><td>X0048</td><td class="l">index of adjacent word pairs</td><td class="l">screen</td><td class="l">53 to 66 GB in full; capped at 25.5 GB it fixes only 2 queries</td></tr>
 </table></div>
-<p>Earlier ideas point the same way. Faster text matching in the reader (X0020, X0024) did not change the slow queries, because they wait on S3, not on matching. Indexes of three-letter sequences (X0021, X0025) let 94% to 99% of blocks through. Stronger compression (X0023, X0026) saved 2% to 6% of the store.</p>
+<p>Earlier ideas point the same way. Faster text matching in the reader (X0020, X0024) did not change the slow queries at the time, when they still waited on S3 requests made one after another; once the text pipeline (X0014) removed those waits, the dense searches became bound by the CPU instead (Section 4.8). Indexes of three-letter sequences (X0021, X0025) let 94% to 99% of blocks through. Stronger compression (X0023, X0026) saved 2% to 6% of the store.</p>
 
 <h3>4.8 The queries that remain slow</h3>
-<p>Twelve queries take more than five seconds in all three repetitions of the final design. Figure 8 compares each with two times on the S3 model. The first is what the final design's own reads would take at full bandwidth and request rate, with perfect overlap. The second, where it is known, is what the bytes that any correct answer must read would take: the row groups that hold a match.</p>
+<p>Twelve queries take more than five seconds in all three repetitions of the final design. Figure 8 compares each with two lower bounds on the S3 model, both at full bandwidth (2,000 MB/s) and request rate (5,500 per second), with perfect overlap and without the 30 ms wait for the first byte, so both are optimistic. The first is the floor of this store layout: every row group that the word index names as a candidate must be read, together with the index, records and steps the answer needs. The second is the floor of an ideal index that names only the row groups holding a match.</p>
 <figure>
-<div class="key"><span><i style="background:var(--keep)"></i>bound by the S3 model</span><span><i style="background:var(--hi)"></i>bound by the reader's serial phases</span><span><i style="background:var(--grey)"></i>no fix found</span><span><i style="background:var(--alt)"></i>fixed by an idea not kept</span></div>
-<div class="key"><span><i class="t"></i>final design's reads at full speed</span><span><i class="t2"></i>necessary bytes at full speed</span><span><i class="d"></i>5 s target</span></div>
+<div class="key"><span><i style="background:var(--keep)"></i>floor of this layout above 5 s</span><span><i style="background:var(--hi)"></i>floor under 5 s: bound by the reader</span><span><i style="background:var(--alt)"></i>the same, and under 5 s with an idea not kept</span></div>
+<div class="key"><span><i class="t"></i>floor of this layout</span><span><i class="t2"></i>floor with an ideal index</span><span><i class="d"></i>5 s target</span></div>
 <svg id="f8" role="img" aria-label="The twelve slowest queries: measured time and two lower bounds"></svg>
 <figcaption>Figure 8: The twelve queries over 5 s in the final design. Bars are the median of three repetitions. Hover for the shape of each query and its numbers.</figcaption>
 </figure>
-<p>Only two are bound by the storage model itself. One phrase search must read 17.3 GB of matching data, 8.7 s at full bandwidth, and one count over all runs makes about 28,000 requests, 5.1 s at the request limit, on a cold first run. Three other dense text searches must read 5.4 to 7.6 GB, which takes 2.7 to 3.8 s at full bandwidth: they are slow because the reader runs its phases one after another and reads more than the matches. <span class="todo">Overlapped-reader result to come.</span> Three could go under 5 s with the record-level index of X0044, which was not kept. Four have no fix found: they are made of common words, or must match a word inside longer words, so no word index narrows them enough.</p>
+<p>No query runs at its floor; all are 2 to 5 times above it. They fall into two groups. Six cannot go under 5 s on this layout with any reader. Five are text searches over all text: the word index cannot narrow their candidates further (using more of a pattern's words removes nothing), and their floors are 7.4 to 18.9 s. Even an ideal index would leave four of them at 6.5 to 10.4 s, because the matches themselves are that large. The four dense ones are also bound by the CPU: decompressing and matching runs at about 1 GB/s on 16 threads, half the modelled bandwidth. The sixth, a count over every steps file, is slow only as the first query of a fresh process, when it makes about 28,000 requests; in a warm process it takes 3.3 s.</p>
+<p>The other six have floors of 1 to 3 s and are bound by the reader: it runs phases one after another (the long-word tables before the texts; the three searches of a Q13 query in turn), and keeps too few requests in flight, 15 to 28 where the model allows hundreds. The record-level index of X0044, not kept, takes three of them under 5 s. A reader that overlaps the phases of a text search (X0079) cut the dense queries by 10% to 45% in its pilot (Q4-001 from 34.9 to 19.0 s, Q16-000 from 48.7 to 39.3 s) but took at most one query under 5 s, and the variant with more requests in flight used 1.3 GB more memory; it failed its gate (Table 10). These six are the clearest target for further work: their floors say a reader could answer them in 1 to 3 s.</p>
 </section>
 
 <section>
@@ -516,7 +518,7 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <h3>5.1 What the search discovered</h3>
 <p><i>H1, round trips dominate: supported.</i> Every kept step after X0002 removed requests that had to happen in series, or work between them. Hints made a run one wave of requests, pipelining kept many requests in flight, and prewarmed footers removed three serial requests per file. Projection and the hint tables did not change requests at all; they removed CPU work between them, which on S3 adds to every round trip.</p>
 <p><i>H2, repetition is the space lever: supported.</i> Storing each string once gave the only large saving, 30%, at a cost of 14% in per-query time on the final S3 model. Every later attempt to shrink the store further saved 2% to 12% and cost round trips.</p>
-<p><i>H3, text search is bound by candidate bytes: partly supported.</i> Sharper indexes and links took 6 queries under 5 s. The rest are not explained by candidate bytes alone: some are bound by the bytes of true matches, some by the reader's serial phases, and some by queries of common words that no word index narrows.</p>
+<p><i>H3, text search is bound by candidate bytes: partly supported.</i> Sharper indexes and links took 6 queries under 5 s. Of the 12 that remain, five are bound by the candidates this word index names, and four of those would stay over 5 s even if only the matches were read. The other six are bound by the reader's serial phases, not by bytes. In practice the dense searches are also bound by the CPU, which decodes and matches at half the modelled bandwidth.</p>
 <p><i>H4, the engine can do more of the work: rejected, with one exception.</i> A DuckDB database file, sorted files with zone maps and bloom filters, and the engines' full-text indexes were each slower on S3 or would not fit. DuckDB's metadata caches and an in-memory table, used as caches rather than as indexes on S3, were the exception. The architecture the search converged on is a clear division of labor. DuckDB does SQL, Parquet decoding, column projection and caching of file metadata. Small indexes outside it, held in memory, decide which byte ranges it reads.</p>
 
 <h3>5.2 What we learned about the search itself</h3>
@@ -655,18 +657,18 @@ pairs:[
 {a:"X0049",b:"X0043",k:1,v:null,w:"same speed, less code"}],
 direct:{a:"X0043",b:"X0033",v:.304,lo:.28,hi:.323},
 slow:[
-{q:"Q16-000",t:46.4,b:19.5,n:3.8,c:"hi",h:"pattern over all text; 7.6 GB of matching row groups"},
-{q:"Q4-001",t:33.6,b:10.5,n:8.65,c:"keep",h:"phrase over all text; 17.3 GB of matches"},
-{q:"Q4-002",t:23.2,b:7.4,n:2.68,c:"hi",h:"phrase over all text; 5.4 GB of matches"},
-{q:"Q16-001",t:22.1,b:7.6,n:2.95,c:"hi",h:"pattern over all text; 5.9 GB of matches"},
-{q:"Q4-003",t:21.6,b:6.5,n:.26,c:"grey",h:"a word that must be found inside longer words; 0.5 GB of matches"},
-{q:"Q6-001",t:14.6,b:5.1,n:5.07,c:"keep",h:"count over every steps file; about 28,000 requests on a cold first run"},
-{q:"Q8-002",t:11.1,b:2.8,n:.03,c:"grey",h:"exact string of common words; 4 matches"},
-{q:"Q13-003",t:10.5,b:2.2,n:null,c:"grey",h:"three conditions over common words"},
-{q:"Q4-000",t:9.8,b:2.5,n:.19,c:"grey",h:"phrase; 0.4 GB of matches"},
-{q:"Q10-009",t:7.2,b:1.2,n:null,c:"alt",h:"order of events with a text condition; 4.4 s with X0044"},
-{q:"Q4-004",t:6.6,b:1.1,n:0,c:"alt",h:"phrase with no matches; 5.45 s with X0044"},
-{q:"Q13-002",t:6.4,b:1.5,n:null,c:"alt",h:"conditions in one run; 3.8 s with X0044"}]};
+{q:"Q16-000",t:46.4,b:18.9,n:7.6,c:"keep",h:"pattern over all text; the word index names 30.2 GB of candidates, 7.6 GB of which hold a match; CPU-bound"},
+{q:"Q4-001",t:33.6,b:11.0,n:10.4,c:"keep",h:"phrase over all text; 18.5 GB of candidates, 17.3 GB hold a match; CPU-bound"},
+{q:"Q4-002",t:23.2,b:8.0,n:6.5,c:"keep",h:"phrase over all text; 8.4 GB of candidates, 5.4 GB hold a match"},
+{q:"Q16-001",t:22.1,b:8.0,n:6.8,c:"keep",h:"pattern over all text; 8.4 GB of candidates, 5.9 GB hold a match"},
+{q:"Q4-003",t:21.6,b:7.4,n:5.9,c:"keep",h:"a word that must be found inside longer words: the whole vocabulary (6 GB) is scanned first"},
+{q:"Q6-001",t:14.6,b:5.1,n:null,c:"keep",h:"count over every steps file; about 28,000 requests on a cold first run, 3.3 s in a warm process"},
+{q:"Q8-002",t:11.1,b:2.9,n:0,c:"hi",h:"exact string of common words; 15,600 small requests with at most 96 in flight"},
+{q:"Q13-003",t:10.5,b:2.2,n:null,c:"hi",h:"three conditions over common words, searched one after another"},
+{q:"Q4-000",t:9.8,b:2.7,n:1.7,c:"hi",h:"phrase; long-word tables read before the texts, about 28 requests in flight"},
+{q:"Q10-009",t:7.2,b:1.25,n:null,c:"alt",h:"order of events with a text condition; about 15 requests in flight; 4.4 s with X0044"},
+{q:"Q4-004",t:6.6,b:1.1,n:.9,c:"alt",h:"phrase with no matches; long-word tables first; 5.45 s with X0044"},
+{q:"Q13-002",t:6.4,b:2.1,n:null,c:"alt",h:"conditions in one run, three phases in turn; 3.8 s with X0044"}]};
 const $=id=>document.getElementById(id),C=n=>`var(--${n})`;
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const t=(x,y,s,a='start',c='')=>`<text x="${x}" y="${y}" text-anchor="${a}" class="${c}">${esc(s)}</text>`;
@@ -712,7 +714,7 @@ f6(s,w){const P=D.pairs,nar=w<620,x0=nar?0:118,wr=nar?0:210,top=18,rh=nar?46:28,
   set(s,H,o)},
 f8(s,w){const S=D.slow,x0=70,M=50,X=v=>x0+(w-x0-40)*v/M,rh=26,H=S.length*rh+22;let o='';
   for(const v of[0,10,20,30,40,50])o+=l(X(v),0,X(v),H-22,'ax')+t(X(v),H-6,v+' s','middle','m');
-  S.forEach((q,i)=>{const y=i*rh,tip=`${q.q}: ${q.h}; ${q.t} s; ${q.b} s for the final design's reads at full speed`+(q.n!=null?`; ${q.n} s for the necessary bytes`:'; necessary bytes not measured');
+  S.forEach((q,i)=>{const y=i*rh,tip=`${q.q}: ${q.h}; ${q.t} s; floor of this layout ${q.b} s`+(q.n!=null?`; with an ideal index ${q.n} s`:'');
     o+=t(0,y+17,q.q)+`<g data-t="${esc(tip)}"><rect x="${X(0)}" y="${y+5}" width="${X(q.t)-X(0)}" height="16" rx="3" fill="${C(q.c)}"/><line x1="${X(q.b)}" y1="${y+2}" x2="${X(q.b)}" y2="${y+24}" stroke="${C('ink')}" stroke-width="2.5"/>`+(q.n!=null?`<line x1="${X(q.n)}" y1="${y+2}" x2="${X(q.n)}" y2="${y+24}" stroke="${C('ink')}" stroke-width="2.5" stroke-dasharray="2 2"/>`:'')+`</g>`+t(X(q.t)+6,y+17,q.t.toFixed(1),'start','m')});
   o+=l(X(5),0,X(5),H-22,'lim');set(s,H,o)}};
 const draw=s=>F[s.id](s,s.clientWidth),ro=new ResizeObserver(es=>es.forEach(e=>{const w=Math.round(e.contentRect.width);if(e.target._w!=w){e.target._w=w;draw(e.target)}}));
