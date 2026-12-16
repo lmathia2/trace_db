@@ -41,7 +41,7 @@ article>section>ol:not(.ref){padding-left:26px;margin:0 0 12px}ol li{margin-bott
 pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);padding:10px 12px;border-radius:4px}
 @media(max-width:600px){article{padding-top:30px}th,td{padding:4px 5px}}
 .appx.first{margin-top:28pt;border-top:1px solid var(--line);padding-top:4pt}
-@media print{@page{size:letter;margin:1in 1.1in}article{max-width:none;padding:0}.appx.first{break-before:page;border:none;margin-top:0}figure,table{break-inside:avoid}h2,h3{break-after:avoid}figure[style]{width:100%!important;left:0!important;transform:none!important}figure[style]>svg{width:84%!important;margin:0 auto}.todo{background:none;border:1px dashed currentColor}}
+@media print{@page{size:letter;margin:1in 1.1in}article{max-width:none;padding:0}.appx.first{break-before:page;border:none;margin-top:0}figure,table{break-inside:avoid}h2,h3{break-after:avoid}figure[style]{width:100%!important;left:0!important;transform:none!important}figure[style]>svg{width:74%!important;margin:0 auto}.todo{background:none;border:1px dashed currentColor}}
 </style>
 </head>
 <body>
@@ -51,14 +51,14 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 
 <section class="abs">
 <h2>Abstract</h2>
-<p>AI agents leave traces of every model call, every tool use and the text between them. A team that keeps millions of traces wants them on object storage such as S3, which is cheap but charges tens of milliseconds for every read. We treat the design of a trace database on S3 as an architecture search. Starting from indexed Parquet files queried by DuckDB, model agents proposed changes to the layout, the indexes and the reader, built them, and measured them on 16.6 million runs and 587 queries with known answers through a simulated S3; a fixed scorecard with 95% intervals kept a change only if it made the design better and nothing worse. Of 48 candidate designs, six changes were kept. The result answers every query correctly, makes the median query 2.9 times faster (0.280 s to 0.096 s) and the store 24% smaller, and cuts the queries over five seconds from 18 to 12; the typical gain holds on 583 held-out queries. The search found one principle: on S3, a query costs the number of requests that must happen one after another. <span class="todo">Ablation, sensitivity and A/A results to come.</span></p>
+<p>AI agents leave traces of every model call, tool use and the text between them, and a team that keeps millions of them wants them on object storage such as S3, which is cheap but charges tens of milliseconds per request. We treat the design of a trace database on S3 as an architecture search: model agents proposed changes to an indexed Parquet store queried by DuckDB, and a fixed scorecard with 95% intervals, run on 16.6 million runs and 587 queries with known answers through a simulated S3, kept a change only if it made the design better and nothing worse. Six changes out of 48 candidate designs were kept. In storage, each JSON record is split into its shape and its strings, and each distinct string is stored once per shard, which makes the store 24% smaller; small hint tables list every row group a run needs. In retrieval, the run locator, the hints and all 1,242 Parquet footers are held in memory, so reading a run is one wave of parallel requests instead of a chain of footer and index reads (146 ms to 44 ms); text search reads one merged word index and then fetches coalesced 8 MB ranges, about 96 at a time, while DuckDB decodes only the columns a query asks for. The final design answers every query correctly with 71% fewer requests and 40% fewer bytes read; look-ups are 3.4 times faster, the median query 2.9 times (0.280 s to 0.096 s), and the queries over five seconds fall from 18 to 12. The typical gain holds on 583 held-out queries. Every kept step follows one principle: on S3, a query costs the requests that must happen one after another, and the work between them. <span class="todo">Ablation, sensitivity and A/A results to come.</span></p>
 </section>
 
 <section>
 <h2>1 Introduction</h2>
 <p>An agent's trace is mostly text, and the text repeats: each model call resends most of the conversation. People query traces with exact look-ups ("show me this run"), counts ("which model fails most often?") and text search ("which runs hit this error?"). Our earlier study [8] found that on a local disk such traces need good indexes rather than a new database: indexed Parquet files with DuckDB answered all 587 test queries correctly and 581 of them within five seconds.</p>
 <p>A deployment would keep the traces on object storage, where every request waits tens of milliseconds for its first byte, one connection delivers about 90 MB/s, and opening a file costs extra requests before any data arrives. A design that is fast on disk can be slow on S3, and the space of designs is large: the layout of runs and texts, which indexes to keep and where, how to fetch, what to cache, and how much to leave to the engine.</p>
-<p>We explore that space with an architecture search: model agents propose a change to the current best design, build it and run it on a fixed workload through a simulated S3, and a scorecard with explicit statistical rules decides whether it becomes the new best. We ask which changes make a trace database on S3 faster or smaller, and why (Sections 3.1 and 3.2); whether the result holds on new queries and other storage models (Section 3.3); and which designs fail and what limits the queries that remain slow (Section 4).</p>
+<p>We explore that space with an architecture search: model agents propose a change to the current best design, build it and run it on a fixed workload through a simulated S3, and a scorecard with explicit statistical rules decides whether it becomes the new best. We ask which changes make a trace database on S3 faster or smaller, and why (Sections 3.1 and 3.2); whether the result holds on new queries and other storage models (Section 3.3); and which designs fail and what limits the queries that remain slow (Section 4). Measurements of cloud object storage for analytics [5] and table formats that keep file statistics outside the data files [6] point to the same costs our search removed: first-byte latency, too few requests in flight, and footer reads. Unlike setting tuners [7] and neural architecture search [9], our search changes code and layout, proposed by model agents and accepted by a statistical keep rule (Appendix I.5).</p>
 </section>
 
 <section>
@@ -72,6 +72,16 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <h2>3 Results</h2>
 <h3>3.1 The final design</h3>
 <p>Six changes were kept and one simplification merged (Table 1). No query class became slower (Table 12); weighting each class equally, the gain is 0.24 (Appendix C).</p>
+
+
+<h3>3.2 What the search kept</h3>
+<p>Figure 1 shows the final architecture. Storage changes decide which bytes exist on S3; retrieval changes decide how many requests a query waits for one after another. Each removed a cost visible in the previous best's request logs; numbers are per-query time against the parent (Appendix C, Figure 7).</p>
+
+<p><i>Storage.</i></p>
+<ul class="tight">
+<li><i>Records split into shape and strings (X0002).</i> Each model call resends most of the conversation, so each JSON record is stored as a compact shape plus references to its strings, and each distinct string is stored once per shard, with one word index merged over the shard's strings. The store became 30% smaller at 1.14 times the time; it is the only step kept for space.</li>
+<li><i>Hint and side tables (X0003, X0011).</i> A per-run hint table lists every row group of steps, records and strings the run needs, so the reader can request them all at once instead of discovering them file by file; tool and error tables answer link and order questions without opening any text: 0.83, then 0.89, and the link queries became several hundred times faster.</li>
+</ul>
 <div class="scroll"><table class="sum">
 <caption>Table 1: The baseline and the final design. Brackets give 95% intervals, and for slow queries the lowest and highest of 3 repetitions. The last column repeats the comparison on 583 held-out queries (Section 3.3).</caption>
 <tr><th>Measure</th><th>Baseline (X0033)</th><th>Final (X0043)</th><th>Final ÷<br>baseline</th><th>Held-out<br>final ÷ baseline</th></tr>
@@ -89,9 +99,16 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <tr><td>Most memory used</td><td>12.6 GB</td><td>11.1 GB</td><td>0.88</td><td>0.74</td></tr>
 <tr class="fn"><td colspan="5"><sup>a</sup> Baseline and final design right on 582 and 579 of 583, before the fix of Section 3.3; one held-out query was invalid. <sup>b</sup> Geometric mean of per-query ratios over look-ups.</td></tr>
 </table></div>
-
-<h3>3.2 What the search kept</h3>
-<p>Figure 1 shows the final architecture. Each kept step removed a cost that the request logs of the previous best made visible; numbers are per-query time against the parent (Appendix C gives the evidence, and Figure 7 the intervals):</p>
+<p><i>Retrieval.</i></p>
+<ul class="tight">
+<li><i>Metadata in memory (X0035, X0043, X0046b).</i> The service holds the run locator, the hints and all 1,242 Parquet footers in memory, the footers in DuckDB's caches. Hints in memory with column projection gave 0.54 at unchanged bytes and requests: the cost was the reader's work between round trips. Loading the footers removed three serial requests per cold file; a run read fell from 146 to 44 ms (0.65). The locator as a DuckDB table kept the scorecard within 3%, cut a fresh start from 23 s to 0.8 s and the code by 60 lines.</li>
+<li><i>Pipelined text reads (X0014).</i> A text search reads the word index, then fetches the candidate strings in coalesced 8 MB ranges, about 96 in flight, apart from decoding: 41% fewer requests, 0.95.</li>
+</ul>
+<p>Together these reduce a look-up to one wave of parallel range requests whose targets are already known in memory, and a text search to two waves, index then strings. Across all queries the final design sends 71% fewer requests and reads 40% fewer bytes (Table 1).</p>
+<h3>3.3 Robustness</h3>
+<p><i>Held-out queries.</i> On 583 new queries drawn afterwards with a new seed, the typical gain holds, 0.32 against 0.30 (Table 1, last column), but the tail gain is about half as large, so part of it was fitted to the original set. The new set also exposed a bug: the final design missed rows on three exact-string queries whose string spans JSON quotes or escapes. It is fixed, and every original query keeps its code path (Appendix E).</p>
+<p><i>Cold client and concurrent users.</i> A fresh process of the final design (X0049) starts in 0.8 s and has the scorecard's 12 slow queries, against the baseline's 19. With eight concurrent clients, the 95th percentile of queries other than scans is 0.68 s, against 3.3 s for the baseline (Appendix E).</p>
+<p><i>Ablation, A/A calibration and other S3 models.</i> <span class="todo">To come (Appendices D and E).</span></p>
 <figure style="width:min(1000px,96vw);position:relative;left:50%;transform:translateX(-50%)">
 <svg viewBox="0 0 990 790" role="img" aria-label="The final architecture: a long-running query service with the run locator, run hints and all file footers in memory, an embedded DuckDB, and a pipelined text fetcher, reading a store on S3 made of small tables, per-shard steps, records and strings files, and one merged word index. A look-up takes one wave of requests; a text search reads the word index and then coalesced ranges." style="width:100%;height:auto;font-family:var(--sans)">
 <defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
@@ -255,34 +272,17 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <text x="852" y="716" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">upload</text>
 <text x="10" y="788" font-size="1" font-weight="400" text-anchor="start" fill="currentColor" style=""></text>
 </svg>
-<figcaption>Figure 1: The final architecture. Left, the 17 query classes in three groups; middle, the long-running query service and what it holds in memory; right, the store on S3; bottom, the offline build. Arrows to S3 are requests: a look-up needs one wave, where the baseline needed four steps in series (Figure 4); a text search reads the word list, then fetches the candidate texts in large coalesced ranges. Shaded boxes and tags mark what an experiment added or changed. Store and request totals are those of the scorecard (Table 1).</figcaption>
+<figcaption>Figure 1: The final architecture. Left, the 17 query classes in three groups; middle, the long-running query service and what it holds in memory; right, the store on S3; bottom, the offline build. Arrows to S3 are requests; the baseline needed four steps in series for a look-up (Figure 4). Shaded boxes and tags mark what an experiment added or changed. Store and request totals are those of the scorecard (Table 1).</figcaption>
 </figure>
-<ul class="tight">
-<li><i>Store each string once (X0002).</i> JSON texts are split into shape and strings, each distinct string stored once per shard: a store 30% smaller, at 1.14 times the time.</li>
-<li><i>One round trip per run (X0003, X0011).</i> Hint tables name every row group a run needs, so all are requested at once; tool and error tables answer link and order questions without text: 0.83, then 0.89.</li>
-<li><i>Pipelined text reads (X0014).</i> Fetching apart from decoding, 8 MB coalesced ranges, about 96 in flight: 41% fewer requests, 0.95.</li>
-<li><i>Decode only what is asked for (X0035).</i> Hints in memory and column projection: 0.54, with bytes and requests unchanged; the cost was the reader's work between round trips.</li>
-<li><i>All file metadata in memory (X0043).</i> The 1,242 footers are loaded into DuckDB's caches at start, removing three serial requests per cold file: a run read fell from 146 to 44 ms, 0.65.</li>
-<li><i>Locator as a DuckDB table (X0046b; suite X0049).</i> The scorecard is unchanged within 3%, a fresh process starts in 0.8 s instead of 23 s, and the code is 60 lines shorter.</li>
-</ul>
-<p>Re-measured on the final S3 model, two early steps (X0003, X0011) would have been discarded, each for slowing two query classes; their ideas stayed in every later design (Appendix C).</p>
-<h3>3.3 Robustness</h3>
-<p><i>Held-out queries.</i> On 583 new queries drawn afterwards with a new seed, the typical gain holds, 0.32 against 0.30 (Table 1, last column), but the tail gain is about half as large, so part of it was fitted to the original set. The new set also exposed a bug: the final design missed rows on three exact-string queries whose string spans JSON quotes or escapes. It is fixed, and every original query keeps its code path (Appendix E).</p>
-<p><i>Cold client and concurrent users.</i> A fresh process of the final design (X0049) starts in 0.8 s and has the scorecard's 12 slow queries, against the baseline's 19. With eight concurrent clients, the 95th percentile of queries other than scans is 0.68 s, against 3.3 s for the baseline (Appendix E).</p>
-<p><i>Ablation, A/A calibration and other S3 models.</i> <span class="todo">To come (Appendices D and E).</span></p>
 </section>
 <section>
 <h2>4 Discussion</h2>
-<p>The search supports H1 and H2, partly supports H3, and rejects H4 with one exception. Every kept step after X0002 removed requests that had to happen in series, or CPU work between them (H1); storing each string once gave the only large saving in space (H2); sharper indexes took six queries under 5 s, but the rest are bound by their candidates, the CPU or the reader's phases (H3); DuckDB's metadata caches helped, while its database files, bloom filters and full-text indexes did not (H4). Twelve queries stay over 5 s: six have floors of 7.4 to 18.9 s on this layout with any reader, and six have floors of 1 to 3 s and are bound by the reader's serial phases, the clearest target for further work (Appendices G and H). The architecture the search converged on is a division of labor: DuckDB does SQL, decoding, projection and metadata caching, and small indexes in memory decide which byte ranges it reads. Appendix I discusses what the search taught about running such a search.</p>
-</section>
-<section>
-<h2>5 Related work</h2>
-<p>Measurements of cloud object storage for analytics [5] and table formats that keep file statistics outside the data files [6] point to the same costs our search removed: first-byte latency, too few requests in flight, and footer reads. Unlike setting tuners [7] and neural architecture search [9], our search changes code and layout, proposed by model agents and accepted by a statistical keep rule (Appendix I.5).</p>
+<p>The search supports H1 and H2, partly supports H3, and rejects H4 with one exception. Every kept step after X0002 removed requests that had to happen in series, or CPU work between them (H1); storing each string once gave the only large saving in space (H2); sharper indexes took six queries under 5 s, but the rest are bound by their candidates, the CPU or the reader's phases (H3); DuckDB's metadata caches helped, while its database files, bloom filters and full-text indexes did not (H4). Twelve queries stay over 5 s: six have floors of 7.4 to 18.9 s on this layout with any reader, and six have floors of 1 to 3 s and are bound by the reader's serial phases, the clearest target for further work (Appendices G and H). Appendix I discusses what the search taught about running such a search.</p>
 </section>
 
 <section>
-<h2>6 Conclusion</h2>
-<p>An agent-driven architecture search over 48 candidate designs turned an indexed Parquet store into an S3-backed trace database that answers every query correctly, with the median query nearly three times faster, the store a quarter smaller, and 12 instead of 18 queries over five seconds, without a new database engine. The architecture it found is a division of labor: DuckDB for SQL, decoding and metadata caching; small indexes in memory to decide which byte ranges to read. Its principle is simple to state: count the requests that happen one after another, and remove them. <span class="todo">To be completed with the evaluation results.</span></p>
+<h2>5 Conclusion</h2>
+<p>Without a new engine, the search turned an indexed Parquet store into an S3-backed trace database that answers every query correctly, with the median query nearly three times faster, the store a quarter smaller and 12 instead of 18 queries over five seconds. The architecture is a division of labor: DuckDB for SQL, decoding and metadata caching; small indexes in memory to decide which byte ranges to read. Its principle is simple to state: count the requests that happen one after another, and remove them. <span class="todo">To be completed with the evaluation results.</span></p>
 </section>
 
 <section>
