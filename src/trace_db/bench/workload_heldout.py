@@ -27,6 +27,8 @@ from trace_db.bench import paths, workload_pool
 from trace_db.bench.pool import POOL
 from trace_db.bench.workload_search import HAL, SWE_AGENT, _t
 
+EXPORT = paths.SHARED / "corpus" / "v3-pool-export"  # shards rebuilt from the store (rebuild_corpus export)
+
 SEED = 20261216
 TIER = "v3-full-heldout"
 FROZEN = paths.SHARED / "workload" / "v3-full" / "queries.json"
@@ -96,13 +98,14 @@ def frozen_exclusions(frozen: list[dict[str, Any]]) -> dict[str, frozenset[str]]
     return {"q3": frozenset(q3), "traces": frozenset(traces), "ids": frozenset(ids)}
 
 
-def build(seed: int = SEED, workers: int = 6, max_gb: float = 12.0) -> Path:
+def build(seed: int = SEED, workers: int = 3, max_gb: float = 12.0) -> Path:
     wdir = paths.SHARED / "workload" / TIER
     (wdir / "queries-raw.json").unlink(missing_ok=True)  # a rebuild starts from the generator's output
     frozen = json.loads(FROZEN.read_text())
     ex = frozen_exclusions(frozen["queries"])
     t0 = time.time()
-    workload_pool.build(POOL, wdir, seed, frozen["n_per_stratum"], frozen["n_search"], workers, max_gb,
+    pool = EXPORT if (EXPORT / "shards").exists() else POOL
+    workload_pool.build(pool, wdir, seed, frozen["n_per_stratum"], frozen["n_search"], workers, max_gb,
                         8.0, PHRASES, FIXED, ex["traces"], ex["q3"], ex["ids"])  # fmt: skip
     return finish(wdir, seed, time.time() - t0)
 
