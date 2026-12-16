@@ -384,11 +384,12 @@ def chain(o: TraceOracle, v: TraceView, sid: str) -> Rows:
     return [[*recs, len(users), users[0][1] if users else None]]
 
 
-def _draw(a: tuple[str, int, int, list[tuple[str, str, dict[str, Any], bool]]]) -> list[dict[str, Any]]:
+def _draw(a: tuple[Any, ...]) -> list[dict[str, Any]]:
     """Sampled instances. Single-trace ones carry their answer; the others wait for the scan."""
     import zstandard
 
     pool, seed, n = Path(a[0]), a[1], a[2]
+    exclude: frozenset[str] = a[4] if len(a) > 4 else frozenset()  # traces of another query set: never drawn
     rng = random.Random(f"{seed}:search")
     out: list[dict[str, Any]] = []
 
@@ -399,8 +400,8 @@ def _draw(a: tuple[str, int, int, list[tuple[str, str, dict[str, Any], bool]]]) 
         out.append(_entry(cls, {"variant": variant, **params}, answer, stratum))
 
     tasks: list[str] = []
-    drawn: set[str | None] = set()
-    for stratum, metas in _sample(pool, seed, 6 * n).items():
+    drawn: set[str | None] = set(a[5]) if len(a) > 5 else set()  # tool call ids of another query set
+    for stratum, metas in _sample(pool, seed, 6 * n, exclude).items():
         done: Counter[str] = Counter()
         for m in metas:
             with open(pool / m["file"], "rb") as f:
@@ -439,11 +440,16 @@ def _draw(a: tuple[str, int, int, list[tuple[str, str, dict[str, Any], bool]]]) 
                 point("Q14_chain", "tool_result", {**p, "span_id": sid}, chain(o, v, sid), stratum)
                 done["chain"] += 1
             if stratum == "hal" and len(tasks) < 2 * n:
-                tasks += [t for s in v.spans if not s.parent and (t := s.s("trace_db.task_id")) and t not in tasks]
+                tasks += [
+                    t
+                    for s in v.spans
+                    if not s.parent and (t := s.s("trace_db.task_id")) and t not in tasks and t not in drawn
+                ]
     for t in tasks:
         scanned("Q15_compare", "task", {"task_id": t})
-    scanned("Q15_compare", "task", {"task_id": "no-such-task"})
-    scanned("Q8_exact", "tool_call_id", {"id": "toolu_no_such_call"})
+    absent = "-b" if "no-such-task" in drawn else ""  # a held-out set draws other negative controls
+    scanned("Q15_compare", "task", {"task_id": f"no-such-task{absent}"})
+    scanned("Q8_exact", "tool_call_id", {"id": f"toolu_no_such_call{absent}"})
     for cls, variant, params, heavy in a[3]:
         scanned(cls, variant, params, heavy)
     return out
@@ -498,7 +504,16 @@ def _finish(a: tuple[str, str]) -> list[dict[str, Any]]:
     return out
 
 
-def build(pool: Path, wdir: Path, seed: int, limits: guarded.Limits, n: int = 4) -> list[dict[str, Any]]:
+def build(
+    pool: Path,
+    wdir: Path,
+    seed: int,
+    limits: guarded.Limits,
+    n: int = 4,
+    fixed: list[tuple[str, str, dict[str, Any], bool]] | None = None,
+    exclude_traces: frozenset[str] = frozenset(),
+    exclude_ids: frozenset[str] = frozenset(),
+) -> list[dict[str, Any]]:
     """Q8-Q17 instances with expected answers. Resumable; the caller holds the workload lock."""
     est = int(min(9.0, limits.budget / GB * 0.75) * GB)
 
@@ -509,13 +524,14 @@ def build(pool: Path, wdir: Path, seed: int, limits: guarded.Limits, n: int = 4)
         value: list[dict[str, Any]] = r.value
         return value
 
-    key = hashlib.sha256(json.dumps([VERSION, seed, n, FIXED]).encode()).hexdigest()[:12]
+    fixed = FIXED if fixed is None else fixed
+    key = hashlib.sha256(json.dumps([VERSION, seed, n, fixed]).encode()).hexdigest()[:12]
     parts = wdir / f"search-{key}"  # a changed query set starts a new pass
     parts.mkdir(exist_ok=True)
     qfile = wdir / f"search-{key}.open.json"
     if not qfile.exists():
         tmp = qfile.with_suffix(".tmp")
-        tmp.write_text(json.dumps(one(_draw, (str(pool), seed, n, FIXED))))
+        tmp.write_text(json.dumps(one(_draw, (str(pool), seed, n, fixed, exclude_traces, exclude_ids))))
         os.replace(tmp, qfile)
     jobs = []
     for p in sorted((pool / "shards").glob("*.jsonl.zst")):

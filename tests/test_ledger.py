@@ -210,3 +210,16 @@ def test_evaluate_never_touches_best(root: Path) -> None:
     assert "decision" not in json.loads((b.dir / "experiment.json").read_text())
     assert not any('"X0002"' in line for line in (ledger.ROOT / "decisions.jsonl").read_text().splitlines())
     assert "X0002" not in {v["id"] for v in ledger.pareto().values()}
+
+
+def test_experiment_query_file_is_recorded_and_used(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from trace_db.bench import suite
+
+    monkeypatch.setattr(ledger, "ROOT", tmp_path / "experiments")
+    other = tmp_path / "other.json"
+    other.write_text(json.dumps({"queries": [{"qid": "Q1-000", "class": "Q1_trace_open", "params": {}}]}))
+    exp = ledger.start("t", "q", {"main": {}}, queries=other, exp_id="X9999")
+    setup = json.loads((exp.dir / "setup.json").read_text())
+    assert setup["queries"]["path"] == str(other) and len(setup["queries"]["sha256"]) == 64
+    assert suite.query_path("X9999") == other and [q["qid"] for q in suite.queries("X9999")] == ["Q1-000"]
+    assert suite.query_path("X0000") == suite.QUERIES and suite.query_path() == suite.QUERIES  # the default
