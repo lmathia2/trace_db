@@ -32,6 +32,7 @@ EDGE_GROUPS = 400  # row groups worth reading for a word of which only the begin
 Word = tuple[str, bool, bool]
 OWN_LISTS_BELOW = 0.5  # share of all shards under which the shards' own word lists are cheaper than the vocabulary
 ONE_END_STRINGS = 20  # candidate strings worth reading one more index row group for (``textidx``, one-sided words)
+ONE_END_GROUPS = 3200  # and never more index row groups than this for such a word once every shard has a list
 FINGERPRINT_ABOVE = 2000  # strings with very long words left after all other words: fewer are simply looked at
 
 
@@ -507,7 +508,7 @@ class UnnestedConn(IndexedConn):
             if w in one_end:
                 some = bool(left.any())
                 cost = self._cost(f)
-                if not some and (len(cur) < 2000 or cost * ONE_END_STRINGS > len(cur) or cost > 4 * EDGE_GROUPS):
+                if not some and (len(cur) < 2000 or cost * ONE_END_STRINGS > len(cur) or cost > ONE_END_GROUPS):
                     continue  # the strings left are cheaper to look at than this word's row groups
                 edge_step(w, f, some)
                 continue
