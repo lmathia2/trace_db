@@ -55,6 +55,7 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 markers = [
     "engines: needs the lance/duckdb extras installed",
     "s3: needs the local S3-compatible endpoint running",
