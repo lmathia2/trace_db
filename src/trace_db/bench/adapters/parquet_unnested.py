@@ -230,7 +230,8 @@ class UnnestedConn(IndexedConn):
     _runloc_ready = False
 
     def _locate_sql(self, trace_id: str) -> list[tuple[int, int, list[int] | None, list[int]]]:
-        """The rows of a trace (shard, run, record groups or None for "no hint", string groups): SQL on ``h.runloc``, a DuckDB table sorted by trace id (zone maps find the row group)."""
+        """The rows of a trace, (shard, run, record groups or None for "no hint", string groups): SQL on ``h.runloc``,
+        a DuckDB table sorted by trace id (zone maps find the row group)."""
         if not self._runloc_ready:
             self.con.execute("ATTACH ':memory:' AS h (COMPRESS)")
             sql = " UNION ALL ".join(
