@@ -271,7 +271,18 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <p><i>A/A calibration.</i> <span class="todo">To come.</span></p>
 <p><i>Held-out queries.</i> <span class="todo">To come.</span></p>
 <p><i>Other S3 models.</i> <span class="todo">To come.</span></p>
-<p><i>Cold client and concurrent users.</i> <span class="todo">To come.</span></p>
+<p><i>Cold client.</i> The scorecard sets aside start-up and the first query of each class, as a long-running service would (Section 3.4). Table 12 re-scores the same stored rows as a client that starts fresh: every query timed on its first run, and start-up counted separately. The median gain holds: the final design takes 0.35 (0.32–0.39) of the baseline's time per query under cold timing, against 0.30 under service timing, and look-ups 0.36 (0.32–0.40). The tail does not. X0035 and X0043 build their run locator at start, which takes about 23 seconds per process, and the first queries of a fresh process wait for it. Under cold timing the final design has 26 queries over 5 s against the baseline's 19, and its 95th percentile is no clearly better: 1.28 (0.27–11.0). The locator of X0046b loads in under a second, which should remove most of this cost; its full suite (X0049) will show it. <span class="todo">X0049 cold-client numbers to come.</span></p>
+<div class="scroll"><table>
+<caption>Table 12: Cold-client view of the same suites: every query timed on its first run, nothing set aside, 3 repetitions in 45 to 48 fresh processes each. In brackets, the service-timing value from the scorecard. Start-up and time to first answer: median per process, with the range.</caption>
+<tr><th>Measure</th><th>Baseline X0033</th><th>X0032</th><th>X0035</th><th>Final X0043</th></tr>
+<tr><td>Median query</td><td>0.287 s (0.280)</td><td>0.284 s (0.279)</td><td>0.153 s (0.148)</td><td>0.100 s (0.096)</td></tr>
+<tr><td>95th percentile</td><td>1.21 s (0.77)</td><td>0.51 s (0.50)</td><td>1.65 s (0.33)</td><td>1.54 s (0.25)</td></tr>
+<tr><td>Queries over 5 s</td><td>19 (18)</td><td>12 (12)</td><td>26 (12)</td><td>26 (12)</td></tr>
+<tr><td>Median look-up</td><td>0.292 s (0.288)</td><td>0.289 s (0.286)</td><td>0.152 s (0.148)</td><td>0.099 s (0.085)</td></tr>
+<tr><td>Start-up</td><td>0.33 s (0.00–13.5)</td><td>0.27 s (0.00–0.51)</td><td>23.0 s (0.05–28.1)</td><td>22.8 s (0.08–33.2)</td></tr>
+<tr><td>Time to first answer</td><td>0.42 s (0.01–23.7)</td><td>0.34 s (0.01–0.73)</td><td>23.0 s (0.05–28.2)</td><td>22.8 s (0.09–33.2)</td></tr>
+</table></div>
+<p><i>Concurrent users.</i> <span class="todo">To come.</span></p>
 
 <h3>4.6 By class</h3>
 <p>No class became slower from baseline to final (Table 8). Look-ups and links gained most. Text searches gained about threefold but remain far from the target.</p>
@@ -338,6 +349,7 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <p><i>The S3 model is a model.</i> Its first byte is fixed at 30 ms with no slow tail, errors or throttling, and its total bandwidth is set by this machine, not a cloud network. Ratios between designs are more robust than absolute times; Section 4.5 tests both.</p>
 <p><i>One machine, one workload.</i> All runs shared one machine under a memory guard. The text classes, which decide the slow-query count, have only 2 to 5 queries each, and SWE-ZERO dominates the runs.</p>
 <p><i>Selection on the same queries.</i> The best design was chosen on the same 587 queries it is reported on. The held-out set in Section 4.5 addresses this.</p>
+<p><i>A service, not a client.</i> The scorecard assumes a long-running service. A client that starts fresh pays the start-up of Table 12, and under cold timing the final design's tail is not better than the baseline's.</p>
 <p><i>Few repetitions.</i> Suites stopped after 3 repetitions once the comparison was settled, so some intervals are coarse.</p>
 <p><i>Hypotheses not pre-registered.</i> H1 to H4 guided the queue but were not fixed as formal tests before the loop, and the rules changed during it (Appendix A).</p>
 
@@ -397,7 +409,22 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 
 <section>
 <h2>Appendix C: Cost</h2>
-<p><span class="todo">To come: storage and request cost at S3 list prices, and build times.</span></p>
+<p>Table 13 prices both designs at assumed S3 Standard list prices (us-east-1, December 2026): $0.023 per GB-month of storage, $0.0004 per 1,000 GET requests, and no charge for transfer within a region. Request counts are those of the scorecard, counted on the second run of each query; a client without caches makes more requests (for X0043, 259,509 instead of 153,191 for one pass, or $0.104 instead of $0.061).</p>
+<div class="scroll"><table>
+<caption>Table 13: Cost of storage and of queries.</caption>
+<tr><th>Measure</th><th>Baseline X0033</th><th>Final X0043</th></tr>
+<tr><td>Storage per month</td><td>182.4 GB, $4.20</td><td>137.8 GB, $3.17</td></tr>
+<tr><td>One pass of the 587 queries</td><td>535,463 requests, 212 GB read, $0.214</td><td>153,191 requests, 127 GB read, $0.061</td></tr>
+<tr><td>Per 1,000 queries in the workload mix</td><td>$0.365</td><td>$0.104</td></tr>
+<tr class="g"><td colspan="3">Per 1,000 queries of one class</td></tr>
+<tr><td>Q16 pattern search</td><td>$35.60</td><td>$12.78</td></tr>
+<tr><td>Q4 phrase search</td><td>$17.00</td><td>$5.14</td></tr>
+<tr><td>Q12 links</td><td>$5.88</td><td>$0</td></tr>
+<tr><td>Q13 combined conditions</td><td>$3.19</td><td>$0.44</td></tr>
+<tr><td>Q8 exact string</td><td>$1.02</td><td>$0.40</td></tr>
+<tr><td>Look-ups and all other classes</td><td>under $0.33</td><td>under $0.10</td></tr>
+</table></div>
+<p>Text searches over all text account for nearly all the request cost: a thousand pattern searches cost about as much as four months of storage. Building the stores took 64 minutes of wall-clock time for the baseline's indexed store and 15 minutes for the core of the final store (127 GB), on the same machine; the build of the smaller tables (links, skip zones, locator, error text, footers, hints) and CPU-hours were not recorded.</p>
 </section>
 
 <section>
