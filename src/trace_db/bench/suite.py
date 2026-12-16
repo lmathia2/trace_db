@@ -57,6 +57,7 @@ def _connect(spec: dict[str, Any], port: int) -> Any:
         UnnestedConn.PROJECT = bool(st.get("steps_projection", False))
         UnnestedConn.EAGER_INPUT = bool(st.get("eager_input", False))
         UnnestedConn.PREWARM = bool(st.get("steps_prewarm", False))
+        UnnestedConn.RUNLOC_DUCKDB = bool(st.get("runloc_duckdb", False))
         UnnestedConn.CPU = int(st.get("cpu_threads", 12))
         UnnestedConn.BUDGET = int(float(st.get("budget_mb", 256)) * (1 << 20))
         UnnestedConn.SPAN = int(float(st.get("span_mb", 8)) * (1 << 20))

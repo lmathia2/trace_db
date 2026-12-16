@@ -73,6 +73,8 @@ class UnnestedConn(IndexedConn):
     # at connect, load every steps footer and file size into DuckDB's own metadata caches (``steps_prewarm``), so a
     # first run read skips the HEAD and the footer reads
     PREWARM: ClassVar[bool] = False
+    # the run look-up is a DuckDB in-memory table queried by SQL (``runloc_duckdb``), not ``runloc.Locator``
+    RUNLOC_DUCKDB: ClassVar[bool] = False
 
     def __init__(self, root: Path | str, mode: Mode, threads: int, memory_gb: float, port: int | None = None,
                  cache: Path | None = None) -> None:  # fmt: skip
@@ -238,6 +240,28 @@ class UnnestedConn(IndexedConn):
                 for d, n in zip(self._dirs, self.base, strict=False))  # fmt: skip
             self._locator = runloc.Locator(self.con.cursor().sql(sql).to_arrow_table())
         return self._locator
+
+    _runloc_ready = False
+
+    def _locate_sql(self, trace_id: str) -> list[tuple[int, int, list[int] | None, list[int]]]:
+        """``Locator.find`` as SQL on ``h.runloc``, a DuckDB table sorted by trace id (zone maps find the row group)."""
+        if not self._runloc_ready:
+            self.con.execute("ATTACH ':memory:' AS h (COMPRESS)")
+            sql = " UNION ALL ".join(
+                f"SELECT unhex(trace_id) AS k, shard + {n} AS shard, run, rec, strs "
+                f"FROM read_parquet('{d}/runloc.parquet')"
+                for d, n in zip(self._dirs, self.base, strict=False))  # fmt: skip
+            self.con.execute(f"CREATE TABLE h.runloc AS SELECT * FROM ({sql}) ORDER BY k, shard, run")
+            self._runloc_ready = True
+        try:
+            k = bytes.fromhex(trace_id)
+        except ValueError:
+            return []
+        if len(k) != 16:
+            return []
+        rows = self.con.cursor().execute(
+            "SELECT shard, run, rec, strs FROM h.runloc WHERE k = ? ORDER BY shard, run", [k]).fetchall()  # fmt: skip
+        return [(s, r, rec, strs or []) for s, r, rec, strs in rows]
 
     def close(self) -> None:
         for p in (self.hint_pool, self.read_pool, self._cpu):
@@ -702,7 +726,7 @@ class UnnestedConn(IndexedConn):
         """(shard, run number) of every piece of the run, and what to fetch for it (kept in ``locs``)."""
         if not (self.has_runloc and self.use_runloc):
             return super()._where(trace_id)
-        rows = self._locator_table().find(trace_id)
+        rows = self._locate_sql(trace_id) if self.RUNLOC_DUCKDB else self._locator_table().find(trace_id)
         if len(self.locs) > 100_000:
             self.locs.clear()
         for shard, run, rec, strs in rows:
