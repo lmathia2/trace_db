@@ -446,7 +446,19 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 
 <h3>4.5 Robustness</h3>
 <p><i>A/A calibration.</i> <span class="todo">To come.</span></p>
-<p><i>Held-out queries.</i> <span class="todo">To come.</span></p>
+<p><i>Held-out queries.</i> Every decision in the search was made on the same 587 queries, so the gains may be fitted to them. A second set of 583 queries was drawn afterwards with a new seed from the same generators, sharing no query and no trace with the first: the same count per class, except Q6, whose four cohort queries have no free parameter and so cannot differ. The classes the first set fixes by hand (Q4, Q9, Q10, Q12, Q13, Q16, Q17) got new constants of the same kinds. The baseline (X0059) and the final design (X0060) each ran it 3 times. Table 10a sets the result against the first set.</p>
+<div class="scroll"><table>
+<caption>Table 10a: Final design ÷ baseline on the 583 held-out queries and on the original 587, with 95% intervals. Held-out: 3 repetitions per design.</caption>
+<tr><th>Measure</th><th>Held-out set</th><th>Original set</th></tr>
+<tr><td>Per-query time, geometric mean</td><td>0.32 (0.30–0.34)</td><td>0.30 (0.28–0.32)</td></tr>
+<tr><td>Look-ups</td><td>0.32 (0.31–0.34)</td><td>0.31 (0.29–0.33)</td></tr>
+<tr><td>Median query</td><td>0.31 (0.25–0.34)</td><td>0.34 (0.30–0.35)</td></tr>
+<tr><td>95th percentile</td><td>0.45 (0.39–0.59)</td><td>0.33 (0.14–0.50)</td></tr>
+<tr><td>Queries over 5 s</td><td>11 → 8, −3 (−7 to 0)</td><td>18 → 12, −6 (−11 to −1)</td></tr>
+<tr><td>Requests</td><td>0.35 (0.26–0.42)</td><td>0.29</td></tr>
+<tr><td>Correct answers</td><td>582 and 579 of 583</td><td>587 of 587</td></tr>
+</table></div>
+<p>The typical gain holds out of sample: 0.32 of the baseline's time per query, against 0.30 on the queries the search was tuned on. The tail gain is smaller: three fewer slow queries rather than six, with an interval that touches zero, and a 95th percentile at 0.45 rather than 0.33. Part of the tail gain on the original set was fitted to it. The held-out set also found an error. One held-out query (Q16-001) was invalid by construction, a pattern the reference answer reads as a literal string, and both designs answered it the same way. But the final design returned wrong answers on three exact-string queries of Q8, which the baseline answered correctly, identically on all three repetitions; all four Q8 queries of the original set were right. The gate of all answers right therefore does not hold for the final design on new queries. <span class="todo">Cause and fix to come.</span> Leaving the four queries out changes none of the ratios above beyond rounding.</p>
 <p><i>Other S3 models.</i> <span class="todo">To come.</span></p>
 <p><i>Cold client.</i> The scorecard sets aside start-up and the first query of each class, as a long-running service would (Section 3.4). Table 9 re-scores the same stored rows as a client that starts fresh: every query timed on its first run, and start-up counted separately. The median gain holds: the final design takes 0.35 (0.32–0.39) of the baseline's time per query under cold timing, against 0.30 under service timing, and look-ups 0.36 (0.32–0.40). The tail does not. X0035 and X0043 build their run locator at start, which takes about 23 seconds per process, and the first queries of a fresh process wait for it. Under cold timing the final design has 26 queries over 5 s against the baseline's 19, and its 95th percentile is no clearly better: 1.28 (0.27–11.0). The locator of X0046b loads in under a second, and its full suite (X0049) shows that this removes the cost: start-up falls to 0.81 s per process, and a fresh client has the same 12 queries over 5 s as the scorecard, against the baseline's 19. Against the baseline under cold timing, X0049 takes 0.335 (0.309–0.355) of the time per query, has 7 fewer queries over 5 s (3 to 12 fewer), and its 95th percentile is 0.79 s against 1.21 s.</p>
 <div class="scroll"><table>
