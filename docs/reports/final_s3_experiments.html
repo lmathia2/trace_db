@@ -459,12 +459,20 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <tr><td>Start-up</td><td>0.33 s (0.00–13.5)</td><td>0.27 s (0.00–0.51)</td><td>23.0 s (0.05–28.1)</td><td>22.8 s (0.08–33.2)</td></tr>
 <tr><td>Time to first answer</td><td>0.42 s (0.01–23.7)</td><td>0.34 s (0.01–0.73)</td><td>23.0 s (0.05–28.2)</td><td>22.8 s (0.09–33.2)</td></tr>
 </table></div>
-<p><i>Concurrent users.</i> <span class="todo">To come.</span></p>
+<p><i>Concurrent users.</i> The scorecard runs one query at a time. To see how the design serves several users, one service process per design answered 200 queries from the suite at each of 1, 2, 4 and 8 closed-loop clients, on the same simulated S3, with the same admission rule for both: one query of a scanning class (text search, pattern, structure, conjunction) at a time. All 1,600 answers were right on both designs. Throughput hardly changes with the number of clients (Table 10): the few scanning queries run one at a time and set the wall time, so queries per second measures them rather than look-ups. The latency of the other queries is the better measure. Their 95th percentile rises from 0.63 s at one client to 3.3 s at eight on the baseline, and from 0.23 s to 0.68 s on the final design, which also stays below 10 GB of memory. Each design ran once, and each level holds only 5 scanning queries, so the tail over all queries is noisy: the baseline's 16.5 s at 4 clients is one query.</p>
+<div class="scroll"><table>
+<caption>Table 10: One service process under 1 to 8 concurrent clients, 200 queries per level, one run per design. Non-scan p95: the 95th percentile of the 195 queries outside the scanning classes. Requests and GB are those the proxy saw for the whole level.</caption>
+<tr><th>Clients</th><th>Queries/s<br>base · final</th><th>Median<br>base · final</th><th>Non-scan p95<br>base · final</th><th>Peak memory<br>base · final</th><th>Requests<br>base · final</th><th>GB read<br>base · final</th></tr>
+<tr><td>1</td><td>0.57 · 1.97</td><td>0.24 s · 0.068 s</td><td>0.63 s · 0.23 s</td><td>10.7 · 7.8 GB</td><td>331,849 · 101,544</td><td>75.8 · 41.5</td></tr>
+<tr><td>2</td><td>0.61 · 2.07</td><td>0.22 s · 0.079 s</td><td>0.69 s · 0.32 s</td><td>11.4 · 9.1 GB</td><td>392,461 · 132,542</td><td>81.4 · 55.3</td></tr>
+<tr><td>4</td><td>0.44 · 2.09</td><td>0.28 s · 0.113 s</td><td>2.1 s · 0.65 s</td><td>12.5 · 9.8 GB</td><td>484,628 · 126,825</td><td>121.6 · 66.3</td></tr>
+<tr><td>8</td><td>0.50 · 1.82</td><td>0.29 s · 0.147 s</td><td>3.32 s · 0.68 s</td><td>12.7 · 9.8 GB</td><td>425,990 · 134,113</td><td>120.8 · 73.3</td></tr>
+</table></div>
 
 <h3>4.6 By class</h3>
-<p>No class became slower from baseline to final (Table 10). Look-ups and links gained most. Text searches gained about threefold but remain far from the target.</p>
+<p>No class became slower from baseline to final (Table 11). Look-ups and links gained most. Text searches gained about threefold but remain far from the target.</p>
 <div class="scroll"><table class="nw">
-<caption>Table 10: Median time per class, baseline and final, and the geometric mean of per-query ratios with its 95% interval.</caption>
+<caption>Table 11: Median time per class, baseline and final, and the geometric mean of per-query ratios with its 95% interval.</caption>
 <tr><th>Class</th><th>Queries</th><th>Baseline</th><th>Final</th><th>Final ÷ baseline</th></tr>
 <tr><td>Q1</td><td>121</td><td>0.267 s</td><td>0.053 s</td><td>0.18 (0.15–0.19)</td></tr>
 <tr><td>Q2</td><td>105</td><td>0.370 s</td><td>0.112 s</td><td>0.36 (0.35–0.38)</td></tr>
@@ -486,9 +494,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 </table></div>
 
 <h3>4.7 What did not work</h3>
-<p>Table 11 lists the ideas of the last phase that were stopped, with the number each was judged on. They fall into three groups. Moving work into the engine's own structures was slower on S3 or would not fit. Making the store smaller by adding a step on the read path cost a round trip per step. Finer text indexes helped one or two queries each, too few to meet the stop rule.</p>
+<p>Table 12 lists the ideas of the last phase that were stopped, with the number each was judged on. They fall into three groups. Moving work into the engine's own structures was slower on S3 or would not fit. Making the store smaller by adding a step on the read path cost a round trip per step. Finer text indexes helped one or two queries each, too few to meet the stop rule.</p>
 <div class="scroll"><table>
-<caption>Table 11: Ideas that reached a screen or pilot late in the loop and were not kept.</caption>
+<caption>Table 12: Ideas that reached a screen or pilot late in the loop and were not kept.</caption>
 <tr><th>Idea</th><th class="l">What it tried</th><th class="l">Stopped at</th><th class="l">What we measured</th></tr>
 <tr><td>X0036</td><td class="l">look-up tables in one DuckDB database file on S3</td><td class="l">pilot</td><td class="l">0.90 to 0.94 of the best on first runs, against a gate of 0.85; 11% larger</td></tr>
 <tr><td>X0037</td><td class="l">route each class to the reader settings best for it</td><td class="l">screen</td><td class="l">0.99 in cross-validation: most per-class winners were noise</td></tr>
@@ -510,7 +518,7 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <figcaption>Figure 8: The twelve queries over 5 s in the final design. Bars are the median of three repetitions. Hover for the shape of each query and its numbers.</figcaption>
 </figure>
 <p>No query runs at its floor; all are 2 to 5 times above it. They fall into two groups. Six cannot go under 5 s on this layout with any reader. Five are text searches over all text: the word index cannot narrow their candidates further (using more of a pattern's words removes nothing), and their floors are 7.4 to 18.9 s. Even an ideal index would leave four of them at 6.5 to 10.4 s, because the matches themselves are that large. The four dense ones are also bound by the CPU: decompressing and matching runs at about 1 GB/s on 16 threads, half the modelled bandwidth. The sixth, a count over every steps file, is slow only as the first query of a fresh process, when it makes about 28,000 requests; in a warm process it takes 3.3 s.</p>
-<p>The other six have floors of 1 to 3 s and are bound by the reader: it runs phases one after another (the long-word tables before the texts; the three searches of a Q13 query in turn), and keeps too few requests in flight, 15 to 28 where the model allows hundreds. The record-level index of X0044, not kept, takes three of them under 5 s. A reader that overlaps the phases of a text search (X0079) cut the dense queries by 10% to 45% in its pilot (Q4-001 from 34.9 to 19.0 s, Q16-000 from 48.7 to 39.3 s) but took at most one query under 5 s, and the variant with more requests in flight used 1.3 GB more memory; it failed its gate (Table 10). These six are the clearest target for further work: their floors say a reader could answer them in 1 to 3 s.</p>
+<p>The other six have floors of 1 to 3 s and are bound by the reader: it runs phases one after another (the long-word tables before the texts; the three searches of a Q13 query in turn), and keeps too few requests in flight, 15 to 28 where the model allows hundreds. The record-level index of X0044, not kept, takes three of them under 5 s. A reader that overlaps the phases of a text search (X0079) cut the dense queries by 10% to 45% in its pilot (Q4-001 from 34.9 to 19.0 s, Q16-000 from 48.7 to 39.3 s) but took at most one query under 5 s, and the variant with more requests in flight used 1.3 GB more memory; it failed its gate (Table 11). These six are the clearest target for further work: their floors say a reader could answer them in 1 to 3 s.</p>
 </section>
 
 <section>
@@ -549,7 +557,7 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <section>
 <h2>Appendix A: Departures from the rules</h2>
 <div class="scroll"><table>
-<caption>Table 12: Where the loop departed from the rules of Table 5, and why.</caption>
+<caption>Table 13: Where the loop departed from the rules of Table 5, and why.</caption>
 <tr><th>What</th><th class="l">Departure</th><th class="l">Decided by</th></tr>
 <tr><td>Timing rules</td><td class="l">first-run timing, then the per-class warm-up rule, introduced during the loop; every suite re-scored; X0009 and X0018 changed from keep to discard</td><td class="l">person, on evidence of cache effects</td></tr>
 <tr><td>Stop rule</td><td class="l">"at least 3 fewer queries over 5 s" added as a fourth criterion during the loop</td><td class="l">person</td></tr>
@@ -564,7 +572,7 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <section>
 <h2>Appendix B: All ideas</h2>
 <div class="scroll"><table>
-<caption>Table 13: Every idea in the queue, with how far it went.</caption>
+<caption>Table 14: Every idea in the queue, with how far it went.</caption>
 <tr><th>Idea</th><th class="l">What it tried</th><th class="l">Outcome</th></tr>
 <tr><td>X0001</td><td class="l">baseline: indexed Parquet store on S3</td><td class="l">reference (measured as X0033)</td></tr>
 <tr><td>X0002</td><td class="l">each string once; one merged word index</td><td class="l">kept: store 0.70</td></tr>
@@ -579,9 +587,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <tr><td>X0017, X0019–X0027</td><td class="l">memory floor; fixes and combinations; faster text matching; three-letter maps; shared strings; stronger compression</td><td class="l">dropped at screen or pilot</td></tr>
 <tr><td>X0028–X0034, X0038–X0041</td><td class="l">re-measures of earlier designs when the S3 model gained bandwidth limits</td><td class="l">X0032 (X0014) became the best; X0028 (X0018) discarded for memory; X0029, X0031, X0034 re-run for this report</td></tr>
 <tr><td>X0035</td><td class="l">decode only the columns a query names</td><td class="l">kept</td></tr>
-<tr><td>X0036, X0037</td><td class="l">DuckDB database file; per-class route</td><td class="l">stopped (Table 11)</td></tr>
+<tr><td>X0036, X0037</td><td class="l">DuckDB database file; per-class route</td><td class="l">stopped (Table 12)</td></tr>
 <tr><td>X0043</td><td class="l">preload every steps footer into DuckDB's caches</td><td class="l">kept; final best</td></tr>
-<tr><td>X0042, X0044–X0046, X0048</td><td class="l">compaction; text indexes; engine full-text search; sorted files</td><td class="l">stopped (Table 11)</td></tr>
+<tr><td>X0042, X0044–X0046, X0048</td><td class="l">compaction; text indexes; engine full-text search; sorted files</td><td class="l">stopped (Table 12)</td></tr>
 <tr><td>X0047</td><td class="l">one row per run with nested steps</td><td class="l">dropped: look-ups already fast</td></tr>
 <tr><td>X0046b</td><td class="l">run locator as a DuckDB table</td><td class="l">merged as a simplification</td></tr>
 </table></div>
@@ -589,9 +597,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 
 <section>
 <h2>Appendix C: Cost</h2>
-<p>Table 14 prices both designs at assumed S3 Standard list prices (us-east-1, December 2026): $0.023 per GB-month of storage, $0.0004 per 1,000 GET requests, and no charge for transfer within a region. Request counts are those of the scorecard, counted on the second run of each query; a client without caches makes more requests (for X0043, 259,509 instead of 153,191 for one pass, or $0.104 instead of $0.061).</p>
+<p>Table 15 prices both designs at assumed S3 Standard list prices (us-east-1, December 2026): $0.023 per GB-month of storage, $0.0004 per 1,000 GET requests, and no charge for transfer within a region. Request counts are those of the scorecard, counted on the second run of each query; a client without caches makes more requests (for X0043, 259,509 instead of 153,191 for one pass, or $0.104 instead of $0.061).</p>
 <div class="scroll"><table>
-<caption>Table 14: Cost of storage and of queries.</caption>
+<caption>Table 15: Cost of storage and of queries.</caption>
 <tr><th>Measure</th><th>Baseline X0033</th><th>Final X0043</th></tr>
 <tr><td>Storage per month</td><td>182.4 GB, $4.20</td><td>137.8 GB, $3.17</td></tr>
 <tr><td>One pass of the 587 queries</td><td>535,463 requests, 212 GB read, $0.214</td><td>153,191 requests, 127 GB read, $0.061</td></tr>
