@@ -265,7 +265,7 @@ def _guarded(job: guarded.Job, limits: guarded.Limits) -> guarded.Result:
             time.sleep(60)
 
 
-TIMED = 2  # timed runs (suites, pilots) at once on this machine
+TIMED = 1  # timed runs at once on this machine: one, so timings never overlap
 
 
 def _timed_others() -> set[int]:
