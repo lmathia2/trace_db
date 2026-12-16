@@ -186,7 +186,7 @@ class UnnestedConn(IndexedConn):
         return NotImplemented
 
     def run(self, q: dict[str, Any]) -> Any:
-        if self.runseq is not None and self.runseq.ok and q["params"].get("variant") in runseq.VARIANTS:
+        if self.runseq is not None and self.runseq.ok and q["params"].get("variant") in runseq.ROUTED:
             self.answer = None
             return self.runseq.run(q)
         if self.has_skip and not self.no_skip:

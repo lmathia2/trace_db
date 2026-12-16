@@ -38,6 +38,10 @@ FILE = "runseq.parquet"
 MANIFEST = "runseq.json"
 VARIANTS = frozenset({"fail_streak", "directly", "recovery", "unverified", "bounds", "child_errors", "siblings",
                       "errors_and_tool"})  # fmt: skip
+# the variants the reader takes from this table: those a scan of the whole table answers faster than the tool-span
+# tables, whose rows are sorted by tool name so that a query on one tool reads only its row groups (measured on the
+# real store: recovery, child_errors, siblings and errors_and_tool are faster there)
+ROUTED = frozenset({"fail_streak", "directly", "unverified", "bounds"})
 # the columns each variant reads
 COLUMNS = {
     "fail_streak": ("trace_id", "status"),
@@ -54,12 +58,29 @@ COLUMNS = {
 # ----------------------------------------------------------------------------------------------- answers
 
 
+class Ids:
+    """Run ids of a scan, kept as Arrow; only those of answer rows become Python strings."""
+
+    def __init__(self, arr: Any) -> None:
+        self.arr = arr
+
+    def __len__(self) -> int:
+        return len(self.arr)
+
+    def __getitem__(self, i: Any) -> str:
+        v: str = self.arr[int(i)].as_py()
+        return v
+
+    def __iter__(self) -> Any:
+        return iter(self.arr.to_pylist())
+
+
 @dataclass
 class Seq:
     """The columns of a scan, flattened: ``off[r]:off[r+1]`` are the steps of run ``r``. Tool codes are global
     (``names``); a column that was not read is None."""
 
-    trace: list[str]
+    trace: Any  # list[str] or Ids
     off: Any  # int64, len(trace) + 1
     names: list[str]
     tool: Any = None
@@ -124,15 +145,14 @@ def answer(s: Seq, variant: str, p: dict[str, Any]) -> list[list[Any]]:
         return [[s.trace[r]] for r in np.nonzero((le > 0) & (le > lr))[0]]
     if variant == "bounds":
         named = np.nonzero(s.tool >= 0)[0]  # arg_min / arg_max skip steps without a name
-        has = np.zeros(n, bool)
-        has[run[named]] = True
-        lo = np.full(n, len(run), np.int64)
-        np.minimum.at(lo, run[named], named)
-        hi = np.full(n, -1, np.int64)
-        np.maximum.at(hi, run[named], named)
-        rs = np.nonzero(has)[0]
-        keep = (s.tool[lo[rs]] == s.code(p["first"])) & (s.tool[hi[rs]] == s.code(p["last"]))
-        return [[s.trace[r]] for r in rs[keep]]
+        if not len(named):
+            return []
+        i = np.searchsorted(named, s.off[:-1])  # first named step at or after each run's start
+        j = np.searchsorted(named, s.off[1:]) - 1  # last named step before each run's end
+        has = (i < len(named)) & (j >= i)
+        lo, hi = named[np.minimum(i, len(named) - 1)], named[np.maximum(j, 0)]
+        keep = has & (s.tool[lo] == s.code(p["first"])) & (s.tool[hi] == s.code(p["last"]))
+        return [[s.trace[r]] for r in np.nonzero(keep)[0]]
     if variant in ("child_errors", "siblings"):
         assert s.chats is not None
         made = s.parent >= 0
@@ -167,7 +187,7 @@ def from_arrow(table: Any, names: list[str]) -> Seq:
         arr = table.column(col).combine_chunks()
         return np.asarray(arr.values.to_numpy(zero_copy_only=False), dtype=dtype), arr.offsets.to_numpy()
 
-    trace = table.column("trace_id").to_pylist()
+    trace = Ids(table.column("trace_id").combine_chunks())
     off = None
     got: dict[str, Any] = {}
     for col, dt in (("tool", np.int16), ("status", np.int8), ("start", np.int64), ("parent", np.int32)):
