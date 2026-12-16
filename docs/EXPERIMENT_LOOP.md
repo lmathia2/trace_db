@@ -81,7 +81,8 @@ round that falls short ends the loop (counted from R006). p50 is measured for th
 keep decision. Each round proposes at most 2 arms; no full suite runs without a pilot that shows the decisive gain;
 no combination arm unless both parts were kept (exception approved by the user, 2026-12-15: X0042 compact store, index term ids plus chunk dedup, from the P-STORE pilot).
 
-**Goal** (user, 2026-12-15). The experiments look for a better use of databases (DuckDB, LanceDB, SQLite) with S3
+**Goal** (user, 2026-12-15; LanceDB taken off 2026-12-16 after X0045). The experiments look for a better use of
+databases (DuckDB, SQLite) with S3
 as the object backing store. Prefer DB-native configurations (the engine's own indexes, pruning, full-text search,
 layouts it exploits) to more custom reader code; a candidate that matches the scorecard with far less custom code
 is a win, and every proposal states how much custom code it adds or removes.
@@ -130,6 +131,11 @@ X0044's record-level text index) decide which byte ranges DuckDB reads. An arm t
 **Simplifications** (user, 2026-12-16): an arm that removes custom code in favor of an engine feature with the
 same scorecard (look-ups within 5%, all digests right, peak within +0.3 GB) is merged on a passed S3 pilot,
 outside the keep rule (first: X0046b, run locator as a DuckDB in-memory table).
+
+**End of the loop** (user, 2026-12-16): finish X0046b (merge on a passed pilot) and X0044 (pilot; full suite if
+it removes >=3 slow queries). One more round only if X0044's audit finds slow queries that are not dense (must
+read less than ~10 GB) and have a known fix; otherwise stop and write the final report. History-only
+re-measures (X0029-X0031, X0034) dropped.
 
 **Slow queries in the stop rule** (user, 2026-12-16): a round also counts as progress if a kept arm removes at
 least 3 queries over 5 s with its whole interval (``ledger.STOP_OVER5``). The 12 slow text searches are 2% of the
