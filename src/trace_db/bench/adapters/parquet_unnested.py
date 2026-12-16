@@ -26,7 +26,7 @@ from trace_db.bench.adapters import parquet_pool, pool_search
 from trace_db.bench.adapters.base import Mode
 from trace_db.bench.adapters.parquet_indexed import POSTING_SHARE, IndexedConn, ParquetIndexed, literals, needles
 from trace_db.bench.indexed_build import LONG, MAX_TERM, TEXT_COLS
-from trace_db.unnest import join
+from trace_db.unnest import join, pieces, plain
 
 EDGE_GROUPS = 400  # row groups worth reading for a word of which only the beginning or the end is known
 Word = tuple[str, bool, bool]
@@ -872,9 +872,37 @@ class UnnestedConn(IndexedConn):
 
     def hits(self, name: str, phrase: str | None, *, regex: str | None = None, ignore_case: bool = False,
              shards: list[int] | None = None) -> None:  # fmt: skip
-        """Register a table ``name`` (shard, text) of the records with a string that contains the phrase or
-        matches the pattern."""
+        """Register a table ``name`` (shard, text) of the records whose JSON text contains the phrase, or that have
+        a string that matches the pattern."""
         shards = list(range(len(self.shards))) if shards is None else shards
+        if phrase is not None and not plain(phrase):
+            self._record_hits(name, phrase, shards)
+        else:
+            self._string_hits(name, phrase, regex, ignore_case, shards)
+
+    def _record_hits(self, name: str, phrase: str, shards: list[int]) -> None:
+        """``hits`` for a phrase that may straddle the pieces of a record (quotes, escapes, separators): the
+        records with a piece that holds the longest part every match has, put together and looked at whole."""
+        self._string_hits(name, max(pieces(phrase), key=len, default=""), None, False, shards)
+        some = self.con.execute(f"SELECT shard, list(text ORDER BY text) FROM {name} GROUP BY 1 ORDER BY 1").fetchall()
+
+        def check(job: tuple[int, list[int]]) -> pa.Table:
+            s, ids = job
+            t = self._read_texts(s, pa.array(ids, pa.int32()))
+            text = t.column("text").filter(pc.match_substring(t.column("t"), phrase)).combine_chunks()
+            return pa.table({"shard": pa.array(np.full(len(text), s, np.int32)), "text": text.cast(pa.int32())})
+
+        empty = pa.table({"shard": pa.array([], pa.int32()), "text": pa.array([], pa.int32())})
+        self.con.register("found", pa.concat_tables([empty, *self.pool.map(check, some)]))
+        self.con.execute(f"CREATE OR REPLACE TEMP TABLE {name} AS SELECT DISTINCT shard, text FROM found")
+        self.con.unregister("found")
+        pa.default_memory_pool().release_unused()
+        peaks.mark("records")
+
+    def _string_hits(self, name: str, phrase: str | None, regex: str | None, ignore_case: bool,
+                     shards: list[int]) -> None:  # fmt: skip
+        """Register a table ``name`` (shard, text) of the records with a piece (a string taken out, the shape, or
+        a record kept whole) that contains the phrase or matches the pattern."""
         keys = [phrase] if phrase is not None else literals(regex or "")
         cand = self.candidates(max(keys, key=len, default=""), shards)
         peaks.mark("candidates")

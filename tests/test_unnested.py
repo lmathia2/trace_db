@@ -1,4 +1,4 @@
-"""The unnested store: the same answers as the indexed store it was made from, and text found as a person reads it."""
+"""The unnested store: the same answers as the indexed store it was made from, the text stored as a person reads it."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ import pytest
 
 pytest.importorskip("duckdb")
 pytest.importorskip("zstandard")
+
+import duckdb  # noqa: E402
 
 from tests.test_indexed import _whole, plain  # noqa: F401  (a fixture)
 from trace_db.bench import unnested_build
@@ -46,17 +48,14 @@ def test_same_answers_and_readable_text(plain: Path, tmp_path: Path) -> None:  #
         qs.append({"class": "Q4_text_search", "params": {"phrase": t}})
     for q in qs:
         assert normalize(q["class"], old.run(q)) == normalize(q["class"], new.run(q)), q
+    # a needle is a part of the record's JSON text (as the oracle has it), escapes and quotes included
     found = 0
-    for t in ('look\n"quoted"', '"quoted', "call last):\n  no such", "Traceback", "needle", "zzz"):
-        q = {"class": "Q8_exact", "params": {"variant": "needle", "text": t}}
-        want = set()
+    for t in ('look\n"quoted"', '"quoted', "call last):\n  no such", "Traceback", "needle", "zzz", '\\"quoted'):
         for x in _escaped(t):
-            want |= {tuple(r) for r in old.run({**q, "params": {**q["params"], "text": x}})}
-        got = {tuple(r) for r in new.run(q)}
-        assert got == want, t
-        found += bool(got)
-    q = {"class": "Q8_exact", "params": {"variant": "needle", "text": '\\"quoted'}}  # the encoding is not text
-    assert old.run(q) and not new.run(q)
+            q = {"class": "Q8_exact", "params": {"variant": "needle", "text": x}}
+            mine = {tuple(r) for r in new.run(q)}
+            assert mine == {tuple(r) for r in old.run(q)}, x
+            found += bool(mine)
     assert found == 5
     # the window around a step: only the window's records are put together
     for t, s in old.con.execute("SELECT trace_id, span_id FROM spans WHERE record_id IS NOT NULL LIMIT 3").fetchall():
@@ -74,6 +73,46 @@ def test_same_answers_and_readable_text(plain: Path, tmp_path: Path) -> None:  #
             assert got[0.0] == got[1.0], t
     old.close()
     new.close()
+
+
+def _parts_of_json(records: list[str]) -> list[str]:
+    """Parts of records' JSON text around quotes, escapes and separators, from every offset near them."""
+    out = set()
+    for r in records:
+        for k in [i for i, c in enumerate(r) if c in '"\\,:'][:12]:
+            for a in (0, 1, 2, 5, 9):
+                for n in (3, 8, 16):
+                    if k - a >= 0 and k - a + n <= len(r):
+                        out.add(r[k - a : k - a + n])
+    return sorted(out)
+
+
+def test_needles_across_the_json_of_a_record(plain: Path, tmp_path: Path) -> None:  # noqa: F811
+    """A needle cut from a record's JSON text across a string's quotes, an escape or a separator finds what the
+    oracle finds (``phrase in record``): the held-out Q8 needles that the unnested reader missed."""
+    _whole(plain, tmp_path / "old")
+    new_home = tmp_path / "new"
+    unnested_build.run(tmp_path / "old/batches/00000", new_home / "batches/00000", max_gb=3, workers=2)
+    cat = json.loads((tmp_path / "old/catalog.json").read_text())
+    (new_home / "catalog.json").write_text(json.dumps({"batches": [{**cat["batches"][0], "dir": "batches/00000"}]}))
+    rows = duckdb.execute(f"SELECT trace_id, span_id, record FROM read_parquet('{plain}/date=*/*.parquet') "
+                      "WHERE record IS NOT NULL").fetchall()  # fmt: skip
+    records = sorted({r[2] for r in rows if r[2].startswith("{")})
+    assert any("\\" in r for r in records)
+    needles = _parts_of_json(records)
+    assert len(needles) > 50 and sum('"' in t for t in needles) > 20
+    old = (UnnestedConn.PIPELINE, IndexedConn.ERRTEXT)
+    for flags in ((False, False), (True, True)):  # as built, and as the final design reads
+        UnnestedConn.PIPELINE, IndexedConn.ERRTEXT = flags
+        conn = UnnestedConn(new_home, "warm", 2, 1.0)
+        try:
+            for t in needles:
+                want = sorted([a, b] for a, b, rec in rows if t in rec)
+                got = normalize("Q8_exact", conn.run({"class": "Q8_exact", "params": {"variant": "needle", "text": t}}))
+                assert got == want, (t, len(got), len(want))
+        finally:
+            conn.close()
+            UnnestedConn.PIPELINE, IndexedConn.ERRTEXT = old
 
 
 def test_projected_run_reads(plain: Path, tmp_path: Path) -> None:  # noqa: F811

@@ -96,3 +96,39 @@ def _put(v: Any, texts: Iterator[str]) -> Any:
 
 def join(shape: str, texts: list[str]) -> str:
     return _ENC[int(shape[0])](_put(json.loads(shape[1:]), iter(texts)))
+
+
+# Characters JSON writes between strings: separators, brackets, numbers, true, false and null; and the separators
+# and brackets, where the shape differs from the record (no spaces, a bracket around a string that held JSON).
+_STRUCTURE = frozenset("{}[],: 0123456789.eE+-truefalsn")
+_SEPARATORS = frozenset("{}[],: ")
+_MARKS = tuple(json.dumps(m)[2:-1] for m in (TEXT, *(OPENED + str(k) for k in range(len(_ENC)))))  # u0001, u00020..
+_CUT = re.compile(r'\\+(?:u[0-9a-fA-F]{0,4}|.)?|"|, |: |[^\x20-\x7e]', re.DOTALL)
+_TAIL = re.compile(r"[nrt]|u[0-9a-fA-F]{0,4}|[0-9a-fA-F]{1,4}")  # what may end an escape cut off before a phrase
+
+
+def plain(phrase: str) -> bool:
+    """Whether a record's JSON text holds ``phrase`` exactly when one of its pieces (a string taken out, the shape,
+    or a record kept whole) does. True for printable ASCII without quotes or backslashes that lies inside one
+    string, where it is written the same at every depth, or inside one number or literal: one with a character
+    JSON never writes between strings, or without separators and brackets. Anything else may straddle a string's
+    quotes, an escape or the separators of the record's style; and a part of a mark is found in every shape.
+
+    Not covered: a phrase that starts with the end of an escape cut off before it (``nfoo`` in ``\\nfoo``) is only
+    found where it also occurs without the backslash."""
+    chars = set(phrase)
+    return (phrase.isascii() and phrase.isprintable() and '"' not in chars and "\\" not in chars
+            and not (chars <= _STRUCTURE and chars & _SEPARATORS) and not any(phrase in m for m in _MARKS))  # fmt: skip
+
+
+def pieces(phrase: str) -> list[str]:
+    """Parts of ``phrase`` (a part of a record's JSON text) that every record holding it has in one of its pieces,
+    as they stand: the phrase cut at quotes, at escapes (with the letter or the ``uXXXX`` after the backslash), at
+    the separators ``", "`` and ``": "`` (the shape is always compact) and at characters other than printable
+    ASCII (the shape may be written in either ASCII style). The first part loses what may be the end of a
+    separator or of an escape that began before the phrase."""
+    out = _CUT.split(phrase)
+    out[0] = out[0].lstrip(" ")
+    tail = _TAIL.match(out[0])
+    out[0] = out[0][tail.end() :] if tail else out[0]
+    return [p for p in out if p]
