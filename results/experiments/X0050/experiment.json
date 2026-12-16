@@ -1,0 +1,44 @@
+{
+ "id": "X0050",
+ "title": "A/A calibration 1: X0043's code and spec, repeated",
+ "question": "Same code and spec as X0043: how often does the decision rule call it better or worse?",
+ "parent": "X0043",
+ "arms": {
+  "main": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128,
+    "steps_projection": true,
+    "eager_input": true,
+    "steps_prewarm": true
+   },
+   "store_gb": 137.82,
+   "index_gb": 51.6
+  }
+ },
+ "baseline": null,
+ "total": 1761,
+ "status": "done",
+ "started": "2026-12-16T13:08:02+00:00",
+ "instrument": "s3-v5",
+ "instrument_model": {
+  "first_byte_ms": 30.0,
+  "conn_mb_s": 90.0,
+  "total_mb_s": 2000.0,
+  "gets_per_s": 5500.0
+ },
+ "warmup": null,
+ "evaluation": {
+  "against": "X0043",
+  "would_be": "DISCARD",
+  "why": "better on 2 of 10: time_all 0.982 [0.98, 0.989], time_lookup 0.977 [0.976, 0.983]"
+ },
+ "finished": "2026-12-16T16:31:51+00:00",
+ "verdict": "EVALUATED vs X0043 (would be DISCARD): better on 2 of 10: time_all 0.982 [0.98, 0.989], time_lookup 0.977 [0.976, 0.983]"
+}

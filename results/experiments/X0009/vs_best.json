@@ -1,0 +1,183 @@
+{
+ "best": "X0003",
+ "paired": 587,
+ "metrics": {
+  "time_all": {
+   "value": 0.72,
+   "lo": 0.661,
+   "hi": 0.783,
+   "verdict": "better"
+  },
+  "time_lookup": {
+   "value": 1.018,
+   "lo": 1.01,
+   "hi": 1.043,
+   "verdict": "same"
+  },
+  "time_scan": {
+   "value": 0.437,
+   "lo": 0.361,
+   "hi": 0.524,
+   "verdict": "better"
+  },
+  "p95_time": {
+   "value": 0.723,
+   "lo": 0.612,
+   "hi": 0.96,
+   "verdict": "better"
+  },
+  "over5": {
+   "value": 0.0,
+   "lo": 0.0,
+   "hi": 0.0,
+   "verdict": "same"
+  },
+  "gb_read": {
+   "value": 0.999,
+   "lo": 0.979,
+   "hi": 1.015,
+   "verdict": "same"
+  },
+  "requests": {
+   "value": 0.908,
+   "lo": 0.725,
+   "hi": 1.017,
+   "verdict": "same"
+  },
+  "store_gb": {
+   "value": 1.001,
+   "lo": 1.001,
+   "hi": 1.001,
+   "verdict": "same"
+  },
+  "index_gb": {
+   "value": 1.0,
+   "lo": 1.0,
+   "hi": 1.0,
+   "verdict": "same"
+  },
+  "peak_gb": {
+   "value": 0.997,
+   "lo": 0.997,
+   "hi": 0.997,
+   "verdict": "same"
+  }
+ },
+ "classes": {
+  "Q1_trace_open": {
+   "value": 1.024,
+   "lo": 1.01,
+   "hi": 1.087,
+   "verdict": "same"
+  },
+  "Q10_sequence": {
+   "value": 1.088,
+   "lo": 0.848,
+   "hi": 1.246,
+   "verdict": "same"
+  },
+  "Q11_window": {
+   "value": 1.026,
+   "lo": 0.992,
+   "hi": 1.095,
+   "verdict": "same"
+  },
+  "Q12_structure": {
+   "value": 0.901,
+   "lo": 0.799,
+   "hi": 1.127,
+   "verdict": "same"
+  },
+  "Q13_conjunction": {
+   "value": 1.011,
+   "lo": 0.753,
+   "hi": 1.136,
+   "verdict": "same"
+  },
+  "Q14_chain": {
+   "value": 0.964,
+   "lo": 0.889,
+   "hi": 1.197,
+   "verdict": "same"
+  },
+  "Q15_compare": {
+   "value": 0.972,
+   "lo": 0.713,
+   "hi": 1.261,
+   "verdict": "same"
+  },
+  "Q16_pattern": {
+   "value": 1.019,
+   "lo": 0.994,
+   "hi": 1.039,
+   "verdict": "same"
+  },
+  "Q17_trend": {
+   "value": 0.225,
+   "lo": 0.068,
+   "hi": 0.826,
+   "verdict": "better"
+  },
+  "Q2_call_input": {
+   "value": 1.019,
+   "lo": 0.999,
+   "hi": 1.044,
+   "verdict": "same"
+  },
+  "Q3_filter": {
+   "value": 0.024,
+   "lo": 0.021,
+   "hi": 0.032,
+   "verdict": "better"
+  },
+  "Q4_text_search": {
+   "value": 0.913,
+   "lo": 0.737,
+   "hi": 1.031,
+   "verdict": "same"
+  },
+  "Q5_retry_chain": {
+   "value": 1.031,
+   "lo": 0.985,
+   "hi": 1.069,
+   "verdict": "same"
+  },
+  "Q6_cohort": {
+   "value": 0.396,
+   "lo": 0.025,
+   "hi": 1.227,
+   "verdict": "same"
+  },
+  "Q7_reconstruct": {
+   "value": 1.012,
+   "lo": 0.985,
+   "hi": 1.037,
+   "verdict": "same"
+  },
+  "Q8_exact": {
+   "value": 0.072,
+   "lo": 0.039,
+   "hi": 0.15,
+   "verdict": "better"
+  },
+  "Q9_range": {
+   "value": 0.164,
+   "lo": 0.065,
+   "hi": 0.404,
+   "verdict": "better"
+  }
+ },
+ "better": [
+  "time_all",
+  "time_scan",
+  "p95_time"
+ ],
+ "worse": [],
+ "counted": 10,
+ "trades": [],
+ "decisive": [
+  "time_all",
+  "time_scan"
+ ],
+ "keep": true
+}

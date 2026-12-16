@@ -1,0 +1,29 @@
+{
+ "id": "X0003",
+ "title": "Unnested + tool-span edges + one-round-trip run reads + shard term lists on S3 (first KEEP attempt)",
+ "question": "With its three known gaps closed, does the unnested store beat the indexed baseline on more than half of the headline metrics with no class worse?",
+ "parent": "X0002",
+ "arms": {
+  "main": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "store_gb": 137.2,
+   "index_gb": 51.6
+  },
+  "counts": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "store_gb": 137.2,
+   "index_gb": 51.6
+  }
+ },
+ "baseline": null,
+ "total": 2935,
+ "status": "done",
+ "started": "2026-12-15T07:13:50+00:00",
+ "decision": "KEEP",
+ "decision_why": "decisive: over5; better on 5 of 8: time_all 0.879 [0.822, 0.923], time_lookup 0.969 [0.95, 0.981], time_scan 0.764 [0.655, 0.863], p95_time 0.531 [0.277, 0.916], over5 -6.0 [-12.0, -2.0]; traded: store +8% bought with 47% less time; index +25% within the store trade",
+ "finished": "2026-12-15T08:11:30+00:00",
+ "verdict": "KEEP: decisive: over5; better on 5 of 8: time_all 0.879 [0.822, 0.923], time_lookup 0.969 [0.95, 0.981], time_scan 0.764 [0.655, 0.863], p95_time 0.531 [0.277, 0.916], over5 -6.0 [-12.0, -2.0]; traded: store +8% bought with 47% less time; index +25% within the store trade",
+ "counts_from": "counts"
+}

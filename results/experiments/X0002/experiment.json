@@ -1,0 +1,22 @@
+{
+ "id": "X0002",
+ "title": "Unnested JSON strings, one merged word index per batch",
+ "question": "Does the unnested store (127 GB) beat the baseline on the v4 scorecard from S3?",
+ "parent": "X0001",
+ "arms": {
+  "main": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "store_gb": 126.96,
+   "index_gb": 41.32
+  }
+ },
+ "baseline": null,
+ "total": 2935,
+ "status": "done",
+ "started": "2026-12-15T05:12:37+00:00",
+ "decision": "KEEP",
+ "decision_why": "decisive: store_gb; better on 4 of 8: requests 0.769 [0.662, 0.964], peak_gb 0.883 [0.883, 0.883], store_gb 0.696 [0.696, 0.696], index_gb 0.682 [0.682, 0.682]; traded: time_all x1.164 accepted for a 30% smaller store; time_lookup x1.278 accepted for a 30% smaller store; class Q11_window x1.472 accepted for the smaller store; class Q14_chain x1.279 accepted for the smaller store; class Q2_call_input x1.413 accepted for the smaller store; class Q7_reconstruct x1.52 accepted for the smaller store",
+ "finished": "2026-12-15T06:48:49+00:00",
+ "verdict": "DISCARD: better on 4 of 10: requests 0.769 [0.662, 0.964], peak_gb 0.883 [0.883, 0.883], store_gb 0.696 [0.696, 0.696], index_gb 0.682 [0.682, 0.682]; worse: time_all 1.164 [1.1, 1.174], time_lookup 1.278 [1.212, 1.277], class Q11_window, class Q14_chain, class Q2_call_input, class Q7_reconstruct"
+}

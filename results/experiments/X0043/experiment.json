@@ -1,0 +1,41 @@
+{
+ "id": "X0043",
+ "title": "DuckDB metadata prewarm for steps: every steps footer and file size loaded into DuckDB's own parquet/HTTP metadata caches at service start",
+ "question": "Under first-run timing X0035's p50 is the Q1 band (0.148 s) and its p95 the Q7 band (0.334 s); 1,056 of 1,668 timed rows open a steps file cold (HEAD + 2 footer GETs before the data, measured 145.8 -> 43.9 ms projected and 230.7 -> 130.8 ms SELECT * on the s3-v5 proxy when footers are cached). Does filling DuckDB's parquet_metadata_cache and HTTP metadata cache with all 1,242 steps footers at start (2.0 s, not scored) move p50 to <= 0.90x of X0035 for the whole interval and keep with a decisive time_all (top <= 0.80), within the peak guard?",
+ "parent": "X0035",
+ "arms": {
+  "main": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128,
+    "steps_projection": true,
+    "eager_input": true,
+    "steps_prewarm": true
+   },
+   "store_gb": 137.82,
+   "index_gb": 51.6
+  }
+ },
+ "baseline": null,
+ "total": 2935,
+ "status": "done",
+ "started": "2026-12-15T22:59:55+00:00",
+ "instrument": "s3-v5",
+ "instrument_model": {
+  "first_byte_ms": 30.0,
+  "conn_mb_s": 90.0,
+  "total_mb_s": 2000.0,
+  "gets_per_s": 5500.0
+ },
+ "warmup": null,
+ "decision": "KEEP",
+ "decision_why": "decisive: time_all; better on 5 of 10: time_all 0.717 [0.693, 0.74], time_lookup 0.68 [0.652, 0.709], time_scan 0.772 [0.734, 0.812], p95_time 0.748 [0.641, 0.919], gb_read 0.994 [0.987, 0.999]",
+ "finished": "2026-12-15T23:46:18+00:00",
+ "verdict": "KEEP: decisive: time_all; better on 5 of 10: time_all 0.717 [0.693, 0.74], time_lookup 0.68 [0.652, 0.709], time_scan 0.772 [0.734, 0.812], p95_time 0.748 [0.641, 0.919], gb_read 0.994 [0.987, 0.999]"
+}

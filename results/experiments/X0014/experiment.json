@@ -1,0 +1,30 @@
+{
+ "id": "X0014",
+ "title": "Text I/O pipeline: fetch decoupled from decode, coalesced spans, no footer wave",
+ "question": "Do 64-96 requests in flight (instead of the 10-31 the 16-thread pool allows) and 3-5x fewer dense-scan requests take Q10-009, Q4-004, Q13-003 and Q4-000 under 5 s, within X0011's peak?",
+ "parent": "X0011",
+ "arms": {
+  "main": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128
+   },
+   "store_gb": 137.82,
+   "index_gb": 51.6
+  }
+ },
+ "baseline": null,
+ "total": 2935,
+ "status": "done",
+ "started": "2026-12-15T13:22:24+00:00",
+ "decision": "KEEP",
+ "decision_why": "better on 6 of 10: time_all 0.957 [0.942, 0.979], time_lookup 0.966 [0.959, 0.987], time_scan 0.943 [0.904, 0.98], gb_read 0.875 [0.823, 0.918], requests 0.583 [0.492, 0.664], peak_gb 0.899 [0.899, 0.899]",
+ "finished": "2026-12-15T13:49:41+00:00",
+ "verdict": "KEEP: better on 6 of 10: time_all 0.957 [0.942, 0.979], time_lookup 0.966 [0.959, 0.987], time_scan 0.943 [0.904, 0.98], gb_read 0.875 [0.823, 0.918], requests 0.583 [0.492, 0.664], peak_gb 0.899 [0.899, 0.899]"
+}

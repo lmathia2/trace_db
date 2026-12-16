@@ -1,0 +1,234 @@
+[
+ {
+  "id": "X0001",
+  "title": "Baseline: indexed Parquet store (the report's) on S3",
+  "parent": null,
+  "verdict": "KEEP: first to pass the gates",
+  "commit": "b0dd9792b86d69b9f47c8cc7394d3e8d9f127f9a",
+  "tag": "X0001"
+ },
+ {
+  "id": "X0002",
+  "title": "Unnested JSON strings, one merged word index per batch",
+  "parent": "X0001",
+  "verdict": "DISCARD: better on 4 of 10: requests 0.769 [0.662, 0.964], peak_gb 0.883 [0.883, 0.883], store_gb 0.696 [0.696, 0.696], index_gb 0.682 [0.682, 0.682]; worse: time_all 1.164 [1.1, 1.174], time_lookup 1.278 [1.212, 1.277], class Q11_window, class Q14_chain, class Q2_call_input, class Q7_reconstruct",
+  "commit": "b0dd9792b86d69b9f47c8cc7394d3e8d9f127f9a",
+  "tag": "X0002"
+ },
+ {
+  "id": "X0003",
+  "title": "Unnested + tool-span edges + one-round-trip run reads + shard term lists on S3 (first KEEP attempt)",
+  "parent": "X0002",
+  "verdict": "KEEP: decisive: over5; better on 5 of 8: time_all 0.879 [0.822, 0.923], time_lookup 0.969 [0.95, 0.981], time_scan 0.764 [0.655, 0.863], p95_time 0.531 [0.277, 0.916], over5 -6.0 [-12.0, -2.0]; traded: store +8% bought with 47% less time; index +25% within the store trade",
+  "commit": "b9ef5998c520955e82b3bd2804d82b39b53b03a4",
+  "tag": "X0003"
+ },
+ {
+  "id": "X0009",
+  "title": "Shard skipping: per-shard summary + tool-call-id map",
+  "parent": "X0003",
+  "verdict": "KEEP: decisive: time_all, time_scan; better on 3 of 10: time_all 0.72 [0.661, 0.783], time_scan 0.437 [0.361, 0.524], p95_time 0.723 [0.612, 0.96]",
+  "commit": "6f0dd4894643dee9d85c5e2d122ec41e524f2363",
+  "tag": "X0009"
+ },
+ {
+  "id": "X0010",
+  "title": "Text path: more requests in flight, error-text table, zstd 12",
+  "parent": "X0003",
+  "verdict": "DISCARD: better on 3 of 10: time_lookup 0.96 [0.937, 0.968], gb_read 0.97 [0.926, 0.997], requests 0.959 [0.902, 0.998]; worse: time_all 1.316 [1.203, 1.418], time_scan 2.07 [1.695, 2.467], peak_gb 1.132 [1.132, 1.132], class Q3_filter, class Q8_exact, class Q9_range",
+  "commit": "8487d05b42e36fd2a3097753bc0b3d37e0a4e11f",
+  "tag": "X0010"
+ },
+ {
+  "id": "X0011",
+  "title": "Run look-up hint: one round trip",
+  "parent": "X0009",
+  "verdict": "KEEP: decisive: time_all; better on 3 of 10: time_all 0.769 [0.746, 0.78], time_lookup 0.715 [0.697, 0.73], time_scan 0.852 [0.81, 0.875]",
+  "commit": "0845daa586c6051d2f893ca42bdf2f74b86bdef3",
+  "tag": "X0011"
+ },
+ {
+  "id": "X0012",
+  "title": "Combination: skip zones + text path",
+  "parent": "X0009",
+  "verdict": "DISCARD: better on 5 of 10: time_all 0.913 [0.889, 0.923], time_lookup 0.928 [0.907, 0.936], time_scan 0.892 [0.852, 0.92], p95_time 0.949 [0.739, 0.994], gb_read 0.975 [0.932, 0.999]; worse: peak_gb 1.121 [1.121, 1.121]",
+  "commit": "35c5e5f34efa5ec2845a094965a6fdb0104053e7",
+  "tag": "X0012"
+ },
+ {
+  "id": "X0013",
+  "title": "Combination with the low-memory text path",
+  "parent": "X0011",
+  "verdict": "DISCARD: better on 2 of 10: gb_read 0.957 [0.923, 0.977], requests 0.923 [0.875, 0.954]; worse: peak_gb 1.11 [1.11, 1.11], class Q1_trace_open, class Q3_filter, class Q8_exact",
+  "commit": "a1de7c0210a7e41b64d95a3ca02ea6030df17bfa",
+  "tag": "X0013"
+ },
+ {
+  "id": "X0014",
+  "title": "Text I/O pipeline: fetch decoupled from decode, coalesced spans, no footer wave",
+  "parent": "X0011",
+  "verdict": "KEEP: better on 6 of 10: time_all 0.957 [0.942, 0.979], time_lookup 0.966 [0.959, 0.987], time_scan 0.943 [0.904, 0.98], gb_read 0.875 [0.823, 0.918], requests 0.583 [0.492, 0.664], peak_gb 0.899 [0.899, 0.899]",
+  "commit": "1f5e7d9edf151b49eeafa42a148dd5f5a5b73096",
+  "tag": "X0014"
+ },
+ {
+  "id": "X0015",
+  "title": "Look-up CPU diet for run reads",
+  "parent": "X0011",
+  "verdict": "DISCARD: decisive: time_all, time_scan; better on 3 of 10: time_all 0.674 [0.656, 0.708], time_lookup 0.707 [0.693, 0.728], time_scan 0.629 [0.595, 0.694]; worse: gb_read 1.138 [1.078, 1.215], requests 1.762 [1.534, 2.103], peak_gb 1.214 [1.214, 1.214], class Q16_pattern, class Q4_text_search",
+  "commit": "8d95a5e04adebd829931c02ed99cd29d82351e31",
+  "tag": "X0015"
+ },
+ {
+  "id": "X0016",
+  "title": "Combination: text I/O pipeline + look-up CPU diet",
+  "parent": "X0014",
+  "verdict": "DISCARD: decisive: time_all, time_scan; better on 3 of 10: time_all 0.788 [0.718, 0.775], time_lookup 0.843 [0.771, 0.812], time_scan 0.715 [0.629, 0.742]; worse: class Q3_filter, class Q8_exact",
+  "commit": "be9f1696d5d09904d520f8a007fe6a6b9722b98f",
+  "tag": "X0016"
+ },
+ {
+  "id": "X0018",
+  "title": "X0016 rerun on a quiet machine",
+  "parent": "X0014",
+  "verdict": "DISCARD: decisive: time_all, time_scan; better on 3 of 10: time_all 0.761 [0.707, 0.762], time_lookup 0.84 [0.784, 0.825], time_scan 0.66 [0.595, 0.703]; worse: class Q3_filter",
+  "commit": "be9f1696d5d09904d520f8a007fe6a6b9722b98f",
+  "tag": "X0018"
+ },
+ {
+  "id": "X0028",
+  "title": "Re-measure X0018 (current best) on instrument s3-v5",
+  "parent": "X0018",
+  "verdict": "REMEASURE of X0018 on s3-v5; current best on this instrument",
+  "commit": "f7ca5432c210e87ab0a888002a85df5ba47b5e71",
+  "tag": "X0028"
+ },
+ {
+  "id": "X0029",
+  "title": "Re-measure X0003 on instrument s3-v5",
+  "parent": "X0003",
+  "verdict": "REMEASURE of X0003 on s3-v5",
+  "commit": "b9ef5998c520955e82b3bd2804d82b39b53b03a4",
+  "tag": "X0029"
+ },
+ {
+  "id": "X0031",
+  "title": "Re-measure X0011 on instrument s3-v5",
+  "parent": "X0011",
+  "verdict": "REMEASURE of X0011 on s3-v5",
+  "commit": "0845daa586c6051d2f893ca42bdf2f74b86bdef3",
+  "tag": "X0031"
+ },
+ {
+  "id": "X0032",
+  "title": "Re-measure X0014 on instrument s3-v5",
+  "parent": "X0014",
+  "verdict": "REMEASURE of X0014 on s3-v5",
+  "commit": "1f5e7d9edf151b49eeafa42a148dd5f5a5b73096",
+  "tag": "X0032"
+ },
+ {
+  "id": "X0033",
+  "title": "Re-measure X0001 on instrument s3-v5",
+  "parent": "X0001",
+  "verdict": "REMEASURE of X0001 on s3-v5",
+  "commit": "b0dd9792b86d69b9f47c8cc7394d3e8d9f127f9a",
+  "tag": "X0033"
+ },
+ {
+  "id": "X0034",
+  "title": "Re-measure X0002 on instrument s3-v5",
+  "parent": "X0002",
+  "verdict": "REMEASURE of X0002 on s3-v5",
+  "commit": "b0dd9792b86d69b9f47c8cc7394d3e8d9f127f9a",
+  "tag": "X0034"
+ },
+ {
+  "id": "X0035",
+  "title": "Look-up CPU floor: run reads decode only the steps columns the query names (projection), and Q2 starts its text fetch with its steps",
+  "parent": "X0028",
+  "verdict": "KEEP: decisive: time_all, time_scan; better on 3 of 10: time_all 0.548 [0.519, 0.584], time_lookup 0.475 [0.45, 0.506], time_scan 0.674 [0.606, 0.758]",
+  "commit": "3749f11be019ac507b5d35fed12d1324b1407c16",
+  "tag": "X0035"
+ },
+ {
+  "id": "X0043",
+  "title": "DuckDB metadata prewarm for steps: every steps footer and file size loaded into DuckDB's own parquet/HTTP metadata caches at service start",
+  "parent": "X0035",
+  "verdict": "KEEP: decisive: time_all; better on 5 of 10: time_all 0.717 [0.693, 0.74], time_lookup 0.68 [0.652, 0.709], time_scan 0.772 [0.734, 0.812], p95_time 0.748 [0.641, 0.919], gb_read 0.994 [0.987, 0.999]",
+  "commit": "788223bb7d235833202ccef21a91dba42bb84ec5",
+  "tag": "X0043"
+ },
+ {
+  "id": "X0049",
+  "title": "Final design (X0043 + X0046b), full suite",
+  "parent": "X0043",
+  "verdict": "EVALUATED vs X0043 (would be DISCARD): better on 1 of 10: peak_gb 0.839 [0.839, 0.839]",
+  "commit": "5282fb62bf5c9c1f6191d70d9a2a2603bf05e5c3",
+  "tag": "X0049"
+ },
+ {
+  "id": "X0050",
+  "title": "A/A calibration 1: X0043's code and spec, repeated",
+  "parent": "X0043",
+  "verdict": "EVALUATED vs X0043 (would be DISCARD): better on 2 of 10: time_all 0.982 [0.98, 0.989], time_lookup 0.977 [0.976, 0.983]",
+  "commit": "28d30be2b2ebbd149d054c886693b39d037e6c5c",
+  "tag": "X0050"
+ },
+ {
+  "id": "X0051",
+  "title": "A/A calibration 2: X0043's code and spec, repeated",
+  "parent": "X0043",
+  "verdict": "EVALUATED vs X0043 (would be DISCARD): better on 2 of 10: time_all 0.995 [0.99, 0.998], time_scan 0.992 [0.982, 0.997]",
+  "commit": "28d30be2b2ebbd149d054c886693b39d037e6c5c",
+  "tag": "X0051"
+ },
+ {
+  "id": "X0052",
+  "title": "Leave-one-out: steps_projection off",
+  "parent": "X0049",
+  "verdict": "EVALUATED vs X0049 (would be DISCARD): better on 0 of 10: none; worse: time_all 1.245 [1.199, 1.291], time_lookup 1.402 [1.333, 1.474], class Q1_trace_open, class Q14_chain, class Q2_call_input",
+  "commit": "5282fb62bf5c9c1f6191d70d9a2a2603bf05e5c3",
+  "tag": "X0052"
+ },
+ {
+  "id": "X0053",
+  "title": "Leave-one-out: eager_input off",
+  "parent": "X0049",
+  "verdict": "EVALUATED vs X0049 (would be DISCARD): better on 1 of 10: time_scan 0.972 [0.958, 0.98]; worse: time_lookup 1.117 [1.093, 1.14], class Q2_call_input",
+  "commit": "5282fb62bf5c9c1f6191d70d9a2a2603bf05e5c3",
+  "tag": "X0053"
+ },
+ {
+  "id": "X0054",
+  "title": "Leave-one-out: pipeline off",
+  "parent": "X0049",
+  "verdict": "EVALUATED vs X0049 (would be DISCARD): better on 2 of 10: time_all 0.982 [0.974, 0.99], time_lookup 0.975 [0.972, 0.981]; worse: gb_read 1.146 [1.092, 1.215], requests 1.652 [1.436, 1.956], peak_gb 1.375 [1.375, 1.375], class Q14_chain, class Q16_pattern, class Q4_text_search",
+  "commit": "5282fb62bf5c9c1f6191d70d9a2a2603bf05e5c3",
+  "tag": "X0054"
+ },
+ {
+  "id": "X0055",
+  "title": "Leave-one-out: run hint tables off (runloc false)",
+  "parent": "X0049",
+  "verdict": "EVALUATED vs X0049 (would be DISCARD): better on 1 of 10: gb_read 0.988 [0.973, 0.999]; worse: time_all 1.559 [1.502, 1.627], time_lookup 1.766 [1.691, 1.856], time_scan 1.303 [1.233, 1.383], class Q1_trace_open, class Q11_window, class Q14_chain, class Q2_call_input, class Q5_retry_chain, class Q7_reconstruct",
+  "commit": "5282fb62bf5c9c1f6191d70d9a2a2603bf05e5c3",
+  "tag": "X0055"
+ },
+ {
+  "id": "X0059",
+  "title": "Held-out queries: baseline design (X0033 spec, indexed reader)",
+  "parent": null,
+  "verdict": "EVALUATED vs nothing (would be CRASH): gates: 582/583 right, peak 13.27 GB",
+  "commit": "ee2fbac4ab87ca7cce4afa133f5b098f3c9be8c8",
+  "tag": "X0059"
+ },
+ {
+  "id": "X0060",
+  "title": "Held-out queries: final design (X0043 spec, main with X0046b)",
+  "parent": "X0043",
+  "verdict": "EVALUATED vs X0059 (would be CRASH): gates: 579/583 right, peak 9.82 GB",
+  "commit": "ee2fbac4ab87ca7cce4afa133f5b098f3c9be8c8",
+  "tag": "X0060"
+ }
+]

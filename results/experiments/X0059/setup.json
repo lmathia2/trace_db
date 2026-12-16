@@ -1,0 +1,36 @@
+{
+ "command": [
+  "<worktree>/.venv/bin/python",
+  "-m",
+  "trace_db.bench.suite",
+  "X0059"
+ ],
+ "cwd": "<worktree>",
+ "pythonpath": "src",
+ "checkout": "<worktree>",
+ "commit": "ee2fbac4ab87ca7cce4afa133f5b098f3c9be8c8",
+ "branch": "exp/heldout",
+ "patch_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+ "versions": {
+  "python": "3.12.10",
+  "duckdb": "2.0.1",
+  "pyarrow": "26.0.1",
+  "lancedb": "0.42.1",
+  "lance": "15.0.0",
+  "zstandard": "0.26.0",
+  "numpy": "2.5.5"
+ },
+ "hardware": {
+  "platform": "macOS-26.6.2-arm64-arm-64bit",
+  "machine": "arm64",
+  "cpus": 16,
+  "cpu": "Apple M4 Max",
+  "mem_bytes": 68719476736
+ },
+ "queries": {
+  "path": "<repo>/data/workload/v3-full-heldout/queries.json",
+  "sha256": "fd7d8cd1ac68481fc9629890f507bf1d61fec541321e07485fab9c7db9963a5c"
+ },
+ "warmup": null,
+ "stores": []
+}

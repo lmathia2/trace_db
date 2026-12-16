@@ -1,0 +1,224 @@
+{
+ "id": "X0051",
+ "reference": "X0043",
+ "evaluation_only": true,
+ "at": "2026-12-16T14:01:32+00:00",
+ "would_be": "DISCARD",
+ "why": "better on 2 of 10: time_all 0.995 [0.99, 0.998], time_scan 0.992 [0.982, 0.997]",
+ "paired": 587,
+ "metrics": {
+  "time_all": {
+   "value": 0.995,
+   "lo": 0.99,
+   "hi": 0.998,
+   "verdict": "better"
+  },
+  "time_lookup": {
+   "value": 0.997,
+   "lo": 0.994,
+   "hi": 1.001,
+   "verdict": "same"
+  },
+  "time_scan": {
+   "value": 0.992,
+   "lo": 0.982,
+   "hi": 0.997,
+   "verdict": "better"
+  },
+  "p95_time": {
+   "value": 0.968,
+   "lo": 0.91,
+   "hi": 1.006,
+   "verdict": "same"
+  },
+  "p50_time": {
+   "value": 0.989,
+   "lo": 0.975,
+   "hi": 1.013,
+   "verdict": "same"
+  },
+  "over5": {
+   "value": 0.0,
+   "lo": 0.0,
+   "hi": 0.0,
+   "verdict": "same"
+  },
+  "gb_read": {
+   "value": 1.002,
+   "lo": 1.0,
+   "hi": 1.008,
+   "verdict": "same"
+  },
+  "requests": {
+   "value": 0.993,
+   "lo": 0.977,
+   "hi": 1.002,
+   "verdict": "same"
+  },
+  "store_gb": {
+   "value": 1.0,
+   "lo": 1.0,
+   "hi": 1.0,
+   "verdict": "same"
+  },
+  "index_gb": {
+   "value": 1.0,
+   "lo": 1.0,
+   "hi": 1.0,
+   "verdict": "same"
+  },
+  "peak_gb": {
+   "value": 0.951,
+   "lo": 0.951,
+   "hi": 0.951,
+   "verdict": "same"
+  }
+ },
+ "classes": {
+  "Q1_trace_open": {
+   "value": 1.003,
+   "lo": 0.999,
+   "hi": 1.016,
+   "verdict": "same",
+   "median_s": 0.0533,
+   "cand_median_s": 0.0535
+  },
+  "Q10_sequence": {
+   "value": 0.991,
+   "lo": 0.882,
+   "hi": 1.02,
+   "verdict": "same",
+   "median_s": 0.0769,
+   "cand_median_s": 0.0733
+  },
+  "Q11_window": {
+   "value": 0.997,
+   "lo": 0.988,
+   "hi": 1.004,
+   "verdict": "same",
+   "median_s": 0.0967,
+   "cand_median_s": 0.0959
+  },
+  "Q12_structure": {
+   "value": 0.986,
+   "lo": 0.937,
+   "hi": 1.075,
+   "verdict": "same",
+   "median_s": 0.0078,
+   "cand_median_s": 0.0078
+  },
+  "Q13_conjunction": {
+   "value": 0.955,
+   "lo": 0.905,
+   "hi": 1.013,
+   "verdict": "same",
+   "median_s": 3.205,
+   "cand_median_s": 3.2104
+  },
+  "Q14_chain": {
+   "value": 1.001,
+   "lo": 0.99,
+   "hi": 1.008,
+   "verdict": "same",
+   "median_s": 0.1951,
+   "cand_median_s": 0.1953
+  },
+  "Q15_compare": {
+   "value": 0.959,
+   "lo": 0.843,
+   "hi": 1.014,
+   "verdict": "same",
+   "median_s": 0.0103,
+   "cand_median_s": 0.0101
+  },
+  "Q16_pattern": {
+   "value": 1.01,
+   "lo": 0.953,
+   "hi": 1.065,
+   "verdict": "same",
+   "median_s": 34.2496,
+   "cand_median_s": 34.6053
+  },
+  "Q17_trend": {
+   "value": 0.821,
+   "lo": 0.546,
+   "hi": 1.18,
+   "verdict": "same",
+   "median_s": 0.1302,
+   "cand_median_s": 0.1388
+  },
+  "Q2_call_input": {
+   "value": 0.993,
+   "lo": 0.99,
+   "hi": 0.997,
+   "verdict": "better",
+   "median_s": 0.1116,
+   "cand_median_s": 0.1096
+  },
+  "Q3_filter": {
+   "value": 0.996,
+   "lo": 0.981,
+   "hi": 1.008,
+   "verdict": "same",
+   "median_s": 0.0459,
+   "cand_median_s": 0.0457
+  },
+  "Q4_text_search": {
+   "value": 0.982,
+   "lo": 0.957,
+   "hi": 1.013,
+   "verdict": "same",
+   "median_s": 21.5536,
+   "cand_median_s": 20.8209
+  },
+  "Q5_retry_chain": {
+   "value": 1.001,
+   "lo": 0.995,
+   "hi": 1.007,
+   "verdict": "same",
+   "median_s": 0.128,
+   "cand_median_s": 0.1285
+  },
+  "Q6_cohort": {
+   "value": 0.973,
+   "lo": 0.893,
+   "hi": 1.018,
+   "verdict": "same",
+   "median_s": 0.0581,
+   "cand_median_s": 0.0582
+  },
+  "Q7_reconstruct": {
+   "value": 0.994,
+   "lo": 0.987,
+   "hi": 0.996,
+   "verdict": "better",
+   "median_s": 0.1392,
+   "cand_median_s": 0.1386
+  },
+  "Q8_exact": {
+   "value": 0.995,
+   "lo": 0.961,
+   "hi": 1.007,
+   "verdict": "same",
+   "median_s": 0.1088,
+   "cand_median_s": 0.1069
+  },
+  "Q9_range": {
+   "value": 0.986,
+   "lo": 0.95,
+   "hi": 1.031,
+   "verdict": "same",
+   "median_s": 0.0816,
+   "cand_median_s": 0.0835
+  }
+ },
+ "better": [
+  "time_all",
+  "time_scan"
+ ],
+ "worse": [],
+ "counted": 10,
+ "trades": [],
+ "decisive": [],
+ "keep": false
+}

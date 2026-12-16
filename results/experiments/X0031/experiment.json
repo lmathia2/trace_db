@@ -1,0 +1,27 @@
+{
+ "id": "X0031",
+ "title": "Re-measure X0011 on instrument s3-v5",
+ "question": "X0011's scorecard on the s3-v5 bandwidth model (same code and spec)",
+ "parent": "X0011",
+ "arms": {
+  "main": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "store_gb": 137.8,
+   "index_gb": 51.6
+  }
+ },
+ "baseline": null,
+ "total": 1761,
+ "status": "done",
+ "started": "2026-12-16T06:39:13+00:00",
+ "instrument": "s3-v5",
+ "instrument_model": {
+  "first_byte_ms": 30.0,
+  "conn_mb_s": 90.0,
+  "total_mb_s": 2000.0,
+  "gets_per_s": 5500.0
+ },
+ "finished": "2026-12-16T07:40:38+00:00",
+ "verdict": "REMEASURE of X0011 on s3-v5"
+}

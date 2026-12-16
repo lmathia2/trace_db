@@ -1,0 +1,27 @@
+{
+ "id": "X0010",
+ "title": "Text path: more requests in flight, error-text table, zstd 12",
+ "question": "Does a wider, single-pass text reader cut the over-5 s queries?",
+ "parent": "X0003",
+ "arms": {
+  "main": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pool": 32,
+    "s3_requests": 192,
+    "long_memo_gb": 1
+   },
+   "store_gb": 137.2,
+   "index_gb": 51.6
+  }
+ },
+ "baseline": null,
+ "total": 2935,
+ "status": "done",
+ "started": "2026-12-15T10:06:56+00:00",
+ "decision": "DISCARD",
+ "decision_why": "better on 3 of 10: time_lookup 0.96 [0.937, 0.968], gb_read 0.97 [0.926, 0.997], requests 0.959 [0.902, 0.998]; worse: time_all 1.316 [1.203, 1.418], time_scan 2.07 [1.695, 2.467], peak_gb 1.132 [1.132, 1.132], class Q3_filter, class Q8_exact, class Q9_range",
+ "finished": "2026-12-15T10:44:44+00:00",
+ "verdict": "DISCARD: better on 3 of 10: time_lookup 0.96 [0.937, 0.968], gb_read 0.97 [0.926, 0.997], requests 0.959 [0.902, 0.998]; worse: time_all 1.316 [1.203, 1.418], time_scan 2.07 [1.695, 2.467], peak_gb 1.132 [1.132, 1.132], class Q3_filter, class Q8_exact, class Q9_range"
+}

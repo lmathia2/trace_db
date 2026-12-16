@@ -1,0 +1,22 @@
+{
+ "id": "X0015",
+ "title": "Look-up CPU diet for run reads",
+ "question": "With the round trip gone, a run read is one 30 ms wave plus ~30-50 ms CPU; does halving the CPU make Q1/Q2/Q7 and Q5/Q11/Q14 (480 queries) 20-30% faster?",
+ "parent": "X0011",
+ "arms": {
+  "main": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "store_gb": 137.8,
+   "index_gb": 51.6
+  }
+ },
+ "baseline": null,
+ "total": 2935,
+ "status": "done",
+ "started": "2026-12-15T12:51:39+00:00",
+ "decision": "DISCARD",
+ "decision_why": "decisive: time_all, time_scan; better on 3 of 10: time_all 0.674 [0.656, 0.708], time_lookup 0.707 [0.693, 0.728], time_scan 0.629 [0.595, 0.694]; worse: gb_read 1.138 [1.078, 1.215], requests 1.762 [1.534, 2.103], peak_gb 1.214 [1.214, 1.214], class Q16_pattern, class Q4_text_search",
+ "finished": "2026-12-15T14:01:21+00:00",
+ "verdict": "DISCARD: decisive: time_all, time_scan; better on 3 of 10: time_all 0.674 [0.656, 0.708], time_lookup 0.707 [0.693, 0.728], time_scan 0.629 [0.595, 0.694]; worse: gb_read 1.138 [1.078, 1.215], requests 1.762 [1.534, 2.103], peak_gb 1.214 [1.214, 1.214], class Q16_pattern, class Q4_text_search"
+}

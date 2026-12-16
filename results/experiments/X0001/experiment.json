@@ -1,0 +1,22 @@
+{
+ "id": "X0001",
+ "title": "Baseline: indexed Parquet store (the report's) on S3",
+ "question": "Scorecard v4 of the report's indexed store: 587 queries x 5 repetitions from simulated S3.",
+ "parent": null,
+ "arms": {
+  "main": {
+   "reader": "indexed",
+   "root": "s3://traces/full",
+   "store_gb": 182.4,
+   "index_gb": 60.6
+  }
+ },
+ "baseline": null,
+ "total": 2935,
+ "status": "done",
+ "started": "2026-12-15T05:12:35+00:00",
+ "decision": "KEEP",
+ "decision_why": "first to pass the gates",
+ "finished": "2026-12-15T06:48:44+00:00",
+ "verdict": "KEEP: first to pass the gates"
+}

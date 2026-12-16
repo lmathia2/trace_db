@@ -1,0 +1,30 @@
+{
+ "id": "X0016",
+ "title": "Combination: text I/O pipeline + look-up CPU diet",
+ "question": "Do X0014 (with X0017) and X0015, which touch disjoint code and queries, together beat X0011 on a majority of headline metrics?",
+ "parent": "X0014",
+ "arms": {
+  "main": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128
+   },
+   "store_gb": 137.82,
+   "index_gb": 51.6
+  }
+ },
+ "baseline": null,
+ "total": 2935,
+ "status": "done",
+ "started": "2026-12-15T13:53:49+00:00",
+ "decision": "DISCARD",
+ "decision_why": "decisive: time_all, time_scan; better on 3 of 10: time_all 0.788 [0.718, 0.775], time_lookup 0.843 [0.771, 0.812], time_scan 0.715 [0.629, 0.742]; worse: class Q3_filter, class Q8_exact",
+ "finished": "2026-12-15T14:32:50+00:00",
+ "verdict": "DISCARD: decisive: time_all, time_scan; better on 3 of 10: time_all 0.788 [0.718, 0.775], time_lookup 0.843 [0.771, 0.812], time_scan 0.715 [0.629, 0.742]; worse: class Q3_filter, class Q8_exact"
+}

@@ -1,0 +1,224 @@
+{
+ "id": "X0050",
+ "reference": "X0043",
+ "evaluation_only": true,
+ "at": "2026-12-16T16:31:49+00:00",
+ "would_be": "DISCARD",
+ "why": "better on 2 of 10: time_all 0.982 [0.98, 0.989], time_lookup 0.977 [0.976, 0.983]",
+ "paired": 587,
+ "metrics": {
+  "time_all": {
+   "value": 0.982,
+   "lo": 0.98,
+   "hi": 0.989,
+   "verdict": "better"
+  },
+  "time_lookup": {
+   "value": 0.977,
+   "lo": 0.976,
+   "hi": 0.983,
+   "verdict": "better"
+  },
+  "time_scan": {
+   "value": 0.989,
+   "lo": 0.981,
+   "hi": 1.001,
+   "verdict": "same"
+  },
+  "p95_time": {
+   "value": 0.986,
+   "lo": 0.907,
+   "hi": 1.011,
+   "verdict": "same"
+  },
+  "p50_time": {
+   "value": 0.964,
+   "lo": 0.956,
+   "hi": 1.002,
+   "verdict": "same"
+  },
+  "over5": {
+   "value": 0.0,
+   "lo": 0.0,
+   "hi": 0.0,
+   "verdict": "same"
+  },
+  "gb_read": {
+   "value": 0.999,
+   "lo": 0.994,
+   "hi": 1.0,
+   "verdict": "same"
+  },
+  "requests": {
+   "value": 0.999,
+   "lo": 0.993,
+   "hi": 1.002,
+   "verdict": "same"
+  },
+  "store_gb": {
+   "value": 1.0,
+   "lo": 1.0,
+   "hi": 1.0,
+   "verdict": "same"
+  },
+  "index_gb": {
+   "value": 1.0,
+   "lo": 1.0,
+   "hi": 1.0,
+   "verdict": "same"
+  },
+  "peak_gb": {
+   "value": 1.012,
+   "lo": 1.012,
+   "hi": 1.012,
+   "verdict": "same"
+  }
+ },
+ "classes": {
+  "Q1_trace_open": {
+   "value": 0.977,
+   "lo": 0.972,
+   "hi": 0.988,
+   "verdict": "better",
+   "median_s": 0.0533,
+   "cand_median_s": 0.0515
+  },
+  "Q10_sequence": {
+   "value": 1.018,
+   "lo": 0.905,
+   "hi": 1.042,
+   "verdict": "same",
+   "median_s": 0.0769,
+   "cand_median_s": 0.0796
+  },
+  "Q11_window": {
+   "value": 0.97,
+   "lo": 0.961,
+   "hi": 0.977,
+   "verdict": "better",
+   "median_s": 0.0967,
+   "cand_median_s": 0.094
+  },
+  "Q12_structure": {
+   "value": 0.994,
+   "lo": 0.955,
+   "hi": 1.054,
+   "verdict": "same",
+   "median_s": 0.0078,
+   "cand_median_s": 0.0078
+  },
+  "Q13_conjunction": {
+   "value": 0.96,
+   "lo": 0.919,
+   "hi": 1.043,
+   "verdict": "same",
+   "median_s": 3.205,
+   "cand_median_s": 3.1356
+  },
+  "Q14_chain": {
+   "value": 0.967,
+   "lo": 0.956,
+   "hi": 0.978,
+   "verdict": "better",
+   "median_s": 0.1951,
+   "cand_median_s": 0.1876
+  },
+  "Q15_compare": {
+   "value": 1.045,
+   "lo": 0.912,
+   "hi": 1.132,
+   "verdict": "same",
+   "median_s": 0.0103,
+   "cand_median_s": 0.0109
+  },
+  "Q16_pattern": {
+   "value": 1.011,
+   "lo": 0.994,
+   "hi": 1.07,
+   "verdict": "same",
+   "median_s": 34.2496,
+   "cand_median_s": 34.6865
+  },
+  "Q17_trend": {
+   "value": 0.802,
+   "lo": 0.567,
+   "hi": 1.155,
+   "verdict": "same",
+   "median_s": 0.1302,
+   "cand_median_s": 0.1299
+  },
+  "Q2_call_input": {
+   "value": 0.974,
+   "lo": 0.972,
+   "hi": 0.986,
+   "verdict": "better",
+   "median_s": 0.1116,
+   "cand_median_s": 0.1112
+  },
+  "Q3_filter": {
+   "value": 1.005,
+   "lo": 0.983,
+   "hi": 1.061,
+   "verdict": "same",
+   "median_s": 0.0459,
+   "cand_median_s": 0.0454
+  },
+  "Q4_text_search": {
+   "value": 0.982,
+   "lo": 0.96,
+   "hi": 1.065,
+   "verdict": "same",
+   "median_s": 21.5536,
+   "cand_median_s": 20.9379
+  },
+  "Q5_retry_chain": {
+   "value": 0.994,
+   "lo": 0.99,
+   "hi": 1.008,
+   "verdict": "same",
+   "median_s": 0.128,
+   "cand_median_s": 0.1253
+  },
+  "Q6_cohort": {
+   "value": 0.991,
+   "lo": 0.93,
+   "hi": 1.06,
+   "verdict": "same",
+   "median_s": 0.0581,
+   "cand_median_s": 0.0585
+  },
+  "Q7_reconstruct": {
+   "value": 0.979,
+   "lo": 0.976,
+   "hi": 0.986,
+   "verdict": "better",
+   "median_s": 0.1392,
+   "cand_median_s": 0.1362
+  },
+  "Q8_exact": {
+   "value": 0.978,
+   "lo": 0.952,
+   "hi": 0.996,
+   "verdict": "better",
+   "median_s": 0.1088,
+   "cand_median_s": 0.1052
+  },
+  "Q9_range": {
+   "value": 0.988,
+   "lo": 0.949,
+   "hi": 1.031,
+   "verdict": "same",
+   "median_s": 0.0816,
+   "cand_median_s": 0.0799
+  }
+ },
+ "better": [
+  "time_all",
+  "time_lookup"
+ ],
+ "worse": [],
+ "counted": 10,
+ "trades": [],
+ "decisive": [],
+ "keep": false
+}

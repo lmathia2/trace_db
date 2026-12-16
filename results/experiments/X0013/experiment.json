@@ -1,0 +1,27 @@
+{
+ "id": "X0013",
+ "title": "Combination with the low-memory text path",
+ "question": "Does X0012 keep its time gains at pool 16 / 64 requests, within the peak tolerance?",
+ "parent": "X0011",
+ "arms": {
+  "main": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pool": 16,
+    "s3_requests": 64,
+    "long_memo_gb": 1
+   },
+   "store_gb": 137.8,
+   "index_gb": 51.6
+  }
+ },
+ "baseline": null,
+ "total": 2935,
+ "status": "done",
+ "started": "2026-12-15T11:46:15+00:00",
+ "decision": "DISCARD",
+ "decision_why": "better on 2 of 10: gb_read 0.957 [0.923, 0.977], requests 0.923 [0.875, 0.954]; worse: peak_gb 1.11 [1.11, 1.11], class Q1_trace_open, class Q3_filter, class Q8_exact",
+ "finished": "2026-12-15T12:34:51+00:00",
+ "verdict": "DISCARD: better on 2 of 10: gb_read 0.957 [0.923, 0.977], requests 0.923 [0.875, 0.954]; worse: peak_gb 1.11 [1.11, 1.11], class Q1_trace_open, class Q3_filter, class Q8_exact"
+}

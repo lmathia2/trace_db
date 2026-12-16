@@ -1,0 +1,1841 @@
+diff --git a/src/trace_db/bench/guarded.py b/src/trace_db/bench/guarded.py
+index e880dc8..f2fea96 100644
+--- a/src/trace_db/bench/guarded.py
++++ b/src/trace_db/bench/guarded.py
+@@ -17,6 +17,7 @@ Each job gets a fresh process, so its memory returns to the system when it ends.
+ 
+ from __future__ import annotations
+ 
++import contextlib
+ import fcntl
+ import multiprocessing as mp
+ import os
+@@ -33,6 +34,48 @@ from typing import Any
+ from trace_db.bench import memory
+ from trace_db.bench.memory import GB
+ 
++MACHINE_GB = float(os.environ.get("TRACE_DB_MACHINE_GB", "32"))  # all guarded jobs on this machine together
++SHARED = Path(os.environ.get("TRACE_DB_MEMORY_DIR", str(Path.home() / ".cache" / "trace_db" / "memory")))
++
++
++def _register(pid: int, reserved: int, owner: int) -> None:
++    SHARED.mkdir(parents=True, exist_ok=True)
++    (SHARED / f"{pid}.json").write_text(f'{{"pid": {pid}, "reserved": {reserved}, "owner": {owner}}}')
++
++
++def _unregister(pid: int) -> None:
++    (SHARED / f"{pid}.json").unlink(missing_ok=True)
++
++
++def _alive(pid: int) -> bool:
++    try:
++        os.kill(pid, 0)
++    except ProcessLookupError:
++        return False
++    except PermissionError:
++        return True
++    return True
++
++
++def machine_use(exclude_owner: int | None = None) -> int:
++    """Memory held by guarded jobs of other runs on this machine: for each registered job still alive, the larger
++    of its reservation and its measured footprint. Entries of dead processes are removed."""
++    import json
++
++    total = 0
++    for f in SHARED.glob("*.json") if SHARED.exists() else []:
++        try:
++            e = json.loads(f.read_text())
++        except (OSError, ValueError):
++            continue
++        if not _alive(int(e["pid"])):
++            f.unlink(missing_ok=True)
++            continue
++        if e.get("owner") == exclude_owner:
++            continue
++        total += max(int(e["reserved"]), memory.footprint(int(e["pid"])))
++    return total
++
+ 
+ class LowMemory(RuntimeError):
+     """The system ran short of memory; all jobs were stopped."""
+@@ -107,6 +150,10 @@ def _exit_with_parent(parent: int) -> None:
+ 
+ 
+ def _child(target: Callable[[Any], Any], payload: Any, conn: Connection, parent: int) -> None:
++    # Timed benchmark runs keep the CPU first: every other guarded job (builds, pilots) runs at low priority.
++    # trace_db.bench.suite sets TRACE_DB_NICE=0 for its own jobs.
++    with contextlib.suppress(OSError):
++        os.nice(max(0, int(os.environ.get("TRACE_DB_NICE", "10")) - os.nice(0)))
+     threading.Thread(target=_exit_with_parent, args=(parent,), daemon=True).start()
+     try:
+         out = ("ok", target(payload))
+@@ -146,6 +193,8 @@ def run(target: Callable[[Any], Any], jobs: list[Job], limits: Limits | None = N
+         used = own + sum(max(r.reserved, r.use) for r in running)
+         pending = sum(max(0, r.reserved - r.use) for r in running)
+         spare = memory.available() - pending - lim.min_free
++        # the machine-wide budget, shared with every other guarded run (other experiments, builds, pilots)
++        spare = min(spare, int(MACHINE_GB * GB) - machine_use(exclude_owner=me) - used)
+         large_running = any(r.large for r in running)
+         # Hold room for the next large job, so a stream of small ones cannot starve it.
+         hold = todo[0][0] if is_large(todo[0][0]) and not large_running else 0
+@@ -170,11 +219,14 @@ def run(target: Callable[[Any], Any], jobs: list[Job], limits: Limits | None = N
+                 proc = ctx.Process(target=_child, args=(target, job.payload, send, me), daemon=True)
+                 proc.start()
+                 send.close()
++                _register(proc.pid or 0, need, me)
+                 running.append(_Running(job, proc, recv, need, is_large(need)))
+                 idle_since = None
+             elif not running:
+                 now = time.monotonic()
+                 idle_since = idle_since or now
++                if machine_use(exclude_owner=me) > 0:  # others hold the memory: wait for them, however long
++                    idle_since = now
+                 if now - idle_since > lim.wait_s:
+                     raise LowMemory(
+                         f"{memory.available() / GB:.1f} GB available: no remaining job fits with "
+@@ -211,6 +263,7 @@ def run(target: Callable[[Any], Any], jobs: list[Job], limits: Limits | None = N
+                 elif r.proc.is_alive():
+                     continue
+                 r.proc.join()
++                _unregister(r.proc.pid)
+                 r.peak = max(r.peak, r.use)
+                 r.conn.close()
+                 running.remove(r)
+@@ -221,3 +274,4 @@ def run(target: Callable[[Any], Any], jobs: list[Job], limits: Limits | None = N
+     finally:
+         for r in running:
+             _stop(r)
++            _unregister(r.proc.pid)
+diff --git a/src/trace_db/bench/ledger.py b/src/trace_db/bench/ledger.py
+index ed26130..22d7f44 100644
+--- a/src/trace_db/bench/ledger.py
++++ b/src/trace_db/bench/ledger.py
+@@ -36,7 +36,7 @@ from datetime import UTC, datetime
+ from pathlib import Path
+ from typing import Any
+ 
+-from trace_db.bench import paths
++from trace_db.bench import paths, s3local
+ 
+ ROOT = paths.RUNS / "experiments"
+ SLOW_S = 5.0  # "querying should be in seconds": a query over this counts as slow
+@@ -101,6 +101,17 @@ def _next_id() -> str:
+     return f"X{max(n, default=0) + 1:04d}"
+ 
+ 
++def _jsonl(p: Path) -> list[dict[str, Any]]:
++    """Rows of a JSON-lines file; a line cut short by a stopped process is skipped (its query runs again)."""
++    out = []
++    for x in p.read_text().splitlines() if p.exists() else []:
++        try:
++            out.append(json.loads(x))
++        except json.JSONDecodeError:
++            continue
++    return out
++
++
+ class Arm:
+     """One arm of an experiment: query rows, events and answers, each appended and flushed as it happens."""
+ 
+@@ -110,8 +121,14 @@ class Arm:
+         self.dir.mkdir(parents=True, exist_ok=True)
+ 
+     def _append(self, file: str, row: dict[str, Any]) -> None:
+-        with (self.dir / file).open("a") as f:
+-            f.write(json.dumps(row, default=str) + "\n")
++        p = self.dir / file
++        torn = False  # a process stopped mid-write leaves a last line without its newline: start on a fresh line
++        if p.exists() and p.stat().st_size:
++            with p.open("rb") as f:
++                f.seek(-1, 2)
++                torn = f.read(1) != b"\n"
++        with p.open("a") as f:
++            f.write(("\n" if torn else "") + json.dumps(row, default=str) + "\n")
+ 
+     def query(self, row: dict[str, Any]) -> None:
+         """A finished query: qid, class, s, right, plus whatever was counted (requests, mb, peak_gb, error...)."""
+@@ -125,8 +142,17 @@ class Arm:
+             f.write(json.dumps({"qid": qid, "answer": answer}, default=str) + "\n")
+ 
+     def rows(self) -> list[dict[str, Any]]:
+-        p = self.dir / "queries.jsonl"
+-        return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
++        return _jsonl(self.dir / "queries.jsonl")
++
++    def requests(self, qid: str, rep: int, log: list[list[Any]]) -> None:
++        """The counted run of a query as the proxy saw it: one line per query, ``req`` = [start ms, end ms, bytes out,
++        file kind] per request (no keys, paths or content). Zstandard frames are appended, so the file stays one valid
++        stream. Enough to re-time the run under another bandwidth model without running it again."""
++        import zstandard
++
++        line = json.dumps({"qid": qid, "rep": rep, "req": log}, separators=(",", ":")).encode() + b"\n"
++        with (self.dir / "requests.jsonl.zst").open("ab") as f:
++            f.write(zstandard.ZstdCompressor(level=6).compress(line))
+ 
+ 
+ class Experiment:
+@@ -148,6 +174,15 @@ class Experiment:
+         d = self.dir / "arms"
+         return sorted(p.name for p in d.iterdir() if p.is_dir()) if d.exists() else []
+ 
++    def scored_arms(self) -> list[str]:
++        """Arms that make the scorecard: all but the arm only used for counts (``counts_from``)."""
++        src = self.meta.get("counts_from")
++        return [a for a in self.arms() if a != src]
++
++    def primary(self) -> str:
++        arms = self.scored_arms()
++        return "main" if "main" in arms else arms[0]
++
+     def attach(self, *files: Path | str) -> None:
+         """Copy logs and other outputs into the experiment folder (never moves or deletes the originals)."""
+         (self.dir / "files").mkdir(exist_ok=True)
+@@ -206,6 +241,8 @@ def start(
+             "total": total,
+             "status": "running",
+             "started": _now(),
++            "instrument": s3local.INSTRUMENT,
++            "instrument_model": s3local.MODEL,
+         }
+     )
+     patch = _sh("git", "diff", "HEAD")
+@@ -230,6 +267,22 @@ def start(
+     return exp
+ 
+ 
++LEGACY_INSTRUMENT = "s3-v4"  # experiments from before the field existed: one proxy, 30 ms, ~3 GB/s accidental cap
++
++
++class InstrumentMismatch(ValueError):
++    """Two experiments were measured on different simulated S3 models: their times and verdicts do not compare."""
++
++
++def instrument_of(meta_or_card: dict[str, Any]) -> str:
++    return str(meta_or_card.get("instrument") or LEGACY_INSTRUMENT)
++
++
++def same_instrument(a: Experiment, b: Experiment) -> None:
++    if instrument_of(a.meta) != instrument_of(b.meta):
++        raise InstrumentMismatch(f"{a.id} was measured on {instrument_of(a.meta)}, {b.id} on {instrument_of(b.meta)}")
++
++
+ def load(eid: str) -> Experiment:
+     return Experiment(ROOT / eid)
+ 
+@@ -237,7 +290,6 @@ def load(eid: str) -> Experiment:
+ # --------------------------------------------------------------------------- scorecard (v4)
+ 
+ LOOKUPS = ("Q1_trace_open", "Q2_call_input", "Q7_reconstruct")
+-P95_GUARD, BYTES_GUARD = 1.25, 1.10  # docs/BENCHMARK.md, hill-climbing rule 3
+ 
+ 
+ def _q(xs: list[float], p: float) -> float | None:
+@@ -255,9 +307,37 @@ def _med(xs: list[float]) -> float | None:
+     return xs[m] if len(xs) % 2 else (xs[m - 1] + xs[m]) / 2
+ 
+ 
++TRANSIENT = (
++    "Timeout was reached",
++    "retry quota",
++    "Connection reset",
++    "Connection refused",
++    "HTTP 50",
++    "Out of Memory Error",
++    "TimeoutError",  # a socket read timing out against the simulated S3
++)  # DuckDB hits its own limit nondeterministically; a failed rerun still fails
++
++
++def transient(r: dict[str, Any]) -> bool:
++    """A failure of the simulated S3 or the machine (timeout, refused connection), not of the reader: the query is
++    run again on resume, and the row is replaced."""
++    return any(t in (r.get("error") or "") for t in TRANSIENT)
++
++
++def dedupe(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
++    """The last row of each (query, repetition): a query run again after a transient failure replaces it."""
++    last: dict[tuple[str, Any], dict[str, Any]] = {}
++    for r in rows:
++        last[(r["qid"], r.get("rep", 0))] = r
++    # a transient failure not run again is left out when the query has a real result in another repetition
++    real = {r["qid"] for r in last.values() if not transient(r)}
++    return [r for r in last.values() if not (transient(r) and r["qid"] in real)]
++
++
+ def per_query(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+     """Per query over repetitions: median seconds (a failed run counts as infinitely slow), right in every
+     repetition, median requests and MB, and the seconds of each repetition."""
++    rows = dedupe(rows)
+     by: dict[str, list[dict[str, Any]]] = {}
+     for r in rows:
+         by.setdefault(r["qid"], []).append(r)
+@@ -278,10 +358,41 @@ def per_query(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+     return out
+ 
+ 
+-def _arm_card(rows: list[dict[str, Any]], events: list[dict[str, Any]]) -> dict[str, Any]:
++def counts_valid(exp: Experiment, arm: str) -> bool:
++    """Were the requests and bytes of ``arm`` (or of its counts arm) read through a proxy only that run used? False
++    if any job of the trace is marked ``exclusive: false`` (the proxy was shared; its counters were reset by others).
++    Older traces have no mark and count as valid."""
++    src = exp.meta.get("counts_from") or arm
++    if src != arm and src not in exp.arms():
++        return False
++    events = _jsonl(exp.arm(src).dir / "trace.jsonl")
++    return not any(e.get("kind") == "job" and e.get("exclusive") is False for e in events)
++
++
++def effective_rows(exp: Experiment, arm: str) -> list[dict[str, Any]]:
++    """The arm's query rows with the counts that count: from the experiment's counts arm if it has one (median per
++    query over its repetitions, requests and bytes do not depend on timing), and None when they are not valid."""
++    rows = exp.arm(arm).rows()
++    src = exp.meta.get("counts_from")
++    if not src and counts_valid(exp, arm):
++        return rows
++    fix: dict[str, dict[str, Any]] = {}
++    if src and counts_valid(exp, arm):
++        for qid, q in per_query(exp.arm(src).rows()).items():
++            fix[qid] = {"requests": q["requests"], "mb": q["mb"]}
++    out = []
++    for r in rows:
++        c = fix.get(r["qid"], {"requests": None, "mb": None})
++        out.append({**r, "requests": c["requests"], "mb": c["mb"], "kinds": None})
++    return out
++
++
++def _arm_card(rows: list[dict[str, Any]], events: list[dict[str, Any]], valid: bool = True) -> dict[str, Any]:
++    rows = dedupe(rows)
+     pq_ = per_query(rows)
+     reps = sorted({r.get("rep", 0) for r in rows})
+-    over = [sum(1 for q in pq_.values() if q["reps"].get(k, math.inf) > SLOW_S) for k in reps]
++    full = [k for k in reps if all(k in q["reps"] for q in pq_.values())] or reps  # a stopped repetition is partial
++    over = [sum(1 for q in pq_.values() if q["reps"].get(k, math.inf) > SLOW_S) for k in full]
+     fin = [q["s"] for q in pq_.values() if q["s"] is not None and math.isfinite(q["s"])]
+     by: dict[str, list[dict[str, Any]]] = {}
+     for q in pq_.values():
+@@ -312,67 +423,233 @@ def _arm_card(rows: list[dict[str, Any]], events: list[dict[str, Any]]) -> dict[
+         "p95_s": _q(fin, 0.95),
+         "max_s": max(fin, default=None),
+         "lookup_median_s": _med(look),
+-        "requests_total": sum(q["requests"] or 0 for q in pq_.values()),
+-        "gb_read_total": round(sum(q["mb"] or 0 for q in pq_.values()) / 1e3, 2),
++        "counts_valid": valid,
++        "requests_total": sum(q["requests"] or 0 for q in pq_.values()) if valid else None,
++        "gb_read_total": round(sum(q["mb"] or 0 for q in pq_.values()) / 1e3, 2) if valid else None,
+         "peak_gb": max((e["peak_gb"] for e in events if e.get("kind") == "job" and e.get("peak_gb")), default=None),
+         "by_class": classes,
+         "slowest": [{"qid": k, "class": v["class"], "s": v["s"] if math.isfinite(v["s"]) else None} for k, v in worst],
+     }
+ 
+ 
+-def _vs(base: dict[str, dict[str, Any]], cand: dict[str, dict[str, Any]], seed: int = 7) -> dict[str, Any]:
+-    """Paired comparison on the queries both answered: geometric mean of per-query time ratios with a 95% bootstrap
+-    interval over queries, and the worst class by p95 time and by median MB read (the BENCHMARK.md guards)."""
++REGRESS_TOL = 0.05  # a metric regresses only if its whole interval is more than 5% worse
++CLASS_MIN_S = 0.010  # a query class regresses only if its median also slows by at least 10 ms (user, 2026-12-15)
++FIXED_TOL = {"store_gb": 0.01, "index_gb": 0.01, "peak_gb": 0.10}  # single numbers, no interval: change beyond this
++SPACE_TIME = 1 / 3  # exchange rate: 1% of time is worth 3% of store bytes, in both directions
++DECISIVE_TIME = 0.8  # a whole-interval time ratio at or below this (20% faster) is a decisive win
++DECISIVE_SPACE = 0.75  # a store at least 25% smaller is a decisive win: time costs are accepted (user, 2026-12-14)
++TIME_KEYS = ("time_all", "time_lookup", "time_scan", "p95_time")
++MOST = 0.5  # KEEP needs significant improvement on more than this share of the headline metrics
++BOOTS = 1000
++HEADLINE = ("time_all", "time_lookup", "time_scan", "p95_time", "over5", "gb_read", "requests",
++            "peak_gb", "store_gb", "index_gb")  # fmt: skip
++
++
++def _byq(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
++    out: dict[str, dict[str, Any]] = {}
++    for r in dedupe(rows):
++        q = out.setdefault(r["qid"], {"class": r["class"], "s": [], "mb": [], "req": []})
++        if r.get("s") is not None and not r.get("error"):
++            q["s"].append(r["s"])
++        if r.get("mb") is not None:
++            q["mb"].append(r["mb"])
++            q["req"].append(r.get("requests") or 0)
++    return out
++
++
++def _resampled(rnd: Any, xs: list[float]) -> float:
++    """Median of the query's repetitions drawn with replacement: the same statistic as the point estimate."""
++    return _med([rnd.choice(xs) for _ in xs]) or 0.0
++
++
++def compare(best_rows: list[dict[str, Any]], cand_rows: list[dict[str, Any]], best_card: dict[str, Any],
++            cand_card: dict[str, Any], seed: int = 7) -> dict[str, Any]:  # fmt: skip
++    """Every scorecard metric of the candidate against the best, as a ratio (candidate / best, lower is better; for
++    queries over 5 s the difference) with a 95% bootstrap interval. Each resample draws queries with replacement and,
++    for every drawn query, its repetitions of each side with replacement and their median (the point estimate's
++    statistic), so the interval covers query mix and run-to-run noise. With only 3 repetitions the resampled median
++    is coarse, so a point estimate can sit just outside its interval.
++    Per-class time ratios are checked for regressions too. Verdict per metric: better (whole interval below 1),
++    worse (whole interval above 1 + REGRESS_TOL), else same."""
+     import random
+ 
+-    both = [q for q in cand if q in base and math.isfinite(cand[q]["s"]) and math.isfinite(base[q]["s"])]
+-    logs = [math.log(max(cand[q]["s"], 1e-3) / max(base[q]["s"], 1e-3)) for q in both]
+-    out: dict[str, Any] = {"paired": len(both)}
+-    if logs:
+-        rnd = random.Random(seed)
+-        boots = sorted(sum(rnd.choice(logs) for _ in logs) / len(logs) for _ in range(1000))
+-        out |= {"time_ratio": round(math.exp(sum(logs) / len(logs)), 3),
+-                "ratio_lo": round(math.exp(boots[24]), 3), "ratio_hi": round(math.exp(boots[974]), 3)}  # fmt: skip
+-    worst_t, worst_b = (None, 0.0), (None, 0.0)
+-    for c in {v["class"] for v in cand.values()}:
+-        bt = _q([v["s"] for v in base.values() if v["class"] == c], 0.95)
+-        ct = _q([v["s"] for v in cand.values() if v["class"] == c], 0.95)
+-        if bt and ct and math.isfinite(bt) and bt > 0.05:
+-            r = ct / bt
+-            if r > worst_t[1]:
+-                worst_t = (c, r)
+-        bb = _med([v["mb"] for v in base.values() if v["class"] == c and v["mb"] is not None])
+-        cb = _med([v["mb"] for v in cand.values() if v["class"] == c and v["mb"] is not None])
+-        if bb and cb is not None and bb > 0.1 and cb / bb > worst_b[1]:
+-            worst_b = (c, cb / bb)
+-    failed = worst_t[0] is not None and not math.isfinite(worst_t[1])  # a query of that class failed in a repetition
+-    out |= {"worst_p95_class": worst_t[0], "worst_p95_failed": failed,
+-            "worst_p95_ratio": round(worst_t[1], 3) if worst_t[0] and not failed else None,
+-            "worst_mb_class": worst_b[0], "worst_mb_ratio": round(worst_b[1], 3) if worst_b[0] else None}  # fmt: skip
+-    out["guards_ok"] = (
+-        not failed and (out["worst_p95_ratio"] or 0) <= P95_GUARD and (out["worst_mb_ratio"] or 0) <= BYTES_GUARD
+-    )
++    b, c = _byq(best_rows), _byq(cand_rows)
++    counted_ok = best_card.get("counts_valid", True) and cand_card.get("counts_valid", True)
++    qs = sorted(q for q in c if q in b and b[q]["s"] and c[q]["s"])
++    if not qs:
++        return {"paired": 0, "metrics": {}, "classes": {}, "better": [], "worse": [], "keep": False}
++    look = [i for i, q in enumerate(qs) if c[q]["class"] in LOOKUPS]
++    classes = sorted({c[q]["class"] for q in qs})
++    cls_of = [classes.index(c[q]["class"]) for q in qs]
++    mb_b = [_med(b[q]["mb"]) or 0.0 for q in qs]
++    mb_c = [_med(c[q]["mb"]) or 0.0 for q in qs]
++    rq_b = [_med(b[q]["req"]) or 0.0 for q in qs]
++    rq_c = [_med(c[q]["req"]) or 0.0 for q in qs]
++
++    def stats(idx: list[int], tb: list[float], tc: list[float]) -> dict[str, float]:
++        logs = [math.log(max(tc[k], 1e-3) / max(tb[k], 1e-3)) for k in range(len(idx))]
++        lk = [x for x, i in zip(logs, idx, strict=True) if i in look_set]
++        sc = [x for x, i in zip(logs, idx, strict=True) if i not in look_set]
++        out = {
++            "time_all": math.exp(sum(logs) / len(logs)),
++            "time_lookup": math.exp(sum(lk) / len(lk)) if lk else 1.0,
++            "time_scan": math.exp(sum(sc) / len(sc)) if sc else 1.0,
++            "p95_time": (_q(tc, 0.95) or 0) / max(_q(tb, 0.95) or 1e-3, 1e-3),
++            "over5": float(sum(t > SLOW_S for t in tc) - sum(t > SLOW_S for t in tb)),
++        }
++        if counted_ok:  # counts that are not valid (shared proxy) are left out, not compared
++            out["gb_read"] = sum(mb_c[i] for i in idx) / max(sum(mb_b[i] for i in idx), 1e-6)
++            out["requests"] = sum(rq_c[i] for i in idx) / max(sum(rq_b[i] for i in idx), 1e-6)
++        per: dict[int, list[float]] = {}
++        for x, i in zip(logs, idx, strict=True):
++            per.setdefault(cls_of[i], []).append(x)
++        for k, xs in per.items():
++            out[f"class:{classes[k]}"] = math.exp(sum(xs) / len(xs))
++        return out
++
++    look_set = set(look)
++    n = len(qs)
++    allidx = list(range(n))
++    point = stats(allidx, [_med(b[q]["s"]) or 0 for q in qs], [_med(c[q]["s"]) or 0 for q in qs])
++    rnd = random.Random(seed)
++    boots: dict[str, list[float]] = {}
++    for _ in range(BOOTS):
++        idx = [rnd.randrange(n) for _ in allidx]
++        s = stats(idx, [_resampled(rnd, b[qs[i]]["s"]) for i in idx], [_resampled(rnd, c[qs[i]]["s"]) for i in idx])
++        for k, v in s.items():
++            boots.setdefault(k, []).append(v)
++
++    def verdict(k: str, lo: float, hi: float) -> str:
++        if k == "over5":
++            return "better" if hi < 0 else "worse" if lo > 0 else "same"
++        return "better" if hi < 1 else "worse" if lo > 1 + REGRESS_TOL else "same"
++
++    metrics: dict[str, dict[str, Any]] = {}
++    cls: dict[str, dict[str, Any]] = {}
++    for k, v in point.items():
++        xs = sorted(boots.get(k, [v]))
++        lo, hi = xs[int(0.025 * len(xs))], xs[min(len(xs) - 1, int(0.975 * len(xs)))]
++        if k.startswith("class:") and len(xs) < BOOTS // 2:  # class too small to be drawn in most resamples
++            lo, hi = min(lo, v), max(hi, v)
++        row = {"value": round(v, 3), "lo": round(lo, 3), "hi": round(hi, 3), "verdict": verdict(k, lo, hi)}
++        if k.startswith("class:"):
++            name = k.removeprefix("class:")
++            mb = _med([_med(b[q]["s"]) or 0.0 for q in qs if c[q]["class"] == name]) or 0.0
++            mc = _med([_med(c[q]["s"]) or 0.0 for q in qs if c[q]["class"] == name]) or 0.0
++            row |= {"median_s": round(mb, 4), "cand_median_s": round(mc, 4)}
++            if row["verdict"] == "worse" and mc - mb < CLASS_MIN_S:
++                row["verdict"] = "minor"  # slower, but by less than CLASS_MIN_S in median: not a regression
++        (cls if k.startswith("class:") else metrics)[k.removeprefix("class:")] = row
++    for k, tol in FIXED_TOL.items():
++        x, y = best_card.get(k), cand_card.get(k)
++        if x and y is not None:
++            r = y / x
++            metrics[k] = {"value": round(r, 3), "lo": round(r, 3), "hi": round(r, 3),
++                          "verdict": "better" if r < 1 - tol else "worse" if r > 1 + tol else "same"}  # fmt: skip
++    trades = _trade(metrics)
++    better = [k for k in HEADLINE if metrics.get(k, {}).get("verdict") == "better"]
++    st = metrics.get("store_gb")
++    if st and st["value"] <= DECISIVE_SPACE:  # the space win pays for slower time and slower classes
++        for k in TIME_KEYS:
++            if metrics.get(k, {}).get("verdict") == "worse":
++                metrics[k]["verdict"] = "traded"
++                trades.append(f"{k} x{metrics[k]['value']} accepted for a {1 - st['value']:.0%} smaller store")
++        for k, x in cls.items():
++            if x["verdict"] == "worse":
++                x["verdict"] = "traded"
++                trades.append(f"class {k} x{x['value']} accepted for the smaller store")
++    worse = [k for k in metrics if metrics[k]["verdict"] == "worse"] + [
++        f"class {k}" for k in cls if cls[k]["verdict"] == "worse"
++    ]
++    counted = [k for k in HEADLINE if k in metrics and metrics[k]["verdict"] != "traded"]
++    decisive: list[str] = [k for k in ("over5", "time_all", "time_scan", "p95_time") if k in metrics and (
++        metrics[k]["hi"] < 0 if k == "over5" else metrics[k]["hi"] <= DECISIVE_TIME)]  # fmt: skip
++    if st and st["value"] <= DECISIVE_SPACE:
++        decisive.append("store_gb")
++    return {
++        "paired": n,
++        "metrics": metrics,
++        "classes": cls,
++        "better": better,
++        "worse": worse,
++        "counted": len(counted),
++        "trades": trades,
++        "decisive": decisive,
++        "keep": not worse and (len(better) > MOST * len(counted) or bool(decisive)),
++    }
++
++
++def _trade(m: dict[str, dict[str, Any]]) -> list[str]:
++    """Space against time, at SPACE_TIME. A store that grows by g is not counted worse when some time metric is
++    better (point estimate, and significantly) by at least SPACE_TIME * g; a time metric that is worse by d (point
++    estimate) is not counted worse when the store shrinks by at least d / SPACE_TIME. A traded metric is
++    marked 'traded': it does not count as better, and it no longer blocks KEEP. Index size follows the store (the
++    index is part of it). Correctness, queries over 5 s and per-class regressions are never traded."""
++    out: list[str] = []
++    st = m.get("store_gb")
++    if not st:
++        return out
++    gain = max((1 - m[k]["value"] for k in TIME_KEYS if k in m and m[k]["verdict"] == "better"), default=0.0)
++    if st["verdict"] == "worse":
++        g = st["value"] - 1
++        if gain >= SPACE_TIME * g:
++            st["verdict"] = "traded"
++            out.append(f"store +{g:.0%} bought with {gain:.0%} less time")
++    shrink = 1 - st["value"] if st["verdict"] == "better" else 0.0
++    for k in TIME_KEYS:
++        if k in m and m[k]["verdict"] == "worse":
++            d = m[k]["value"] - 1
++            if shrink >= d / SPACE_TIME:
++                m[k]["verdict"] = "traded"
++                out.append(f"{k} +{d:.0%} paid for with {shrink:.0%} less store")
++    ix = m.get("index_gb")
++    if ix and ix["verdict"] == "worse" and st["verdict"] != "worse" and gain >= SPACE_TIME * (st["value"] - 1):
++        ix["verdict"] = "traded"
++        out.append(f"index +{ix['value'] - 1:.0%} within the store trade")
+     return out
+ 
+ 
++def _why(v: dict[str, Any]) -> str:
++    m = v["metrics"]
++
++    def f(k: str) -> str:
++        x = m[k]
++        return f"{k} {x['value']} [{x['lo']}, {x['hi']}]"
++
++    s = ("decisive: " + ", ".join(v["decisive"]) + "; ") if v.get("decisive") else ""
++    s += f"better on {len(v['better'])} of {v['counted']}: " + (", ".join(f(k) for k in v["better"]) or "none")
++    if v.get("trades"):
++        s += "; traded: " + "; ".join(v["trades"])
++    if v["worse"]:
++        s += "; worse: " + ", ".join(f(k) if k in m else k for k in v["worse"])
++    return s
++
++
+ def _events(arm: Arm) -> list[dict[str, Any]]:
+-    p = arm.dir / "trace.jsonl"
+-    return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
++    return _jsonl(arm.dir / "trace.jsonl")
+ 
+ 
+ def score(exp: Experiment) -> dict[str, Any]:
+     m = exp.meta
+-    card: dict[str, Any] = {"id": exp.id, "scored": _now(), "version": 4, "slow_s": SLOW_S, "arms": {}}
+-    for a in exp.arms():
++    card: dict[str, Any] = {"id": exp.id, "scored": _now(), "version": 4, "slow_s": SLOW_S, "arms": {},
++                            "instrument": instrument_of(m)}  # fmt: skip
++    if m.get("counts_from"):
++        card["counts_from"] = m["counts_from"]
++    for a in exp.scored_arms():
+         arm = exp.arm(a)
+-        c = _arm_card(arm.rows(), _events(arm))
++        c = _arm_card(effective_rows(exp, a), _events(arm), counts_valid(exp, a))
+         c |= {k: m.get("arms", {}).get(a, {}).get(k) for k in ("store_gb", "index_gb")}
++        if m.get("counts_from"):
++            c["counts_from"] = m["counts_from"]
+         card["arms"][a] = c
+     parent = m.get("parent")
+     if parent and (ROOT / parent / "experiment.json").exists():
+         p = load(parent)
+-        prow = per_query(p.arm(p.arms()[0]).rows()) if p.arms() else {}
+-        card["vs_parent"] = {a: _vs(prow, per_query(exp.arm(a).rows())) for a in exp.arms()} if prow else {}
++        pc = json.loads((p.dir / "scorecard.json").read_text()) if (p.dir / "scorecard.json").exists() else None
++        if pc and p.arms() and instrument_of(p.meta) == instrument_of(m):  # no verdict across instruments
++            prow, pcard = effective_rows(p, p.primary()), next(iter(pc["arms"].values()))
++            card["vs_parent"] = {a: compare(prow, effective_rows(exp, a), pcard, card["arms"][a])
++                                 for a in exp.scored_arms()}  # fmt: skip
+     card["headline"] = {a: {k: c.get(k) for k in ("right", "queries", "over5_median", "over5_min", "over5_max",
+                                                    "lookup_median_s", "gb_read_total", "store_gb")}
+                         for a, c in card["arms"].items()}  # fmt: skip
+@@ -389,12 +666,31 @@ def markdown(card: dict[str, Any], meta: dict[str, Any]) -> str:
+         out += [f"Parent: {meta['parent']}", ""]
+     out += ["| arm | " + " | ".join(cols) + " |", "|---" * (len(cols) + 1) + "|"]
+     for a, c in card["arms"].items():
+-        out.append(f"| {a} | " + " | ".join("" if c.get(k) is None else str(c.get(k)) for k in cols) + " |")
++        out.append(
++            f"| {a} | "
++            + " | ".join(
++                ("n/a" if k in ("requests_total", "gb_read_total") and not c.get("counts_valid", True) else "")
++                if c.get(k) is None
++                else str(c.get(k))
++                for k in cols
++            )
++            + " |"
++        )
++    if card.get("counts_from"):
++        out += [
++            "",
++            f"Requests and GB read: counts from arm {card['counts_from']} (its proxy was used by this "
++            "experiment alone); times are from the main arm.",
++        ]
++    for a, c in card["arms"].items():
++        if not c.get("counts_valid", True):
++            out += ["", f"Requests and GB read of arm {a} are n/a: its proxy was shared with another run."]
+     for a, v in card.get("vs_parent", {}).items():
+-        out += ["", f"**{a} against {meta['parent']}**: time ratio {v.get('time_ratio')} "
+-                f"[{v.get('ratio_lo')}, {v.get('ratio_hi')}] over {v['paired']} queries; worst class p95 "
+-                f"{v['worst_p95_class']} x{v['worst_p95_ratio']}, MB {v['worst_mb_class']} x{v['worst_mb_ratio']}; "
+-                f"guards {'ok' if v['guards_ok'] else 'FAILED'}"]  # fmt: skip
++        out += ["", f"**{a} against {meta['parent']}** ({v['paired']} queries; ratio candidate/parent, lower is "
++                "better; 95% interval over queries and repetitions):", "",
++                "| metric | value | 95% interval | verdict |", "|---|---|---|---|"]  # fmt: skip
++        for k, x in list(v["metrics"].items()) + [(f"class {k}", x) for k, x in v["classes"].items()]:
++            out.append(f"| {k} | {x['value']} | [{x['lo']}, {x['hi']}] | {x['verdict']} |")
+     return "\n".join(out) + "\n"
+ 
+ 
+@@ -540,24 +836,6 @@ def passes(c: dict[str, Any]) -> bool:
+     return c["right"] == c["queries"] and c["queries"] > 0 and (c.get("peak_gb") or 0) <= BUDGET_GB
+ 
+ 
+-def better(c: dict[str, Any], v: dict[str, Any], b: dict[str, Any]) -> tuple[bool, str]:
+-    """Is the candidate card ``c`` (with ``v`` = its comparison with the current best) better than the best ``b``?
+-    In order: fewer queries over 5 s (median over repetitions); the same, and at least 10% fewer GB read from S3;
+-    the same, and the time ratio's whole 95% interval below 1. The per-class guards must hold in every case."""
+-    if not v.get("guards_ok", False):
+-        return False, f"guard: class {v.get('worst_p95_class')} p95 x{v.get('worst_p95_ratio')}, " \
+-                      f"{v.get('worst_mb_class')} MB x{v.get('worst_mb_ratio')}"  # fmt: skip
+-    if c["over5_median"] < b["over5_median"]:
+-        return True, f"over 5 s: {c['over5_median']} < {b['over5_median']}"
+-    if c["over5_median"] > b["over5_median"]:
+-        return False, f"over 5 s: {c['over5_median']} > {b['over5_median']}"
+-    if c["gb_read_total"] <= 0.9 * b["gb_read_total"]:
+-        return True, f"GB read {c['gb_read_total']} <= 0.9 x {b['gb_read_total']}"
+-    if (v.get("ratio_hi") or 2) < 1:
+-        return True, f"time ratio {v['time_ratio']} [{v['ratio_lo']}, {v['ratio_hi']}]"
+-    return False, "no clear gain"
+-
+-
+ def best() -> str | None:
+     p = ROOT / "best.json"
+     return str(json.loads(p.read_text())["id"]) if p.exists() else None
+@@ -565,7 +843,9 @@ def best() -> str | None:
+ 
+ def decide(eid: str) -> dict[str, Any]:
+     """KEEP (becomes the current best, its code is merged), DISCARD (stays on its branch) or CRASH (failed gates),
+-    against the current best. The first experiment that passes the gates becomes the best. Logged in decisions.jsonl."""
++    against the current best: KEEP needs a significant improvement on most headline metrics and no metric or query
++    class significantly worse (``compare``). The first experiment that passes the gates becomes the best.
++    Logged in decisions.jsonl."""
+     exp = load(eid)
+     card = json.loads((exp.dir / "scorecard.json").read_text())
+     c = next(iter(card["arms"].values()))
+@@ -577,9 +857,10 @@ def decide(eid: str) -> dict[str, Any]:
+     else:
+         b = load(cur)
+         bc = next(iter(json.loads((b.dir / "scorecard.json").read_text())["arms"].values()))
+-        v = _vs(per_query(b.arm(b.arms()[0]).rows()), per_query(exp.arm(exp.arms()[0]).rows()))
+-        ok, why = better(c, v, bc)
+-        status = "KEEP" if ok else "DISCARD"
++        same_instrument(b, exp)
++        v = compare(effective_rows(b, b.primary()), effective_rows(exp, exp.primary()), bc, c)
++        status, why = ("KEEP" if v["keep"] else "DISCARD"), _why(v)
++        (exp.dir / "vs_best.json").write_text(json.dumps({"best": cur} | v, indent=1))
+     if status == "KEEP":
+         (ROOT / "best.json").write_text(json.dumps({"id": eid, "since": _now()}))
+     out = {"id": eid, "at": _now(), "status": status, "why": why, "best_before": cur}
+@@ -604,3 +885,60 @@ def pareto() -> dict[str, dict[str, Any]]:
+             if p is not None and p >= 0 and (cls not in out or p < out[cls]["p95_s"]):
+                 out[cls] = {"id": d.name, "p95_s": p, "mb_median": x["mb_median"]}
+     return out
++
++
++def alive(pid: int) -> bool:
++    try:
++        os.kill(pid, 0)
++    except ProcessLookupError:
++        return False
++    except PermissionError:
++        return True
++    return True
++
++
++def stale() -> list[dict[str, Any]]:
++    """Queue entries marked running whose suite process is gone (stopped, killed, machine restarted): restart them
++    with ``python -m trace_db.bench.suite <id>``; finished query runs are kept and skipped."""
++    out = []
++    for e in queue():
++        if e.get("status") != "running":
++            continue
++        p = ROOT / e["id"] / "run.json"
++        pid = json.loads(p.read_text()).get("pid") if p.exists() else None
++        if not pid or not alive(int(pid)):
++            out.append(e)
++    return out
++
++
++MIN_REPS = 3
++
++
++def enough(eid: str, arm: str = "main") -> bool:
++    """After MIN_REPS repetitions, are more needed? No if there is no best to compare with yet, or if the comparison
++    with the current best is already settled: KEEP, or some metric or class significantly worse (more repetitions
++    narrow intervals, so they could only confirm it). Otherwise run up to the full count."""
++    cur = best()
++    if cur is None or cur == eid:
++        return True
++    exp, b = load(eid), load(cur)
++    bp = b.dir / "scorecard.json"
++    if not bp.exists() or not b.arms():
++        return True
++    bc = next(iter(json.loads(bp.read_text())["arms"].values()))
++    rows = effective_rows(exp, arm)
++    c = _arm_card(rows, [], counts_valid(exp, arm)) | {
++        k: exp.meta.get("arms", {}).get(arm, {}).get(k) for k in ("store_gb", "index_gb")}  # fmt: skip
++    if instrument_of(b.meta) != instrument_of(exp.meta):
++        return True  # nothing to compare with: keep measuring
++    v = compare(effective_rows(b, b.primary()), rows, bc, c)
++    return bool(v["keep"] or v["worse"])
++
++
++def use_counts(eid: str, arm: str) -> dict[str, Any]:
++    """Take requests and GB read of experiment ``eid`` from its extra ``arm`` (measured on a proxy of its own); times
++    and answers stay with the main arm. Rescores the experiment and, if it was already decided, re-evaluates the
++    decision against the best then (a KEEP is not changed unless the gates fail)."""
++    exp = load(eid)
++    exp._write_meta(exp.meta | {"counts_from": arm})
++    return score(exp)
+diff --git a/src/trace_db/bench/peaks.py b/src/trace_db/bench/peaks.py
+new file mode 100644
+index 0000000..7893e82
+--- /dev/null
++++ b/src/trace_db/bench/peaks.py
+@@ -0,0 +1,75 @@
++"""Per-query memory peak: a sampler of this process's footprint, with optional phase marks (stdlib only).
++
++``Sampler`` reads the process footprint (``memory.footprint``, the number guarded jobs are held to) every 20 ms
++while a query runs. ``mark(name)`` (a no-op when nobody samples) closes a phase: the highest footprint seen since
++the previous mark is kept under that name, so a pilot can say which phase holds the peak.
++"""
++
++from __future__ import annotations
++
++import os
++import threading
++import time
++from types import TracebackType
++
++from trace_db.bench import memory
++
++INTERVAL_S = 0.02
++CURRENT: Sampler | None = None
++
++
++class Sampler:
++    def __init__(self, interval: float = INTERVAL_S) -> None:
++        self.interval, self.pid = interval, os.getpid()
++        self.start_bytes = 0
++        self.peak_bytes = 0
++        self.phases: dict[str, int] = {}
++        self.seconds: dict[str, float] = {}
++        self._t = time.perf_counter()
++        self._phase_peak = 0
++        self._stop = threading.Event()
++        self._thread: threading.Thread | None = None
++
++    def _run(self) -> None:
++        while not self._stop.is_set():
++            self._sample()
++            self._stop.wait(self.interval)
++
++    def _sample(self) -> int:
++        n = memory.footprint(self.pid)
++        self.peak_bytes = max(self.peak_bytes, n)
++        self._phase_peak = max(self._phase_peak, n)
++        return n
++
++    def __enter__(self) -> Sampler:
++        global CURRENT
++        self.start_bytes = self.peak_bytes = self._phase_peak = memory.footprint(self.pid)
++        self._t = time.perf_counter()
++        CURRENT = self
++        self._thread = threading.Thread(target=self._run, daemon=True)
++        self._thread.start()
++        return self
++
++    def __exit__(self, *_a: type[BaseException] | BaseException | TracebackType | None) -> None:
++        global CURRENT
++        self.mark("rest")
++        self._stop.set()
++        if self._thread is not None:
++            self._thread.join()
++        self._sample()
++        CURRENT = None
++
++    def mark(self, name: str) -> None:
++        self._sample()
++        self.phases[name] = max(self.phases.get(name, 0), self._phase_peak)
++        now = time.perf_counter()
++        self.seconds[name] = self.seconds.get(name, 0.0) + now - self._t
++        self._t = now
++        self._phase_peak = memory.footprint(self.pid)
++
++
++def mark(name: str) -> None:
++    """Close the phase ``name`` of the query being sampled, if any."""
++    s = CURRENT
++    if s is not None:
++        s.mark(name)
+diff --git a/src/trace_db/bench/ports.py b/src/trace_db/bench/ports.py
+new file mode 100644
+index 0000000..0b599a0
+--- /dev/null
++++ b/src/trace_db/bench/ports.py
+@@ -0,0 +1,121 @@
++"""Machine-wide claims on proxy ports, so two experiments never share a delaying, counting proxy.
++
++A proxy on ``port`` also listens on ``port + 1`` (its counts), so a claim covers both. Counts are only valid when
++nobody else sends requests through the same proxy or resets its counters; one claim per proxy makes that checkable.
++
++A claim is ``<dir>/<port>.json`` with the owner (an experiment id or a tool name), the pid that holds it and the
++start time. A claim whose pid is gone is stale and may be taken over. A live proxy may be reused only by the claim's
++own owner (a resumed run) or when it is unclaimed and we pick it explicitly; a proxy nobody claimed is treated as
++someone else's and skipped when a port is chosen automatically.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import time
++from pathlib import Path
++from typing import Any
++
++DIR = Path(os.environ.get("TRACE_DB_PORTS_DIR", str(Path.home() / ".cache" / "trace_db" / "ports")))
++
++
++class PortBusy(RuntimeError):
++    pass
++
++
++def _alive(pid: int) -> bool:
++    try:
++        os.kill(pid, 0)
++    except ProcessLookupError:
++        return False
++    except PermissionError:
++        return True
++    return True
++
++
++def _read(port: int) -> dict[str, Any] | None:
++    try:
++        d: dict[str, Any] = json.loads((DIR / f"{port}.json").read_text())
++        return d
++    except (OSError, json.JSONDecodeError):
++        return None
++
++
++def listening(port: int) -> bool:
++    """A proxy already answers on this port's counts endpoint."""
++    from trace_db.bench import s3local
++
++    try:
++        s3local.counts(port=port)
++        return True
++    except OSError:
++        return False
++
++
++def claim_of(port: int) -> dict[str, Any] | None:
++    """The live claim that overlaps ``port`` and ``port + 1`` (its own file or a neighbour's), or None."""
++    for p in (port, port - 1, port + 1):
++        c = _read(p)
++        if c and _alive(int(c["pid"])):
++            return c
++    return None
++
++
++def claim(port: int, owner: str, pid: int | None = None) -> bool:
++    """Take ``port`` (and ``port + 1``) for ``owner``. False if a live other holder has it or a neighbour overlaps;
++    a stale claim (pid gone) is replaced. The same owner and pid may claim again."""
++    pid = os.getpid() if pid is None else pid
++    c = claim_of(port)
++    if c and not (c["owner"] == owner and int(c["pid"]) == pid and int(c["port"]) == port):
++        return False
++    DIR.mkdir(parents=True, exist_ok=True)
++    f = DIR / f"{port}.json"
++    body = json.dumps({"port": port, "owner": owner, "pid": pid, "started": time.time()})
++    if c is None:
++        f.unlink(missing_ok=True)  # stale or absent
++        try:
++            fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL)  # two claimers at once: one wins
++        except FileExistsError:
++            return False
++        with os.fdopen(fd, "w") as h:
++            h.write(body)
++    else:
++        f.write_text(body)
++    return True
++
++
++def release(port: int, owner: str, pid: int | None = None) -> None:
++    pid = os.getpid() if pid is None else pid
++    c = _read(port)
++    if c and c["owner"] == owner and int(c["pid"]) == pid:
++        (DIR / f"{port}.json").unlink(missing_ok=True)
++
++
++def holds(port: int, owner: str, pid: int | None = None) -> bool:
++    """This owner and pid still hold the claim (so the proxy's counts are exclusively theirs)."""
++    pid = os.getpid() if pid is None else pid
++    c = _read(port)
++    return bool(c and c["owner"] == owner and int(c["pid"]) == pid)
++
++
++def acquire(owner: str, preferred: int, *, strict: bool = False, limit: int = 200) -> tuple[int, bool]:
++    """Claim a port for ``owner``, starting at ``preferred`` and stepping by 2. Returns ``(port, reuse)``: reuse is
++    True when a live proxy already runs there that this owner left (a resume). A port with a live proxy that is not
++    ours, or a live claim of another owner, is skipped; with ``strict`` it is an error instead."""
++    for k in range(limit):
++        port = preferred + 2 * k
++        c = claim_of(port)
++        if c is None:
++            c_old = _read(port)  # a stale claim of ours: its proxy may still run
++            live = listening(port)
++            if live and not (c_old and c_old["owner"] == owner):
++                if strict:
++                    raise PortBusy(f"port {port} has a proxy nobody claimed")
++                continue
++            if claim(port, owner):
++                return port, live
++            continue
++        if strict:
++            raise PortBusy(f"port {port} is claimed by {c['owner']} (pid {c['pid']})")
++    raise PortBusy(f"no free proxy port from {preferred}")
+diff --git a/src/trace_db/bench/s3local.py b/src/trace_db/bench/s3local.py
+index fa57e81..2711dc5 100644
+--- a/src/trace_db/bench/s3local.py
++++ b/src/trace_db/bench/s3local.py
+@@ -2,8 +2,9 @@
+ 
+ The server runs in a macOS sandbox that only allows loopback connections, with credentials that exist only here;
+ the host's cloud credentials are never looked up. The proxy stands between a reader and the server, waits a fixed
+-time before it passes a request on, and counts requests and bytes. The delay is an assumption, not a measurement
+-of S3; results are reported together with it.
++time before it passes a request on, limits bandwidth and request rate by an explicit model (``MODEL``, instrument
++``s3-v5``), and counts requests and bytes. The model is an assumption, not a measurement of S3; results are
++reported together with it.
+ 
+     python -m trace_db.bench.s3local serve DIR [--delay-ms 30]
+ """
+@@ -12,6 +13,7 @@ from __future__ import annotations
+ 
+ import argparse
+ import asyncio
++import contextlib
+ import datetime
+ import hashlib
+ import hmac
+@@ -109,12 +111,29 @@ DUCK = {"autoinstall_known_extensions": "false", "autoload_known_extensions": "f
+ # ------------------------------------------------------------------------ proxy
+ 
+ 
++INSTRUMENT = "s3-v5"  # version of the simulated S3 (the model below); experiments are only comparable within one
++# The bandwidth model of the simulated S3, in one place (sources and reasoning: docs/BENCHMARK.md, "Simulated S3").
++MODEL: dict[str, float] = {
++    "first_byte_ms": 30.0,  # wait before each request is passed on (S3 first-byte latency, assumed)
++    "conn_mb_s": 90.0,  # one connection: ~85-100 MB/s per S3 GET (AWS performance guidance)
++    "total_mb_s": 2000.0,  # all connections: what this machine sustains; a 100 Gbit/s NIC would be 10000
++    "gets_per_s": 5500.0,  # GET/HEAD requests per second per prefix (AWS documented)
++}
++WORKERS = int(os.environ.get("TRACE_DB_PROXY_WORKERS", "6"))
++
++
+ class Proxy:
+-    def __init__(self, target: int, delay_ms: float, mbps: float = 0) -> None:
+-        self.target, self.delay_ms, self.mbps = target, delay_ms, mbps
+-        self.free_at = 0.0  # when the shared link can send again; 0 Mbit/s: no limit
++    """One worker of the proxy. Bytes go through three token buckets, each a "free at" time that the next reservation
++    starts from, so the result is deterministic: per connection (local), and for all connections and the GET rate
++    (``total`` and ``rate``, shared by every worker process, as ``multiprocessing.Value`` of a monotonic time)."""
++
++    def __init__(self, target: int, model: dict[str, float] | None = None, total: Any = None, rate: Any = None) -> None:
++        self.target, self.model = target, dict(MODEL if model is None else model)
++        self.total, self.rate = total or _Clock(), rate or _Clock()
+         self.n = {"requests": 0, "gets": 0, "heads": 0, "puts": 0, "bytes_out": 0, "bytes_in": 0}
+         self.kinds: dict[str, list[int]] = {}  # file kind (name without digits and suffix): [requests, bytes out]
++        self.log: list[list[Any]] = []  # per request since the last reset: [start ms, end ms, bytes out, file kind]
++        self.t0 = time.monotonic()
+ 
+     @staticmethod
+     def kind(head: bytes) -> str:
+@@ -127,14 +146,18 @@ class Proxy:
+         name = "".join(c for c in parts[-1].split(".", 1)[0] if not c.isdigit()).strip("-_")
+         return name or (parts[-2] if len(parts) > 1 else "other")
+ 
+-    async def _up(self, r: asyncio.StreamReader, w: asyncio.StreamWriter, cur: list[str] | None = None) -> None:
++    async def _up(self, r: asyncio.StreamReader, w: asyncio.StreamWriter, cur: list[Any] | None = None) -> None:
+         """Client to server, one request at a time: headers, then the body they announce."""
+         while head := await r.readuntil(b"\r\n\r\n"):
+             verb = head.split(b" ", 1)[0].decode()
+             fk = self.kind(head)
+             self.kinds.setdefault(fk, [0, 0])[0] += 1
++            now = time.monotonic()
++            rec: list[Any] = [round((now - self.t0) * 1000), round((now - self.t0) * 1000), 0, fk]
++            self.log.append(rec)
+             if cur is not None:
+                 cur[0] = fk
++                cur[1:] = [rec]
+             size, chunked = 0, False
+             for line in head.split(b"\r\n")[1:]:
+                 k, _, v = line.partition(b":")
+@@ -145,7 +168,10 @@ class Proxy:
+             kind = {"GET": "gets", "HEAD": "heads", "PUT": "puts"}.get(verb)
+             if kind:
+                 self.n[kind] += 1
+-            await asyncio.sleep(self.delay_ms / 1000)
++            wait = self.model["first_byte_ms"] / 1000
++            if verb in ("GET", "HEAD"):  # the request rate of the prefix: each request takes the next free slot
++                wait = max(wait, self.rate.take(1 / self.model["gets_per_s"]) - 1 / self.model["gets_per_s"])
++            await asyncio.sleep(wait)
+             w.write(head)
+             while chunked:  # every chunk: its size in hex, the bytes; the last is empty, then trailers
+                 line = await r.readuntil(b"\r\n")
+@@ -170,17 +196,24 @@ class Proxy:
+                 await w.drain()
+             await w.drain()
+ 
+-    async def _down(self, r: asyncio.StreamReader, w: asyncio.StreamWriter, cur: list[str] | None = None) -> None:
++    async def _down(self, r: asyncio.StreamReader, w: asyncio.StreamWriter, cur: list[Any] | None = None) -> None:
++        conn = _Clock()  # this connection's own bucket
+         while data := await r.read(1 << 20):
+             self.n["bytes_out"] += len(data)
+             if cur is not None:  # one request at a time on a connection: the bytes belong to its last request
+                 self.kinds.setdefault(cur[0], [0, 0])[1] += len(data)
+-            if self.mbps:  # one link for all readers: bytes wait their turn
+-                now = time.monotonic()
+-                self.free_at = max(now, self.free_at) + len(data) * 8 / (self.mbps * 1e6)
+-                await asyncio.sleep(self.free_at - now)
++                if len(cur) > 1:
++                    cur[1][2] += len(data)
++            m = self.model
++            wait = max(
++                conn.take(len(data) / (m["conn_mb_s"] * 1e6)), self.total.take(len(data) / (m["total_mb_s"] * 1e6))
++            )
++            if wait > 0.001:  # shorter debts are carried by the buckets, not slept
++                await asyncio.sleep(wait)
+             w.write(data)
+             await w.drain()
++            if cur is not None and len(cur) > 1:
++                cur[1][1] = round((time.monotonic() - self.t0) * 1000)
+ 
+     async def handle(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+         try:
+@@ -188,7 +221,7 @@ class Proxy:
+         except OSError:
+             w.close()
+             return
+-        cur = ["other"]
++        cur: list[Any] = ["other"]
+         tasks = [asyncio.create_task(self._up(r, uw, cur)), asyncio.create_task(self._down(ur, w, cur))]
+         _done, rest = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+         for t in rest:
+@@ -197,37 +230,276 @@ class Proxy:
+         for x in (w, uw):
+             x.close()
+ 
+-    async def control(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+-        """One line of JSON sets the delay or resets the counts; answers with the counts until then."""
+-        ask = json.loads(await r.readline())
+-        out = {**self.n, "delay_ms": self.delay_ms, "mbps": self.mbps, "kinds": self.kinds}
+-        w.write((json.dumps(out) + "\n").encode())
+-        if ask.get("reset"):
++    def command(self, reset: bool, model: dict[str, float] | None, log: bool = False) -> dict[str, Any]:
++        out = {**self.n, "kinds": self.kinds, "log": self.log if log else []}
++        if reset:
+             self.n = dict.fromkeys(self.n, 0)
+             self.kinds = {}
+-        self.delay_ms = float(ask.get("delay_ms", self.delay_ms))
+-        self.mbps = float(ask.get("mbps", self.mbps))
++            self.log = []
++            self.t0 = time.monotonic()
++        if model:
++            self.model |= model
++        return out
++
++
++class _Clock:
++    """A token bucket as a time: ``take(cost)`` books ``cost`` seconds of the resource and returns how long until the
++    booking is done. Local to a process unless ``value`` is a shared ``multiprocessing.Value``."""
++
++    def __init__(self, value: Any = None) -> None:
++        self.v = value
++        self.local = 0.0
++
++    def take(self, cost: float) -> float:
++        now = time.monotonic()  # one clock for all processes of the machine
++        if self.v is None:
++            start, self.local = max(now, self.local), max(now, self.local) + cost
++            return start + cost - now
++        with self.v.get_lock():
++            start = max(now, self.v.value)
++            self.v.value = start + cost
++        return float(start + cost - now)
++
++
++def _combine(parts: list[dict[str, Any]]) -> dict[str, Any]:
++    """Sum the counts of several workers (or of dead workers' checkpoints)."""
++    out: dict[str, Any] = {k: sum(r[k] for r in parts) for k in parts[0] if k not in ("kinds", "log")}
++    kinds: dict[str, list[int]] = {}
++    for r in parts:
++        for k, v in r["kinds"].items():
++            t = kinds.setdefault(k, [0, 0])
++            t[0] += v[0]
++            t[1] += v[1]
++    return out | {"kinds": kinds, "log": sorted(x for r in parts for x in r["log"])}
++
++
++ZERO: dict[str, Any] = {"requests": 0, "gets": 0, "heads": 0, "puts": 0, "bytes_out": 0, "bytes_in": 0,
++                        "kinds": {}, "log": []}  # fmt: skip
++CHECKPOINT_S = 0.25  # a worker writes its counts to disk this often (when they changed), so a dead worker's are kept
++
++
++def _checkpoint(p: Proxy, path: str) -> None:
++    tmp = path + ".tmp"
++    with open(tmp, "w") as f:
++        json.dump({"n": p.n, "kinds": p.kinds, "log": p.log}, f)
++    os.replace(tmp, path)
++
++
++def _worker(sock: socket.socket, target: int, model: dict[str, float], total: Any, rate: Any, pipe: Any,
++            parent: int, ckpt: str = "") -> None:  # fmt: skip
++    """One proxy process: accepts on the shared listening socket and answers the parent's commands on ``pipe``."""
++    signal.signal(signal.SIGHUP, signal.SIG_IGN)  # a hangup of the launching terminal/shell is not ours
++    with contextlib.suppress(OSError):
++        os.setsid()  # and the process group of that shell is not ours either
++
++    async def main() -> None:
++        p = Proxy(target, model, _Clock(total), _Clock(rate))
++        loop = asyncio.get_running_loop()
++        if ckpt:
++            _checkpoint(p, ckpt)
++
++        def cmd() -> None:
++            try:
++                reset, m, log = pipe.recv()
++            except EOFError:  # the parent closed its end: it is gone, or has replaced us
++                os._exit(0)
++            out = p.command(reset, m, log)
++            if ckpt and reset:
++                _checkpoint(p, ckpt)  # a reset must not be undone by a stale checkpoint after a crash
++            pipe.send(out)
++
++        loop.add_reader(pipe.fileno(), cmd)
++        srv = await asyncio.start_server(p.handle, sock=sock, limit=1 << 22)
++
++        async def watch() -> None:  # the parent is gone (killed): so are we
++            while os.getppid() == parent:
++                await asyncio.sleep(2)
++            os._exit(0)
++
++        async def flush() -> None:
++            last: tuple[int, ...] = ()
++            while True:
++                await asyncio.sleep(CHECKPOINT_S)
++                sig = (*p.n.values(), len(p.log))
++                if ckpt and sig != last:
++                    last = sig
++                    _checkpoint(p, ckpt)
++
++        await asyncio.gather(srv.serve_forever(), watch(), flush())
++
++    asyncio.run(main())
++
++
++RESTARTS = (
++    int(os.environ.get("TRACE_DB_PROXY_MAX_RESTARTS", "10")),
++    60.0,
++)  # more than this many restarts within this many seconds: give up (exit, free the port)
++
++
++def serve_proxy(port: int, model: dict[str, float] | None = None, workers: int = WORKERS, target: int = PORT) -> None:
++    """The proxy: ``workers`` processes accept on one socket (so one process is not the ceiling), share the total
++    throughput and request-rate buckets, and count separately; the counts on ``port + 1`` are their sums.
++
++    The parent supervises the workers: a dead one is reaped and replaced (its last checkpointed counts are banked, so
++    the sums stay right), each restart is logged to stderr with the exit code or signal, and if restarts keep
++    happening the parent exits non-zero so that the port is freed instead of staying claimed with no one serving."""
++    import multiprocessing as mp
++    import shutil
++    import tempfile
++
++    model = dict(MODEL if model is None else model)
++    ctx = mp.get_context("spawn")
++    sock = socket.socket()
++    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
++    sock.bind((HOST, port))
++    sock.listen(2048)
++    total, rate = ctx.Value("d", 0.0), ctx.Value("d", 0.0)
++    ckdir = tempfile.mkdtemp(prefix="s3proxy-")
++    state: dict[str, Any] = {"fatal": False, "gen": 0}
++    slots: list[dict[str, Any]] = []
++    banked: list[dict[str, Any]] = []  # checkpoints of dead workers since the last reset
++    restarts: list[float] = []
++    lock = threading.RLock()
++    main_thread = threading.current_thread() is threading.main_thread()
++    if main_thread:
++        signal.signal(signal.SIGHUP, signal.SIG_IGN)
++
++    def spawn(i: int) -> None:
++        state["gen"] += 1
++        mine, theirs = ctx.Pipe()
++        ck = os.path.join(ckdir, f"w{i}-{state['gen']}.json")
++        pr = ctx.Process(target=_worker, args=(sock, target, model, total, rate, theirs, os.getpid(), ck), daemon=True)
++        pr.start()
++        theirs.close()
++        slots[i] = {"proc": pr, "pipe": mine, "ck": ck}
++
++    def salvage(sl: dict[str, Any]) -> None:
++        try:
++            with open(sl["ck"]) as f:
++                banked.append(json.load(f))
++        except (OSError, ValueError):
++            pass  # died before its first checkpoint: it had counted nothing
++        sl["pipe"].close()
++
++    def supervise() -> None:
++        with lock:
++            for i in range(len(slots)):
++                sl = slots[i]
++                pr = sl["proc"]
++                if pr.is_alive():
++                    continue
++                pr.join(0)
++                code = pr.exitcode
++                why = f"signal {signal.Signals(-code).name}" if code is not None and code < 0 else f"exit code {code}"
++                now = time.monotonic()
++                restarts[:] = [t for t in restarts if now - t < RESTARTS[1]] + [now]
++                print(f"s3local proxy {port}: worker {i} (pid {pr.pid}) died: {why}; restarting", file=sys.stderr,
++                      flush=True)  # fmt: skip
++                salvage(sl)
++                if len(restarts) > RESTARTS[0]:
++                    print(f"s3local proxy {port}: workers keep dying; giving up", file=sys.stderr, flush=True)
++                    state["fatal"] = True
++                    if main_thread:
++                        os.kill(os.getpid(), signal.SIGTERM)
++                    return
++                spawn(i)
++
++    for i in range(workers):
++        slots.append({})
++        spawn(i)
++    if main_thread:
++
++        def term(*_: Any) -> None:  # daemon workers are stopped at exit
++            sys.exit(1 if state["fatal"] else 0)
++
++        signal.signal(signal.SIGTERM, term)
++
++    def watch() -> None:
++        while not state["fatal"]:
++            time.sleep(0.5)
++            supervise()
++
++    threading.Thread(target=watch, daemon=True).start()
++
++    def ask(reset: bool, m: dict[str, float] | None, log: bool) -> dict[str, Any]:
++        with lock:
++            supervise()
++            rs: list[dict[str, Any]] = []
++            for sl in list(slots):
++                try:
++                    sl["pipe"].send((reset, m, log))
++                    if not sl["pipe"].poll(10):
++                        raise TimeoutError
++                    rs.append(sl["pipe"].recv())
++                except (OSError, EOFError, TimeoutError):  # died just now: its checkpoint is banked by the next look
++                    sl["proc"].join(0.2)
++            supervise()
++            dead = [{**b["n"], "kinds": b["kinds"], "log": b["log"] if log else []} for b in banked]
++            if reset:
++                banked.clear()
++            return _combine(rs + dead or [ZERO])
++
++    async def control(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
++        """One line of JSON resets the counts or changes the model; answers with the counts until then."""
++        req = json.loads(await r.readline())
++        m = req.get("model") or {}
++        if "delay_ms" in req:
++            m = m | {"first_byte_ms": float(req["delay_ms"])}
++        got = await asyncio.get_running_loop().run_in_executor(
++            None, ask, bool(req.get("reset")), m or None, bool(req.get("log"))
++        )
++        model.update(m)
++        w.write(
++            (
++                json.dumps(got | {"delay_ms": model["first_byte_ms"], "model": model, "instrument": INSTRUMENT}) + "\n"
++            ).encode()
++        )
+         await w.drain()
+         w.close()
+ 
+-    async def serve(self, port: int) -> None:
+-        a = await asyncio.start_server(self.handle, HOST, port, limit=1 << 22)
+-        b = await asyncio.start_server(self.control, HOST, port + 1)
+-        await asyncio.gather(a.serve_forever(), b.serve_forever())
++    async def main() -> None:
++        srv = await asyncio.start_server(control, HOST, port + 1)
++        await srv.serve_forever()
++
++    try:
++        asyncio.run(main())
++    finally:
++        shutil.rmtree(ckdir, ignore_errors=True)
+ 
+ 
+ def counts(reset: bool = False, delay_ms: float | None = None, port: int = PROXY,
+-           mbps: float | None = None) -> dict[str, Any]:  # fmt: skip
++           model: dict[str, float] | None = None, log: bool = False) -> dict[str, Any]:  # fmt: skip
+     import socket
+ 
+-    ask: dict[str, Any] = {"reset": reset, **({} if delay_ms is None else {"delay_ms": delay_ms}),
+-                           **({} if mbps is None else {"mbps": mbps})}  # fmt: skip
++    ask: dict[str, Any] = {"reset": reset, "log": log, **({} if delay_ms is None else {"delay_ms": delay_ms}),
++                           **({} if model is None else {"model": model})}  # fmt: skip
+     with socket.create_connection((HOST, port + 1), timeout=10) as s:
+         s.sendall((json.dumps(ask) + "\n").encode())
+         out: dict[str, Any] = json.loads(s.makefile().readline())
+     return out
+ 
+ 
++def healthy(port: int = PROXY, timeout: float = 3.0, tries: int = 3) -> bool:
++    """Does the proxy on ``port`` answer a data request (any HTTP status) and the counts port, within ``timeout`` s?
++    Several tries, since each request goes to one of the workers."""
++    import http.client
++
++    try:
++        counts(port=port)
++        for _ in range(tries):
++            c = http.client.HTTPConnection(HOST, port, timeout=timeout)
++            try:
++                c.request("HEAD", "/")
++                c.getresponse().read()
++            except (http.client.RemoteDisconnected, ConnectionResetError):
++                pass  # a worker answered by closing: the server behind the proxy is down, the proxy is not
++            finally:
++                c.close()
++    except (OSError, ValueError, http.client.HTTPException):
++        return False
++    return True
++
++
+ # ------------------------------------------------------------------------ server
+ 
+ 
+@@ -268,7 +540,7 @@ def serve(directory: Path, delay_ms: float) -> None:
+             else:
+                 raise SystemExit("server did not answer")
+             print(f"ready: s3 on {PORT}, delayed by {delay_ms} ms on {PROXY}", flush=True)
+-            asyncio.run(Proxy(PORT, delay_ms).serve(PROXY))
++            serve_proxy(PROXY, MODEL | {"first_byte_ms": delay_ms})
+         finally:
+             server.terminate()
+             try:
+@@ -420,23 +692,45 @@ class Place:
+             return sum(ex.map(one, files))
+ 
+ 
+-def proxy(port: int, delay_ms: float, mbps: float = 0) -> None:
+-    """One more delaying, counting proxy in front of the running server, on ``port`` (counts on ``port + 1``).
++def proxy(port: int, delay_ms: float, owner: str | None = None, model: dict[str, float] | None = None) -> None:
++    """One more delaying, counting, bandwidth-limited proxy in front of the running server, on ``port`` (counts on
++    ``port + 1``).
+ 
+-    Each benchmark job gets its own, so jobs that run at the same time do not mix their counts."""
+-    asyncio.run(Proxy(PORT, delay_ms, mbps).serve(port))
++    Each benchmark job gets its own, so jobs that run at the same time do not mix their counts. With ``owner`` the
++    port is claimed in the machine-wide registry (``ports``) for as long as the proxy runs; a port someone else holds
++    is refused."""
++    m = (MODEL if model is None else model) | {"first_byte_ms": delay_ms}
++    if owner is None:
++        serve_proxy(port, m)
++        return
++    from trace_db.bench import ports
++
++    if not ports.claim(port, owner):
++        raise SystemExit(f"port {port} is claimed by someone else")
++    try:
++        serve_proxy(port, m)
++    finally:
++        ports.release(port, owner)
+ 
+ 
+ def main() -> None:
+     ap = argparse.ArgumentParser()
+     ap.add_argument("cmd", choices=["serve", "proxy"])
+     ap.add_argument("directory", type=Path, nargs="?")
+-    ap.add_argument("--delay-ms", type=float, default=30.0)
++    ap.add_argument("--delay-ms", type=float, default=MODEL["first_byte_ms"])
+     ap.add_argument("--port", type=int, default=PROXY)
+-    ap.add_argument("--mbps", type=float, default=0)
++    ap.add_argument("--conn-mb-s", type=float, default=MODEL["conn_mb_s"])
++    ap.add_argument("--total-mb-s", type=float, default=MODEL["total_mb_s"])
++    ap.add_argument("--gets-per-s", type=float, default=MODEL["gets_per_s"])
++    ap.add_argument("--owner", help="claim the port in the port registry under this name (experiment id or tool)")
+     a = ap.parse_args()
+     if a.cmd == "proxy":
+-        proxy(a.port, a.delay_ms, a.mbps)
++        proxy(
++            a.port,
++            a.delay_ms,
++            a.owner,
++            MODEL | {"conn_mb_s": a.conn_mb_s, "total_mb_s": a.total_mb_s, "gets_per_s": a.gets_per_s},
++        )
+     elif a.directory is None:
+         raise SystemExit("serve needs a directory")
+     else:
+diff --git a/src/trace_db/bench/suite.py b/src/trace_db/bench/suite.py
+index 4dc8c88..59fa94a 100644
+--- a/src/trace_db/bench/suite.py
++++ b/src/trace_db/bench/suite.py
+@@ -3,25 +3,30 @@
+ One experiment = one candidate store/reader configuration ("arm"), measured the same way every time:
+ 
+ - the S3 server must be running (``s3local serve``); each experiment starts its own proxy (30 ms per request, no
+-  bandwidth limit, as in the report) on its own port, so experiments that run at the same time do not mix counts;
++  bandwidth limit, as in the report) on its own port, claimed machine-wide (``ports``) for the experiment, so
++  experiments that run at the same time never share a proxy and do not mix counts; each job event records whether
++  the proxy was still exclusively ours (``exclusive``), and counts of a shared one are scored as n/a;
+ - ``reps`` repetitions (default 5); every repetition runs the queries in chunks, each chunk a fresh guarded process
+   with the report's tuned S3 settings (12 threads, DuckDB 5 GB, process limit 14.4 GB);
+ - every query runs twice in a row and the second run counts, as in the report; the first is kept as ``s_first``;
+ - a chunk that is stopped (memory) is retried one query per process; a query that still fails is a failed row;
+ - each row: qid, class, variant, rep, s, s_first, right (digest equals the frozen answer), digest, error, requests,
+-  mb and requests/MB by file kind for the counted run. Nothing else is kept (no answers, no copied logs).
++  mb and requests/MB by file kind for the counted run, and the process peak (peak_gb, sampled) during it.
++  Nothing else is kept (no answers, no copied logs).
+ """
+ 
+ from __future__ import annotations
+ 
++import contextlib
+ import json
+ import os
+ import subprocess
+ import sys
+ import time
++from pathlib import Path
+ from typing import Any
+ 
+-from trace_db.bench import guarded, ledger, paths, s3local
++from trace_db.bench import guarded, ledger, paths, peaks, ports, s3local
+ from trace_db.bench.memory import GB
+ 
+ QUERIES = paths.SHARED / "workload" / "v3-full" / "queries.json"
+@@ -38,10 +43,19 @@ def _connect(spec: dict[str, Any], port: int) -> Any:
+     from trace_db.bench.adapters.parquet_indexed import IndexedConn
+     from trace_db.bench.adapters.parquet_unnested import UnnestedConn
+ 
++    st = spec.get("settings", {})
++    IndexedConn.POOL = int(st.get("pool", 16))
++    IndexedConn.REQUESTS = int(st.get("s3_requests", 64))
++    IndexedConn.ERRTEXT = bool(st.get("errtext", False))
+     if spec["reader"] == "indexed":
+         conn: Any = IndexedConn(spec["root"], "warm", THREADS, DUCK_GB, port)
+     else:
+         UnnestedConn.LOCAL = dict(spec.get("local", {}))
++        UnnestedConn.BLOCKED = bool(st.get("blocked", False))
++        UnnestedConn.PIPELINE = bool(st.get("pipeline", False))
++        UnnestedConn.CPU = int(st.get("cpu_threads", 12))
++        UnnestedConn.BUDGET = int(float(st.get("budget_mb", 256)) * (1 << 20))
++        UnnestedConn.SPAN = int(float(st.get("span_mb", 8)) * (1 << 20))
+         conn = UnnestedConn(spec["root"], "warm", THREADS, DUCK_GB, port)
+     conn.con.execute(FOOTERS)
+     return conn
+@@ -57,19 +71,35 @@ def _job(a: dict[str, Any]) -> int:
+     for q in a["queries"]:
+         row: dict[str, Any] = {"qid": q["qid"], "class": q["class"], "variant": q["params"].get("variant"),
+                                "rep": a["rep"], "error": None}  # fmt: skip
+-        times: list[float] = []
+-        n: dict[str, Any] = {}
+-        for _ in range(2):
++
++        sample: dict[str, Any] = {}
++
++        def once(q: dict[str, Any] = q, sample: dict[str, Any] = sample) -> tuple[float, str | None, str | None]:
+             s3local.counts(reset=True, port=port)
+             t0 = time.perf_counter()
+-            try:
+-                raw = conn.run(q)
+-                times.append(round(time.perf_counter() - t0, 4))
+-                row["digest"] = digest(workload_pool.normalize(q["class"], raw))
+-            except Exception as e:  # an engine's own error is a result
+-                times.append(round(time.perf_counter() - t0, 4))
+-                row |= {"digest": None, "error": f"{type(e).__name__}: {e}"[:200]}
+-            n = s3local.counts(port=port)
++            with peaks.Sampler() as sm:
++                try:
++                    raw = conn.run(q)
++                    out: tuple[float, str | None, str | None] = (
++                        round(time.perf_counter() - t0, 4),
++                        digest(workload_pool.normalize(q["class"], raw)),
++                        None,
++                    )
++                except Exception as e:  # an engine's own error is a result
++                    out = round(time.perf_counter() - t0, 4), None, f"{type(e).__name__}: {e}"[:200]
++            sample.update(sm.__dict__)
++            return out
++
++        first, _, _ = once()  # warm-up run; the second counts, as in the report
++        retries = 0
++        while True:  # a transient S3 failure is retried (twice), not counted
++            t, d, err = once()
++            n = s3local.counts(port=port, log=True)
++            if err is None or not ledger.transient({"error": err}) or retries == 2:
++                break
++            retries += 1
++        row |= {"digest": d, "error": err, "retries": retries}
++        times = [first, t]
+         row |= {
+             "s": times[1],
+             "s_first": times[0],
+@@ -77,60 +107,226 @@ def _job(a: dict[str, Any]) -> int:
+             "requests": n["requests"],
+             "mb": round(n["bytes_out"] / 1e6, 2),
+             "kinds": {k: [v[0], round(v[1] / 1e6, 2)] for k, v in n.get("kinds", {}).items()},
++            # process footprint sampled every 20 ms during the counted run (GB); the start is what earlier queries
++            # of the same process left behind
++            "peak_gb": round(sample["peak_bytes"] / GB, 2),
++            "start_gb": round(sample["start_bytes"] / GB, 2),
+         }
++        if os.environ.get("TRACE_DB_PHASES"):  # pilots: highest footprint of each phase of the query (GB)
++            row["phases"] = {k: round(v / GB, 2) for k, v in sample["phases"].items()}
++            row["phase_s"] = {k: round(v, 2) for k, v in sample["seconds"].items()}
+         arm.query(row)
++        arm.requests(q["qid"], a["rep"], n.get("log", []))
+     conn.close()
+     return len(a["queries"])
+ 
+ 
+-def _proxy(port: int) -> subprocess.Popen[bytes]:
++def _proxy(owner: str, port: int, *, strict: bool = False) -> tuple[subprocess.Popen[bytes] | None, int]:
++    """Claim a proxy port for ``owner`` (the experiment) and make sure a proxy runs on it. Returns the proxy process
++    (None if one this experiment left behind is reused) and the port actually used: the first free unclaimed port
++    from ``port`` on. A proxy someone else claimed, or that nobody claimed, is never shared (``strict``: an error)."""
++    port, reuse = ports.acquire(owner, port, strict=strict)
++    if reuse:
++        return None, port
+     p = subprocess.Popen([sys.executable, "-m", "trace_db.bench.s3local", "proxy", "--port", str(port)],
+-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)  # fmt: skip
++                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)  # fmt: skip
++    if not _wait_up(port):
++        p.kill()
++        ports.release(port, owner)
++        raise SystemExit(f"proxy on {port} did not start")
++    return p, port
++
++
++def _wait_up(port: int) -> bool:
+     for _ in range(50):
+         try:
+             s3local.counts(port=port)
+-            return p
++            return True
+         except OSError:
+             time.sleep(0.2)
+-    p.kill()
+-    raise SystemExit(f"proxy on {port} did not start")
++    return False
++
++
++def _stop_proxy(proxy: subprocess.Popen[bytes] | None, port: int) -> None:
++    """Stop whatever serves ``port`` (our handle, or by listener when the proxy was left by an earlier run)."""
++    if proxy is not None:
++        proxy.terminate()
++        try:
++            proxy.wait(5)
++        except subprocess.TimeoutExpired:
++            proxy.kill()
++            proxy.wait()
++    out = subprocess.run(["lsof", "-t", "-a", f"-iTCP:{port}-{port + 1}", "-sTCP:LISTEN"], capture_output=True,
++                         text=True).stdout  # fmt: skip
++    for pid in out.split():  # a parent whose workers died, or workers that outlived it
++        with contextlib.suppress(OSError):
++            os.kill(int(pid), 9)
++    for _ in range(50):
++        if not ports.listening(port):
++            return
++        time.sleep(0.2)
++
++
++def ensure_proxy(proxy: subprocess.Popen[bytes] | None, port: int, owner: str,
++                 log: ledger.Arm | None = None) -> tuple[subprocess.Popen[bytes] | None, bool]:  # fmt: skip
++    """Check the proxy with a cheap request (a few seconds); if it does not answer, restart it on the same port (we
++    own the claim) and record a ``proxy_restart`` event. Returns the proxy process and whether it was restarted."""
++    if s3local.healthy(port):
++        return proxy, False
++    t0 = time.time()
++    _stop_proxy(proxy, port)
++    p = subprocess.Popen([sys.executable, "-m", "trace_db.bench.s3local", "proxy", "--port", str(port)],
++                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)  # fmt: skip
++    ok = _wait_up(port) and s3local.healthy(port)
++    if log is not None:
++        log.event("proxy_restart", port=port, ok=ok, seconds=round(time.time() - t0, 1), pid=p.pid)
++    if not ok:
++        p.kill()
++        raise SystemExit(f"proxy on {port} could not be restarted")
++    return p, True
++
++
++def _requeue_if_proxy_died(proxy: subprocess.Popen[bytes] | None, port: int, owner: str, log: ledger.Arm, rep: int,
++                           chunk: list[dict[str, Any]], a: dict[str, Any],
++                           limits: guarded.Limits) -> subprocess.Popen[bytes] | None:  # fmt: skip
++    """After a job: if the proxy is down now, the failed queries of the job failed because of it, not the reader's:
++    mark them transient (a resume reruns them), restart the proxy, and run them again once."""
++    if s3local.healthy(port):
++        return proxy
++    qids = {q["qid"] for q in chunk}
++    bad = [r for r in ledger.dedupe(log.rows()) if r.get("rep") == rep and r["qid"] in qids and r.get("error")
++           and not ledger.transient(r)]  # fmt: skip
++    for r in bad:
++        log.query({"qid": r["qid"], "class": r["class"], "variant": r.get("variant"), "rep": rep, "s": None,
++                   "right": False, "digest": None,
++                   "error": f"TimeoutError: simulated S3 proxy was down ({r['error'][:100]})"})  # fmt: skip
++    proxy, _ = ensure_proxy(proxy, port, owner, log)
++    again = [q for q in chunk if q["qid"] in {r["qid"] for r in bad}]
++    if again:
++        _guarded(guarded.Job(f"{owner}-{rep}-redo", a | {"queries": again}, int(13 * GB)), limits)
++    return proxy
++
++
++def _peaks(arm: ledger.Arm) -> dict[str, float]:
++    """Largest measured peak (GB) per chunk, keyed by its first qid (and by its index, for older events)."""
++    out: dict[str, float] = {}
++    for e in ledger._jsonl(arm.dir / "trace.jsonl"):
++        if e.get("kind") == "job" and e.get("peak_gb") is not None and e.get("status") == "ok" and "qid" not in e:
++            for k in (e.get("first"), f"#{e.get('chunk')}"):
++                if k:
++                    out[k] = max(out.get(k, 0.0), e["peak_gb"])
++    return out
++
++
++def _estimate(seen: dict[str, float], first: str, i: int) -> int:
++    """Reserve 1.5x what this chunk used before (at least 1 GB); 13 GB for a chunk never measured."""
++    p = seen.get(first, seen.get(f"#{i}"))
++    return int(13 * GB) if p is None else int(max(1.0, 1.5 * p) * GB)
++
++
++def _guarded(job: guarded.Job, limits: guarded.Limits) -> guarded.Result:
++    """One job; if the machine runs short of memory (all jobs stopped), wait and try again instead of dying."""
++    while True:
++        try:
++            (r,) = guarded.run(_job, [job], limits)
++            return r
++        except guarded.LowMemory:
++            time.sleep(60)
++
++
++TIMED = 2  # timed runs (suites, pilots) at once on this machine
++
++
++def _timed_others() -> set[int]:
++    """Processes of other timed runs: registered ones, plus suite processes started before registration existed."""
++    d = guarded.SHARED / "timed"
++    pids = set()
++    for f in d.glob("*") if d.exists() else []:
++        pid = int(f.name)
++        if pid != os.getpid() and guarded._alive(pid):
++            pids.add(pid)
++        elif pid != os.getpid():
++            f.unlink(missing_ok=True)
++    out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
++    mains = set()
++    for line in out.splitlines():
++        p, _, cmd = line.strip().partition(" ")
++        exe, _, rest = cmd.partition(" ")
++        if "python" in exe.rsplit("/", 1)[-1] and rest.startswith("-m trace_db.bench.suite"):
++            mains.add(int(p))
++    mains -= {os.getpid()}
++    return pids | {p for p in mains if not (d / str(p)).exists()}
++
++
++def _take_timed_slot() -> Path:
++    """Wait until fewer than TIMED other timed runs are going, then hold a slot (released by ``unlink``)."""
++    d = guarded.SHARED / "timed"
++    d.mkdir(parents=True, exist_ok=True)
++    while len(_timed_others()) >= TIMED:
++        time.sleep(30)
++    f = d / str(os.getpid())
++    f.write_text("")
++    return f
+ 
+ 
+ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, port: int = 8400,
+-        only: list[str] | None = None) -> None:  # fmt: skip
+-    """Run the suite into the experiment's arm (``ledger.start`` must have made the experiment)."""
++        only: list[str] | None = None, strict: bool = False) -> int:  # fmt: skip
++    """Run the suite into the experiment's arm (``ledger.start`` must have made the experiment). Returns the proxy
++    port used (the first free one from ``port``; also written to run.json)."""
+     exp = ledger.load(exp_id)
+     qs = [q for q in queries() if not only or q["qid"] in only]
+-    proxy = _proxy(port)
++    os.environ["TRACE_DB_NICE"] = "0"  # timed: normal CPU priority, never paused by the governor
++    slot = _take_timed_slot()
++    proxy, port = _proxy(exp_id, port, strict=strict)
++    rj = ledger.ROOT / exp_id / ("run.json" if arm == "main" else f"run-{arm}.json")
++    rj.write_text(json.dumps((json.loads(rj.read_text()) if rj.exists() else {"pid": os.getpid(), "at": time.time()})
++                             | {"port": port, "arm": arm}))  # fmt: skip
+     limits = guarded.Limits(budget=int(PROCESS_GB * GB), min_free=8 * GB, workers=1)
++    log = exp.arm(arm)
+     try:
+         for rep in range(reps):
+-            done = {r["qid"] for r in exp.arm(arm).rows() if r.get("rep") == rep}
++            done = {r["qid"] for r in ledger.dedupe(log.rows()) if r.get("rep") == rep and not ledger.transient(r)}
+             todo = [q for q in qs if q["qid"] not in done]
+-            exp.arm(arm).event("rep", rep=rep, todo=len(todo), load=os.getloadavg()[0])
++            log.event("rep", rep=rep, todo=len(todo), load=os.getloadavg()[0])
++            seen = _peaks(log)
+             for i in range(0, len(todo), CHUNK):
+                 chunk = todo[i : i + CHUNK]
+                 a = {"exp": exp_id, "arm": arm, "spec": spec, "port": port, "rep": rep}
+-                (r,) = guarded.run(
+-                    _job, [guarded.Job(f"{exp_id}-{rep}-{i}", a | {"queries": chunk}, int(13 * GB))], limits
+-                )
+-                exp.arm(arm).event("job", rep=rep, chunk=i, status=r.status, peak_gb=round(r.peak / GB, 2))
++                proxy, _ = ensure_proxy(proxy, port, exp_id, log)
++                est = _estimate(seen, chunk[0]["qid"], i if len(todo) == len(qs) else -1)  # same split only
++                r = _guarded(guarded.Job(f"{exp_id}-{rep}-{i}", a | {"queries": chunk}, est), limits)
++                log.event("job", rep=rep, chunk=i, first=chunk[0]["qid"], status=r.status,
++                          peak_gb=round(r.peak / GB, 2), reserved_gb=round(est / GB, 1),
++                          load=round(os.getloadavg()[0], 1), port=port,
++                          instrument=s3local.INSTRUMENT, exclusive=ports.holds(port, exp_id))  # fmt: skip
++                proxy = _requeue_if_proxy_died(proxy, port, exp_id, log, rep, chunk, a, limits)
+                 if r.status == "ok":
+                     continue
+-                have = {x["qid"] for x in exp.arm(arm).rows() if x.get("rep") == rep}
++                have = {x["qid"] for x in ledger.dedupe(log.rows()) if x.get("rep") == rep and not ledger.transient(x)}
+                 for q in (q for q in chunk if q["qid"] not in have):
+-                    (r1,) = guarded.run(_job, [guarded.Job(q["qid"], a | {"queries": [q]}, int(13 * GB))], limits)
+-                    exp.arm(arm).event("job", rep=rep, qid=q["qid"], status=r1.status, peak_gb=round(r1.peak / GB, 2))
++                    proxy, _ = ensure_proxy(proxy, port, exp_id, log)
++                    r1 = _guarded(guarded.Job(q["qid"], a | {"queries": [q]}, int(13 * GB)), limits)
++                    log.event("job", rep=rep, qid=q["qid"], status=r1.status, peak_gb=round(r1.peak / GB, 2),
++                              port=port, instrument=s3local.INSTRUMENT,
++                              exclusive=ports.holds(port, exp_id))  # fmt: skip
+                     if r1.status != "ok":
+-                        exp.arm(arm).query({"qid": q["qid"], "class": q["class"], "variant": q["params"].get("variant"),
+-                                            "rep": rep, "s": None, "right": False, "digest": None,
+-                                            "error": f"{r1.status}: {str(r1.value)[:150]}"})  # fmt: skip
++                        log.query({"qid": q["qid"], "class": q["class"], "variant": q["params"].get("variant"),
++                                   "rep": rep, "s": None, "right": False, "digest": None,
++                                   "error": f"{r1.status}: {str(r1.value)[:150]}"})  # fmt: skip
++            if rep + 1 >= ledger.MIN_REPS and rep + 1 < reps and not only and ledger.enough(exp_id, arm):
++                log.event("stop", after_reps=rep + 1, why="comparison settled or nothing to compare with")
++                break
+     finally:
+-        proxy.terminate()
++        slot.unlink(missing_ok=True)
++        if proxy:
++            proxy.terminate()  # the proxy may have been restarted: this is the current one
++            ports.release(port, exp_id)  # a reused proxy keeps its claim (stale once we exit): the next resume takes it
++    return port
+ 
+ 
+ def launch(exp_id: str, title: str, question: str, spec: dict[str, Any], *, parent: str | None, store_gb: float,
+-           index_gb: float, reps: int = 5, port: int = 8400) -> dict[str, Any]:  # fmt: skip
++           index_gb: float, reps: int = 5, port: int = 8400,
++           remeasure_of: str | None = None) -> dict[str, Any]:  # fmt: skip
+     """Make the experiment, mark it running in the queue, run the suite, score it and decide keep or discard."""
+     if (ledger.ROOT / exp_id / "experiment.json").exists():
+         exp = ledger.load(exp_id)  # resume: repetitions and chunks already written are skipped
+@@ -138,28 +334,57 @@ def launch(exp_id: str, title: str, question: str, spec: dict[str, Any], *, pare
+         exp = ledger.start(title, question, {"main": spec | {"store_gb": store_gb, "index_gb": index_gb}},
+                            parent=parent, queries=QUERIES, exp_id=exp_id, total=reps * len(queries()),
+                            command=[sys.executable, "-m", "trace_db.bench.suite", exp_id])  # fmt: skip
++    (ledger.ROOT / exp_id / "run.json").write_text(json.dumps({"pid": os.getpid(), "port": port, "at": time.time()}))
+     ledger.set_status(exp_id, "running", started=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+-    run(exp_id, spec, reps=reps, port=port)
+-    while parent and not (ledger.ROOT / parent / "scorecard.json").exists():  # decide only against a decided parent
++    run(exp_id, spec, reps=reps, port=port)  # run.json gets the port actually claimed
++    # decide only against a decided parent
++    while parent and not remeasure_of and not (ledger.ROOT / parent / "scorecard.json").exists():
+         time.sleep(60)
+     card = ledger.score(exp)
++    if remeasure_of:  # same code on a new instrument: scored, not judged; the best's re-measure is the new best
++        why = f"REMEASURE of {remeasure_of} on {ledger.instrument_of(exp.meta)}"
++        if ledger.best() == remeasure_of:
++            (ledger.ROOT / "best.json").write_text(json.dumps({"id": exp_id, "since": ledger._now()}))
++            why += "; current best on this instrument"
++        exp.finish(why)
++        ledger.set_status(exp_id, "done", finished=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
++                          decision="REMEASURE")  # fmt: skip
++        return card
+     d = ledger.decide(exp_id)
+     exp.finish(f"{d['status']}: {d['why']}")
+     ledger.set_status(exp_id, "done", finished=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), decision=d["status"])
+     return card
+ 
+ 
++def run_arm(exp_id: str, arm: str, reps: int, port: int) -> int:
++    """Measure an extra arm of a finished experiment (same store and reader as ``main``), for example one only to
++    count requests and bytes on a proxy of its own. Not scored or decided here: ``ledger.use_counts`` does that."""
++    exp = ledger.load(exp_id)
++    meta = exp.meta
++    own = meta["arms"].get(arm) or meta["arms"]["main"]
++    spec = {k: v for k, v in own.items() if k not in ("store_gb", "index_gb")}
++    if arm not in meta["arms"]:
++        exp._write_meta(meta | {"arms": meta["arms"] | {arm: meta["arms"]["main"]}})
++    return run(exp_id, spec, arm=arm, reps=reps, port=port)
++
++
+ def main() -> None:
+     import argparse
+ 
++    os.environ["TRACE_DB_NICE"] = "0"  # timed runs keep normal priority; builds and pilots run below them
++
+     ap = argparse.ArgumentParser(description="run the v4 suite for one queued experiment")
+     ap.add_argument("exp")
+     ap.add_argument("--port", type=int, default=8400)
+     ap.add_argument("--reps", type=int, default=5)
++    ap.add_argument("--arm", default="main", help="an extra arm of a finished experiment (run only, not decided)")
+     a = ap.parse_args()
++    if a.arm != "main":
++        run_arm(a.exp, a.arm, a.reps, a.port)
++        return
+     e = next(x for x in ledger.queue() if x["id"] == a.exp)
+     launch(a.exp, e["title"], e["question"], e["spec"], parent=e.get("parent"), store_gb=e["store_gb"],
+-           index_gb=e["index_gb"], reps=a.reps, port=a.port)  # fmt: skip
++           index_gb=e["index_gb"], reps=a.reps, port=a.port, remeasure_of=e.get("remeasure_of"))  # fmt: skip
+ 
+ 
+ if __name__ == "__main__":

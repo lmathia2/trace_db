@@ -1,0 +1,8 @@
+{
+ "id": "X0060",
+ "reference": "X0059",
+ "evaluation_only": true,
+ "at": "2026-12-16T15:44:52+00:00",
+ "would_be": "CRASH",
+ "why": "gates: 579/583 right, peak 9.82 GB"
+}

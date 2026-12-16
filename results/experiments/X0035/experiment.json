@@ -1,0 +1,39 @@
+{
+ "id": "X0035",
+ "title": "Look-up CPU floor: run reads decode only the steps columns the query names (projection), and Q2 starts its text fetch with its steps",
+ "question": "Run reads decode the whole 54-59k-row steps row group with SELECT * (resource-attribute maps are 58% of its uncompressed bytes) to return 8-280 rows: Q1 is 14 ms of pure CPU (0 requests in the counted run), Q2 spends 14 ms before its first request. Do projected run reads plus an eager Q2 text fetch take time_all to <= 0.80 for the whole interval (decisive KEEP), which also clears the R006 stop bar (<= 0.90)?",
+ "parent": "X0028",
+ "arms": {
+  "main": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128,
+    "steps_projection": true,
+    "eager_input": true
+   },
+   "store_gb": 137.82,
+   "index_gb": 51.6
+  }
+ },
+ "baseline": null,
+ "total": 2935,
+ "status": "done",
+ "started": "2026-12-15T20:39:12+00:00",
+ "instrument": "s3-v5",
+ "instrument_model": {
+  "first_byte_ms": 30.0,
+  "conn_mb_s": 90.0,
+  "total_mb_s": 2000.0,
+  "gets_per_s": 5500.0
+ },
+ "decision": "KEEP",
+ "decision_why": "decisive: time_all, time_scan; better on 3 of 10: time_all 0.548 [0.519, 0.584], time_lookup 0.475 [0.45, 0.506], time_scan 0.674 [0.606, 0.758]",
+ "finished": "2026-12-15T21:37:43+00:00",
+ "verdict": "KEEP: decisive: time_all, time_scan; better on 3 of 10: time_all 0.548 [0.519, 0.584], time_lookup 0.475 [0.45, 0.506], time_scan 0.674 [0.606, 0.758]"
+}

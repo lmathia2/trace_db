@@ -1,0 +1,30 @@
+{
+ "id": "X0018",
+ "title": "X0016 rerun on a quiet machine",
+ "question": "Was X0016's Q3/Q8 slowdown machine noise? (no code cause found; A/B of X0014 vs X0016 code gives equal Q3/Q8 times)",
+ "parent": "X0014",
+ "arms": {
+  "main": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128
+   },
+   "store_gb": 137.82,
+   "index_gb": 51.6
+  }
+ },
+ "baseline": null,
+ "total": 2935,
+ "status": "done",
+ "started": "2026-12-15T14:59:53+00:00",
+ "decision": "KEEP",
+ "decision_why": "decisive: time_all, time_scan; better on 4 of 10: time_all 0.761 [0.714, 0.773], time_lookup 0.84 [0.793, 0.831], time_scan 0.66 [0.595, 0.712], p95_time 0.72 [0.613, 0.979]",
+ "finished": "2026-12-15T15:38:35+00:00",
+ "verdict": "DISCARD: decisive: time_all, time_scan; better on 3 of 10: time_all 0.761 [0.707, 0.762], time_lookup 0.84 [0.784, 0.825], time_scan 0.66 [0.595, 0.703]; worse: class Q3_filter"
+}

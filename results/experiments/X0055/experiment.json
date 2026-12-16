@@ -1,0 +1,45 @@
+{
+ "id": "X0055",
+ "title": "Leave-one-out: run hint tables off (runloc false)",
+ "question": "Final design with runloc off: look-up through the baseline runs table and the older rungroups hints.",
+ "parent": "X0049",
+ "arms": {
+  "main": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128,
+    "steps_projection": true,
+    "eager_input": true,
+    "steps_prewarm": true,
+    "runloc": false
+   },
+   "store_gb": 137.82,
+   "index_gb": 51.6
+  }
+ },
+ "baseline": null,
+ "total": 1761,
+ "status": "done",
+ "started": "2026-12-16T18:11:26+00:00",
+ "instrument": "s3-v5",
+ "instrument_model": {
+  "first_byte_ms": 30.0,
+  "conn_mb_s": 90.0,
+  "total_mb_s": 2000.0,
+  "gets_per_s": 5500.0
+ },
+ "warmup": null,
+ "evaluation": {
+  "against": "X0049",
+  "would_be": "DISCARD",
+  "why": "better on 1 of 10: gb_read 0.988 [0.973, 0.999]; worse: time_all 1.559 [1.502, 1.627], time_lookup 1.766 [1.691, 1.856], time_scan 1.303 [1.233, 1.383], class Q1_trace_open, class Q11_window, class Q14_chain, class Q2_call_input, class Q5_retry_chain, class Q7_reconstruct"
+ },
+ "finished": "2026-12-16T18:41:41+00:00",
+ "verdict": "EVALUATED vs X0049 (would be DISCARD): better on 1 of 10: gb_read 0.988 [0.973, 0.999]; worse: time_all 1.559 [1.502, 1.627], time_lookup 1.766 [1.691, 1.856], time_scan 1.303 [1.233, 1.383], class Q1_trace_open, class Q11_window, class Q14_chain, class Q2_call_input, class Q5_retry_chain, class Q7_reconstruct"
+}

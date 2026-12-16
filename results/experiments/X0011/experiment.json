@@ -1,0 +1,22 @@
+{
+ "id": "X0011",
+ "title": "Run look-up hint: one round trip",
+ "question": "Does fetching steps, records and strings in one round trip cut look-up time?",
+ "parent": "X0009",
+ "arms": {
+  "main": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "store_gb": 137.8,
+   "index_gb": 51.6
+  }
+ },
+ "baseline": null,
+ "total": 2935,
+ "status": "done",
+ "started": "2026-12-15T10:36:29+00:00",
+ "decision": "KEEP",
+ "decision_why": "decisive: time_all; better on 3 of 10: time_all 0.769 [0.746, 0.78], time_lookup 0.715 [0.697, 0.73], time_scan 0.852 [0.81, 0.875]",
+ "finished": "2026-12-15T11:43:29+00:00",
+ "verdict": "KEEP: decisive: time_all; better on 3 of 10: time_all 0.769 [0.746, 0.78], time_lookup 0.715 [0.697, 0.73], time_scan 0.852 [0.81, 0.875]"
+}

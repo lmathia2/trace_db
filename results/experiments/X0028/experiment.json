@@ -1,0 +1,35 @@
+{
+ "id": "X0028",
+ "title": "Re-measure X0018 (current best) on instrument s3-v5",
+ "question": "What does the current best score when the simulated S3 has an explicit bandwidth model instead of the proxy's ~3 GB/s cap?",
+ "parent": "X0018",
+ "arms": {
+  "main": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128
+   },
+   "store_gb": 137.82,
+   "index_gb": 51.6
+  }
+ },
+ "baseline": null,
+ "total": 2935,
+ "status": "done",
+ "started": "2026-12-15T17:05:56+00:00",
+ "instrument": "s3-v5",
+ "instrument_model": {
+  "first_byte_ms": 30.0,
+  "conn_mb_s": 90.0,
+  "total_mb_s": 2000.0,
+  "gets_per_s": 5500.0
+ },
+ "finished": "2026-12-15T18:08:25+00:00",
+ "verdict": "REMEASURE of X0018 on s3-v5; current best on this instrument"
+}

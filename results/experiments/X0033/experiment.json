@@ -1,0 +1,27 @@
+{
+ "id": "X0033",
+ "title": "Re-measure X0001 on instrument s3-v5",
+ "question": "X0001's scorecard on the s3-v5 bandwidth model",
+ "parent": "X0001",
+ "arms": {
+  "main": {
+   "reader": "indexed",
+   "root": "s3://traces/full",
+   "store_gb": 182.4,
+   "index_gb": 60.6
+  }
+ },
+ "baseline": null,
+ "total": 2935,
+ "status": "done",
+ "started": "2026-12-15T18:36:19+00:00",
+ "instrument": "s3-v5",
+ "instrument_model": {
+  "first_byte_ms": 30.0,
+  "conn_mb_s": 90.0,
+  "total_mb_s": 2000.0,
+  "gets_per_s": 5500.0
+ },
+ "finished": "2026-12-15T19:56:59+00:00",
+ "verdict": "REMEASURE of X0001 on s3-v5"
+}

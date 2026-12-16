@@ -1,0 +1,22 @@
+{
+ "id": "X0009",
+ "title": "Shard skipping: per-shard summary + tool-call-id map",
+ "question": "Does pruning shards with a small summary cut the p95 plateau and scan time?",
+ "parent": "X0003",
+ "arms": {
+  "main": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "store_gb": 137.36,
+   "index_gb": 51.6
+  }
+ },
+ "baseline": null,
+ "total": 2935,
+ "status": "done",
+ "started": "2026-12-15T09:10:01+00:00",
+ "decision": "KEEP",
+ "decision_why": "decisive: time_all, time_scan; better on 3 of 10: time_all 0.72 [0.661, 0.783], time_scan 0.437 [0.361, 0.524], p95_time 0.723 [0.612, 0.96]",
+ "finished": "2026-12-15T10:05:56+00:00",
+ "verdict": "KEEP: decisive: time_all, time_scan; better on 3 of 10: time_all 0.72 [0.661, 0.783], time_scan 0.437 [0.361, 0.524], p95_time 0.723 [0.612, 0.96]"
+}

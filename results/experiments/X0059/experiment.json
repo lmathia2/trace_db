@@ -1,0 +1,33 @@
+{
+ "id": "X0059",
+ "title": "Held-out queries: baseline design (X0033 spec, indexed reader)",
+ "question": "Baseline design on 583 held-out queries (seed 20261216, disjoint from the frozen 587), s3-v5, 3 repetitions.",
+ "parent": null,
+ "arms": {
+  "main": {
+   "reader": "indexed",
+   "root": "s3://traces/full",
+   "store_gb": 182.4,
+   "index_gb": 60.6
+  }
+ },
+ "baseline": null,
+ "total": 1749,
+ "status": "done",
+ "started": "2026-12-16T13:00:54+00:00",
+ "instrument": "s3-v5",
+ "instrument_model": {
+  "first_byte_ms": 30.0,
+  "conn_mb_s": 90.0,
+  "total_mb_s": 2000.0,
+  "gets_per_s": 5500.0
+ },
+ "warmup": null,
+ "evaluation": {
+  "against": "",
+  "would_be": "CRASH",
+  "why": "gates: 582/583 right, peak 13.27 GB"
+ },
+ "finished": "2026-12-16T15:15:58+00:00",
+ "verdict": "EVALUATED vs nothing (would be CRASH): gates: 582/583 right, peak 13.27 GB"
+}
