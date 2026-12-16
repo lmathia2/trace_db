@@ -81,7 +81,8 @@ round that falls short ends the loop (counted from R006). p50 is measured for th
 keep decision. Each round proposes at most 2 arms; no full suite runs without a pilot that shows the decisive gain;
 no combination arm unless both parts were kept (exception approved by the user, 2026-12-15: X0042 compact store, index term ids plus chunk dedup, from the P-STORE pilot).
 
-**Goal** (user, 2026-12-15). The experiments look for a better use of databases (DuckDB, LanceDB, SQLite) with S3
+**Goal** (user, 2026-12-15; LanceDB taken off 2026-12-16 after X0045). The experiments look for a better use of
+databases (DuckDB, SQLite) with S3
 as the object backing store. Prefer DB-native configurations (the engine's own indexes, pruning, full-text search,
 layouts it exploits) to more custom reader code; a candidate that matches the scorecard with far less custom code
 is a win, and every proposal states how much custom code it adds or removes.
