@@ -21,7 +21,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from trace_db.bench import peaks, runloc, skip_zones, textio
+from trace_db.bench import peaks, runloc, skip_zones, textidx, textio
 from trace_db.bench.adapters import parquet_pool, pool_search
 from trace_db.bench.adapters.base import Mode
 from trace_db.bench.adapters.parquet_indexed import POSTING_SHARE, IndexedConn, ParquetIndexed, literals, needles
@@ -31,6 +31,8 @@ from trace_db.unnest import join
 EDGE_GROUPS = 400  # row groups worth reading for a word of which only the beginning or the end is known
 Word = tuple[str, bool, bool]
 OWN_LISTS_BELOW = 0.5  # share of all shards under which the shards' own word lists are cheaper than the vocabulary
+ONE_END_STRINGS = 20  # candidate strings worth reading one more index row group for (``textidx``, one-sided words)
+ONE_END_GROUPS = 3200  # and never more index row groups than this for such a word once every shard has a list
 FINGERPRINT_ABOVE = 2000  # strings with very long words left after all other words: fewer are simply looked at
 
 
@@ -73,6 +75,11 @@ class UnnestedConn(IndexedConn):
     # at connect, load every steps footer and file size into DuckDB's own metadata caches (``steps_prewarm``), so a
     # first run read skips the HEAD and the footer reads
     PREWARM: ClassVar[bool] = False
+    # X0044 (``textidx``): long-word fingerprints of all shards read from one file per batch and tested for every
+    # edge word at once; a source's shards from the in-memory zones; smaller requests when a scan reads few files
+    TEXTIDX: ClassVar[bool] = False
+    FEW_FILES: ClassVar[int] = 64  # a strings scan over fewer files than this ...
+    FEW_SPAN: ClassVar[int] = 2 << 20  # ... uses requests of at most this many bytes, so more of them are in flight
 
     def __init__(self, root: Path | str, mode: Mode, threads: int, memory_gb: float, port: int | None = None,
                  cache: Path | None = None) -> None:  # fmt: skip
@@ -81,10 +88,69 @@ class UnnestedConn(IndexedConn):
         self._open_skip()
         if self.PREWARM:
             self._prewarm_steps()
+        self._open_textidx()
         self._lw: dict[int, dict[Word, Any]] = {}
         self._edge: list[Word] = []
         self._cpu = ThreadPoolExecutor(self.CPU) if self.PIPELINE else None
         self._io = (self.texts.requests or ThreadPoolExecutor(8)) if self.PIPELINE else None
+
+    def _open_textidx(self) -> None:
+        """The X0044 index files, if every batch has them (``textidx.MANIFEST`` under ``textidx.PREFIX``)."""
+        self.longcat: list[str] | None = None
+        if not self.TEXTIDX:
+            return
+        paths = []
+        for b in self.batches:
+            raw, _ = self.place.get(f"{textidx.PREFIX}/{b['dir']}/{textidx.MANIFEST}")
+            if raw is None:
+                return
+            paths.append(f"{self.place.root}/{textidx.PREFIX}/{b['dir']}/{json.loads(raw)['file']}")
+        self.longcat = paths
+
+    def _in_source(self, source: str) -> list[int]:
+        """With ``textidx``: the shards of a source from the zones (in memory; the same shards as ``runs``, which a
+        cold reader would read for this from S3)."""
+        if self.TEXTIDX and self.has_skip:
+            return [int(r[0]) for r in self.con.execute(
+                "SELECT DISTINCT shard FROM zones WHERE source = $1 ORDER BY 1", [source]).fetchall()]  # fmt: skip
+        return super()._in_source(source)
+
+    def _longcat(self, shards: list[int], words: list[Word]) -> dict[Word, Any]:
+        """For each word: the strings (shard << 32 | number) of these shards whose long-word fingerprint may hold it,
+        from the batches' ``longcat`` files: the row groups of these shards, fetched side by side, every word tested
+        on each row group as it arrives (``textidx.passing``)."""
+        assert self.longcat is not None and self._cpu is not None and self._io is not None
+        want = np.zeros(len(self.shards), bool)
+        want[shards] = True
+        hashes = [textidx.grams(w) for w in words]
+        items = [b for b in range(len(self.longcat)) if want[self.base[b] : self.base[b + 1]].any()]
+
+        def plan(b: int) -> textio.Plan:
+            md = self.texts.meta(self.longcat[b])  # type: ignore[index]
+            local = np.flatnonzero(want[self.base[b] : self.base[b + 1]])
+            groups = []
+            for g in range(md.num_row_groups):
+                st = md.row_group(g).column(0).statistics
+                i = np.searchsorted(local, st.min)
+                if i < len(local) and local[i] <= st.max:
+                    groups.append(g)
+            return textio.Plan(md, groups)
+
+        def decode(b: int, t: pa.Table) -> list[Any]:
+            t = t.combine_chunks()
+            shard = t.column("shard").to_numpy().astype(np.int64) + self.base[b]
+            key = shard << 32 | t.column("text").to_numpy().astype(np.int64)
+            ok = want[shard]
+            col = t.column("bits").chunk(0)
+            return [key[k][ok[k]] for k in (textidx.passing(col, h) for h in hashes)]
+
+        got = textio.scan(items, lambda b: self.longcat[b], plan, decode, textio.fetcher(self.place),  # type: ignore[index]
+                          self._io, self._cpu, budget=self.BUDGET, cap=self.SPAN)  # fmt: skip
+        out = {}
+        for i, w in enumerate(words):
+            parts = [g[i] for g in got]
+            out[w] = np.sort(np.concatenate(parts)) if parts else np.empty(0, np.int64)
+        return out
 
     def _prewarm_steps(self) -> None:
         """Footers and sizes of all steps files into ``parquet_metadata_cache`` / the HTTP metadata cache (a count is
@@ -425,23 +491,10 @@ class UnnestedConn(IndexedConn):
             cur = np.concatenate([stay, new])
             known |= listed
 
-        for f, _w in found:
-            left = alive & ~known
-            if not left.any() and self._cost(f) * 200_000 > 50 * max(1, len(cur)) and self._cost(f) > 8:
-                break  # looking at the few strings left is cheaper than this list
-            if not alive.any() or (not left.any() and not len(cur)):
-                break
-            keys, count = self._load(f, alive, True, *self._ref(known, cur))
-            alive &= count > 0
-            use(keys, count)
-        peaks.mark("postings")
-        for w in edge:
-            if not alive.any() or (alive <= known).all() and len(cur) < 2000:
-                break
-            f = self._find(w, alive)
-            some = bool((alive & ~known).any())
-            if not some and self._cost(f) > EDGE_GROUPS:
-                continue
+        def edge_step(w: Word, f: Any, some: bool) -> None:
+            """Keep the strings that may hold an edge word: its terms' postings, and the strings with long words
+            whose fingerprint may hold it."""
+            nonlocal longs
             keys, count = self._load(f, alive, True, *self._ref(known, cur))
             if self.PIPELINE and longs is not None:
                 more = longs[alive[longs >> 32]]
@@ -453,6 +506,37 @@ class UnnestedConn(IndexedConn):
             if len(more) > FINGERPRINT_ABOVE:
                 more = self._fingerprints(more[~isin(more, keys)], w)
             use(np.concatenate([keys, more]), count)
+
+        # with ``textidx`` a word known only at one end joins the inner words in order of cost: its fingerprints are
+        # cheap now, and a rare one can stop the reading of very common lists (the cut-down is the same set)
+        one_end = [w for w in edge if (w[1] != w[2]) and len(w[0]) <= MAX_TERM] if self.TEXTIDX else []
+        steps = sorted([*found, *((self._find(w, alive), w) for w in one_end)], key=lambda x: self._cost(x[0]))
+        edge = [w for w in edge if w not in one_end]
+        for f, w in steps:
+            left = alive & ~known
+            if not alive.any() or (not left.any() and not len(cur)):
+                break
+            if w in one_end:
+                some = bool(left.any())
+                cost = self._cost(f)
+                if not some and (len(cur) < 2000 or cost * ONE_END_STRINGS > len(cur) or cost > ONE_END_GROUPS):
+                    continue  # the strings left are cheaper to look at than this word's row groups
+                edge_step(w, f, some)
+                continue
+            if not left.any() and self._cost(f) * 200_000 > 50 * max(1, len(cur)) and self._cost(f) > 8:
+                break  # looking at the few strings left is cheaper than this list
+            keys, count = self._load(f, alive, True, *self._ref(known, cur))
+            alive &= count > 0
+            use(keys, count)
+        peaks.mark("postings")
+        for w in edge:
+            if not alive.any() or (alive <= known).all() and len(cur) < 2000:
+                break
+            f = self._find(w, alive)
+            some = bool((alive & ~known).any())
+            if not some and self._cost(f) > EDGE_GROUPS:
+                continue
+            edge_step(w, f, some)
         peaks.mark("long")
         out: dict[int, pa.Array | None] = {}
         cur.sort()
@@ -476,6 +560,18 @@ class UnnestedConn(IndexedConn):
         """Of these strings with very long words, those in which ``word`` may be part of one."""
         if not len(keys):
             return keys
+        if self.longcat is not None and self.PIPELINE:  # one pass over the shards' fingerprints for every edge word
+            keys = np.sort(keys)
+            have = self._lw.setdefault(-1, {})  # this call's results: word -> (shards covered, strings passing)
+            shards = set(np.unique(keys >> 32).tolist())
+            new = sorted(shards - have[word][0]) if word in have else sorted(shards)
+            if new:
+                words = sorted({word, *self._edge})
+                got = self._longcat(new, words)
+                for w in words:
+                    old = have.get(w, (set(), np.empty(0, np.int64)))
+                    have[w] = (old[0] | set(new), np.union1d(old[1], got[w]))
+            return keys[member(keys, have[word][1])]
         keys = np.sort(keys)
         shards = np.unique(keys >> 32).tolist()
 
@@ -765,8 +861,9 @@ class UnnestedConn(IndexedConn):
                  else pc.match_substring_regex(t.column("t"), regex, ignore_case=ignore_case))  # fmt: skip
             return s, t.column("text").filter(m).combine_chunks()
 
+        cap = self.FEW_SPAN if self.TEXTIDX and len(todo) < self.FEW_FILES else self.SPAN
         got = textio.scan(todo, lambda s: self.path("strings", s), plan, decode, textio.fetcher(self.place),
-                          self._io, self._cpu, budget=self.BUDGET, cap=self.SPAN)  # fmt: skip
+                          self._io, self._cpu, budget=self.BUDGET, cap=cap)  # fmt: skip
         found: dict[int, list[pa.Array]] = {}
         for s, ids in got:
             if len(ids):
