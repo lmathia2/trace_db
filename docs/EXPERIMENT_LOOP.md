@@ -132,6 +132,11 @@ X0044's record-level text index) decide which byte ranges DuckDB reads. An arm t
 same scorecard (look-ups within 5%, all digests right, peak within +0.3 GB) is merged on a passed S3 pilot,
 outside the keep rule (first: X0046b, run locator as a DuckDB in-memory table).
 
+**End of the loop** (user, 2026-12-16): finish X0046b (merge on a passed pilot) and X0044 (pilot; full suite if
+it removes >=3 slow queries). One more round only if X0044's audit finds slow queries that are not dense (must
+read less than ~10 GB) and have a known fix; otherwise stop and write the final report. History-only
+re-measures (X0029-X0031, X0034) dropped.
+
 **Slow queries in the stop rule** (user, 2026-12-16): a round also counts as progress if a kept arm removes at
 least 3 queries over 5 s with its whole interval (``ledger.STOP_OVER5``). The 12 slow text searches are 2% of the
 587 queries, above p95, so p50/p95 alone cannot see them.
