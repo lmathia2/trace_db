@@ -259,7 +259,7 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <div class="sub">(a) Median query, seconds</div><svg id="f5a" role="img" aria-label="Median query time along the lineage"></svg>
 <div class="sub" style="margin-top:14px">(b) Queries over 5 seconds</div><svg id="f5b" role="img" aria-label="Queries over five seconds along the lineage"></svg>
 <div class="sub" style="margin-top:14px">(c) Size of the store on S3, GB</div><svg id="f5c" role="img" aria-label="Store size along the lineage"></svg>
-<figcaption>Figure 5: The kept lineage, measured on the same S3 model, in the order the ideas were introduced. The line is the best design so far. X0028 was faster than its parent but used 19% more memory; its idea returned, without the memory cost, in X0035. <span class="todo">Re-measures of X0002, X0003 and X0011 to come.</span></figcaption>
+<figcaption>Figure 5: The kept lineage, measured on the same S3 model, in the order the ideas were introduced. The line is the best design so far. X0028 was faster than its parent but used 19% more memory; its idea returned, without the memory cost, in X0035. The first three kept steps (X0002, X0003, X0011) were re-run on this model for this report, as X0034, X0029 and X0031.</figcaption>
 </figure>
 <figure>
 <div class="key"><span><i style="background:var(--keep)"></i>kept</span><span><i style="background:var(--grey)"></i>discarded</span><span><i class="d"></i>no change, and the 0.80 line for a decisive win</span></div>
@@ -434,9 +434,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 </svg>
 <figcaption>Figure 7: The final architecture. Left, the 17 query classes in three groups; middle, the long-running query service and what it holds in memory; right, the store on S3; bottom, the offline build. Arrows to S3 are requests: a look-up needs one wave, where the baseline needed four steps in series (Figure 3); a text search reads the word list, then fetches the candidate texts in large coalesced ranges. Shaded boxes and tags mark what an experiment added or changed. Store and request totals are those of the scorecard (Table 8).</figcaption>
 </figure>
-<p><i>Store each string once (X0002).</i> Large texts in traces are JSON documents whose fields repeat across steps and runs. Splitting each into its shape and its strings, and storing each distinct string once per shard, made the store 30% smaller and the word index 32% smaller. Reading a text now takes one more piece, so look-ups became about 12% slower. The rule that time is worth three times space allowed the trade, and later steps more than recovered it.</p>
-<p><i>Read a run in one round trip (X0003, X0011).</i> Opening a run used to take several requests in series: find the run, read the steps, then read their texts. A small table of hints now names every row group a run needs, so all of them are requested at once. Tables of tool calls and errors answer link and order questions without reading texts. Five queries fell below 5 s, and the link queries of Q12 fell under one second.</p>
-<p><i>Pipeline the text reads (X0014).</i> Text searches used to fetch a block, decode it, then fetch the next. Separating fetching from decoding, merging nearby ranges into 8 MB requests and keeping about 96 in flight cut requests by 42% and bytes by 13%.</p>
+<p><i>Store each string once (X0002).</i> Large texts in traces are JSON documents whose fields repeat across steps and runs. Splitting each into its shape and its strings, and storing each distinct string once per shard, made the store 30% smaller and the word index 32% smaller. Reading a text now takes one more piece, so per-query time rose to 1.14 (1.10–1.15) of the baseline and look-ups to 1.19. The rule that time is worth three times space allowed the trade, and later steps more than recovered it.</p>
+<p><i>Read a run in one round trip (X0003, X0011).</i> Opening a run used to take several requests in series: find the run, read the steps, then read their texts. A small table of hints now names every row group a run needs, so all of them are requested at once. Tables of tool calls and errors answer link and order questions without reading texts. On the final S3 model, the tables and one-wave reads (X0003) cut per-query time to 0.83 (0.78–0.87) and the queries over 5 s from 17 to 13; the hints (X0011) cut it by a further 0.89 (0.84–0.93), mostly on scans. Both were kept under the S3 model of their time. Re-measured on the final model, both would be discarded: each makes two query classes slower (X0003: Q14 and Q17, and an 8% larger store; X0011: Q5 and Q10). Their ideas stayed in every later design, so the final result depends on them, but the climb did not need to pass the rule on this model to reach it.</p>
+<p><i>Pipeline the text reads (X0014).</i> Text searches used to fetch a block, decode it, then fetch the next. Separating fetching from decoding, merging nearby ranges into 8 MB requests and keeping about 96 in flight cut requests by 41% and bytes by 12%, and per-query time to 0.95 (0.94–0.96).</p>
 <p><i>Load hint tables at start, and decode only what the query asks for (X0028, X0035).</i> These are two ideas, and the measurements separate them. Loading the run hints into memory at start (X0028) made per-query time 0.68 (0.65–0.71) of X0032 but was discarded for 19% more memory. X0035 added column projection: a run read used to decode a whole row group of 54,000 to 59,000 steps to return 8 to 280 of them, and attribute maps made up 58% of the bytes it decoded. Against X0028, projection alone gives 0.79 (0.77–0.82); together, 0.54 (0.51–0.57) of X0032, within the memory limit. Bytes and requests did not change: the cost was the reader's work, not S3.</p>
 <p><i>Keep every file's metadata in memory (X0043).</i> The request logs of X0035 showed that 1,056 of its 1,668 timed look-ups opened a steps file cold, which costs a size request and two footer reads in series before any data. Loading all 1,242 footers into DuckDB's own caches at start takes 2 seconds, about 3,700 requests, 174 MB of memory and about 20 lines of code. A run read fell from 146 ms to 44 ms, and the median query by a further 35%: 0.65 (0.58–0.67).</p>
 <p><i>Let DuckDB hold the locator (X0046b).</i> The locator of runs was a custom structure that took 30 seconds to build. As a DuckDB in-memory table it loads in under a second and answered look-ups at the same speed in its pilot, 1.00 (0.99–1.05), with 60 fewer lines of code. <span class="todo">Full suite (X0049) to come.</span></p>
@@ -515,7 +515,7 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <h2>5 Discussion</h2>
 <h3>5.1 What the search discovered</h3>
 <p><i>H1, round trips dominate: supported.</i> Every kept step after X0002 removed requests that had to happen in series, or work between them. Hints made a run one wave of requests, pipelining kept many requests in flight, and prewarmed footers removed three serial requests per file. Projection and the hint tables did not change requests at all; they removed CPU work between them, which on S3 adds to every round trip.</p>
-<p><i>H2, repetition is the space lever: supported.</i> Storing each string once gave the only large saving, 30%. Every later attempt to shrink the store further saved 2% to 12% and cost round trips.</p>
+<p><i>H2, repetition is the space lever: supported.</i> Storing each string once gave the only large saving, 30%, at a cost of 14% in per-query time on the final S3 model. Every later attempt to shrink the store further saved 2% to 12% and cost round trips.</p>
 <p><i>H3, text search is bound by candidate bytes: partly supported.</i> Sharper indexes and links took 6 queries under 5 s. The rest are not explained by candidate bytes alone: some are bound by the bytes of true matches, some by the reader's serial phases, and some by queries of common words that no word index narrows.</p>
 <p><i>H4, the engine can do more of the work: rejected, with one exception.</i> A DuckDB database file, sorted files with zone maps and bloom filters, and the engines' full-text indexes were each slower on S3 or would not fit. DuckDB's metadata caches and an in-memory table, used as caches rather than as indexes on S3, were the exception. The architecture the search converged on is a clear division of labor. DuckDB does SQL, Parquet decoding, column projection and caching of file metadata. Small indexes outside it, held in memory, decide which byte ranges it reads.</p>
 
@@ -554,6 +554,7 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <tr><td>X0042</td><td class="l">run although it changed the index layout, which had been closed to new ideas</td><td class="l">person, as an exception</td></tr>
 <tr><td>X0046b</td><td class="l">merged with a worst-case peak of +0.48 GB, above the simplification rule's +0.3 GB (within the keep rule's 10%)</td><td class="l">person, override</td></tr>
 <tr><td>X0035</td><td class="l">decided at 0.548 under the rules of its time; 0.535 under the final rules. No decision changes</td><td class="l">re-scoring</td></tr>
+<tr><td>X0003, X0011</td><td class="l">kept under the S3 model of their time; re-measured on the final model (X0029, X0031) each would be discarded for slowing two query classes</td><td class="l">re-measure for this report</td></tr>
 <tr><td>Repetitions</td><td class="l">5 planned, 3 run when the comparison was settled</td><td class="l">rule (adaptive stop)</td></tr>
 </table></div>
 </section>
@@ -635,19 +636,19 @@ const DS={"groups":[{"name":"SWE-ZERO","sources":1,"runs":0.73842,"bytes":0.6114
 const D={
 runs:[
 {id:"X0033",k:1,m:.2795,o:18,s:182.4,n:"baseline (X0001)"},
-{id:"X0034",k:1,m:null,o:null,s:126.96,n:"each string once (X0002)"},
-{id:"X0029",k:1,m:null,o:null,s:137.2,n:"one-round-trip runs, tool tables (X0003)"},
-{id:"X0031",k:1,m:null,o:null,s:137.8,n:"run hints (X0011)"},
+{id:"X0034",k:1,m:.3245,o:17,s:126.96,n:"each string once (X0002)"},
+{id:"X0029",k:1,m:.2785,o:13,s:137.2,n:"one-round-trip runs, tool tables (X0003)"},
+{id:"X0031",k:1,m:.2794,o:13,s:137.8,n:"run hints (X0011)"},
 {id:"X0032",k:1,m:.2788,o:12,s:137.82,n:"text pipeline (X0014)"},
 {id:"X0028",k:0,m:.199,o:12,s:137.82,n:"hint tables at start"},
 {id:"X0035",k:1,m:.1476,o:12,s:137.82,n:"hint tables + projection"},
 {id:"X0043",k:1,m:.0957,o:12,s:137.82,n:"preload every footer"},
 {id:"X0049",k:1,m:null,o:null,s:137.82,n:"+ locator in DuckDB (X0046b)"}],
 pairs:[
-{a:"X0034",b:"X0033",k:1,v:null,w:"30% smaller store"},
-{a:"X0029",b:"X0034",k:1,v:null,w:"fewer slow queries"},
-{a:"X0031",b:"X0029",k:1,v:null,w:"run hints"},
-{a:"X0032",b:"X0031",k:1,v:null,w:"fewer requests"},
+{a:"X0034",b:"X0033",k:1,v:1.135,lo:1.098,hi:1.145,w:"30% smaller store",x:"look-ups 1.19, p95 0.94, store 0.70"},
+{a:"X0029",b:"X0034",k:1,v:.83,lo:.784,hi:.874,w:"4 fewer slow queries",x:"look-ups 0.85, p95 0.71, requests 0.72"},
+{a:"X0031",b:"X0029",k:1,v:.885,lo:.839,hi:.926,w:"faster scans",x:"look-ups 0.98, scans 0.76, requests 0.91"},
+{a:"X0032",b:"X0031",k:1,v:.952,lo:.938,hi:.959,w:"41% fewer requests",x:"look-ups 0.98, scans 0.92, requests 0.59"},
 {a:"X0028",b:"X0032",k:0,v:.68,lo:.649,hi:.705,w:"memory +19%",x:"look-ups 0.68, p95 0.82"},
 {a:"X0035",b:"X0032",k:1,v:.535,lo:.51,hi:.566,w:"median halved",x:"look-ups 0.48, p95 0.67"},
 {a:"X0043",b:"X0035",k:1,v:.717,lo:.693,hi:.74,w:"no cold footers",x:"look-ups 0.68, p95 0.75"},
@@ -691,11 +692,11 @@ f1b(s,w){const h=250,a=500,b=1.2e6,X=v=>40+(w-50)*Math.log(v/a)/Math.log(b/a),Y=
   for(const v of[32e3,128e3])o+=l(X(v),16,X(v),Y(0),'lim')+t(X(v),11,k(v),'middle','m');
   for(const[n,c,m]of[['logged','grey','every call in full'],['stored','keep','each message once']]){const p=DS.cdf[n].map((v,i)=>[v,(i+1)*.02]);o+=`<polyline fill="none" stroke="${C(c)}" stroke-width="2.5" points="${p.map(([v,q])=>X(v)+','+Y(q)).join(' ')}"/>`+p.map(([v,q])=>`<circle cx="${X(v)}" cy="${Y(q)}" r="7" fill="transparent" data-t="${m}: ${Math.round(q*100)}% of runs have at most ${v.toLocaleString('en')} tokens"/>`).join('')}set(s,h,o)},
 f2(s,w){const S=DS.steps,M=Math.max(...S.map(x=>x.input||0)),x0=110,u=(w-x0-92)/M;set(s,S.length*21,S.map((x,i)=>{const y=i*21,call=x.kind=='model call';let b=t(0,y+14,(i+1)+' '+(call?'model call':'tool call'));if(call){const old=x.repeated||0,nw=x.input-old;b+=(old?r(x0,y+3,old*u,14,'grey',old+' tokens sent before'):'')+(nw?r(x0+old*u+(old?2:0),y+3,nw*u,14,'keep',nw+' new tokens'):'')+t(x0+x.input*u+8,y+14,x.failed?x.input+', failed':x.input.toLocaleString('en'),'start','m')}else b+=r(x0,y+3,x.output*u,14,'hi',x.output+' tokens returned')+t(x0+x.output*u+8,y+14,x.output,'start','m');return b}).join(''))},
-f5a:(s,w)=>traj(s,w,'m',.05,.30,[.1,.2,.3],v=>v.toFixed(1),w>520?230:180),
+f5a:(s,w)=>traj(s,w,'m',.05,.35,[.1,.2,.3],v=>v.toFixed(1),w>520?230:180),
 f5b:(s,w)=>traj(s,w,'o',8,20,[10,15,20],v=>v,130),
 f5c:(s,w)=>traj(s,w,'s',100,200,[100,150,200],v=>v,130),
-f6(s,w){const P=D.pairs,nar=w<620,x0=nar?0:118,wr=nar?0:210,top=18,rh=nar?46:28,X=v=>x0+(w-x0-wr-10)*Math.log(v/.45)/Math.log(1.15/.45),H=top+(P.length+1)*rh+22;
-  let o='';for(const v of[.5,.6,.7,.8,.9,1,1.1])o+=l(X(v),top,X(v),H-22,'ax')+t(X(v),H-6,v.toFixed(1),'middle','m');
+f6(s,w){const P=D.pairs,nar=w<620,x0=nar?0:118,wr=nar?0:210,top=18,rh=nar?46:28,X=v=>x0+(w-x0-wr-10)*Math.log(v/.27)/Math.log(1.2/.27),H=top+(P.length+1)*rh+22;
+  let o='';for(const v of[.3,.4,.5,.6,.8,1,1.2])o+=l(X(v),top,X(v),H-22,'ax')+t(X(v),H-6,v.toFixed(1),'middle','m');
   o+=l(X(1),top,X(1),H-22,'lim')+l(X(.8),top,X(.8),H-22,'lim')+t(X(.8),12,'decisive','middle','m')+t(X(1),12,'no change','middle','m');
   let cum=1,known=true;
   const row=(p,i,lab,direct)=>{const y=top+i*rh+(nar?30:13),c=p.k?'keep':'grey';
