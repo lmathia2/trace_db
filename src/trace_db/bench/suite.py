@@ -57,6 +57,9 @@ def _connect(spec: dict[str, Any], port: int) -> Any:
         UnnestedConn.PROJECT = bool(st.get("steps_projection", False))
         UnnestedConn.EAGER_INPUT = bool(st.get("eager_input", False))
         UnnestedConn.PREWARM = bool(st.get("steps_prewarm", False))
+        dc = st.get("disk_cache")
+        UnnestedConn.DISK_CACHE = str(paths.MAIN / dc["dir"]) if dc else None
+        UnnestedConn.DISK_CACHE_GB = float(dc.get("gb", 4.0)) if dc else 4.0
         UnnestedConn.CPU = int(st.get("cpu_threads", 12))
         UnnestedConn.BUDGET = int(float(st.get("budget_mb", 256)) * (1 << 20))
         UnnestedConn.SPAN = int(float(st.get("span_mb", 8)) * (1 << 20))
@@ -323,6 +326,12 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
                              | {"port": port, "arm": arm}))  # fmt: skip
     limits = guarded.Limits(budget=int(PROCESS_GB * GB), min_free=8 * GB, workers=1)
     log = exp.arm(arm)
+    dc = spec.get("settings", {}).get("disk_cache")
+    if dc and dc.get("cold_start", True) and not log.rows():
+        from trace_db.bench import diskcache
+
+        diskcache.clear(paths.MAIN / dc["dir"])  # cold client: empty before the first process, kept between them
+        log.event("disk_cache_cleared", dir=dc["dir"])
     try:
         for rep in range(reps):
             done = {r["qid"] for r in ledger.dedupe(log.rows()) if r.get("rep") == rep and not ledger.transient(r)}

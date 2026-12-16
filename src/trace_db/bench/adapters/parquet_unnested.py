@@ -14,14 +14,14 @@ import re
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from trace_db.bench import peaks, runloc, skip_zones, textio
+from trace_db.bench import diskcache, peaks, runloc, skip_zones, textio
 from trace_db.bench.adapters import parquet_pool, pool_search
 from trace_db.bench.adapters.base import Mode
 from trace_db.bench.adapters.parquet_indexed import POSTING_SHARE, IndexedConn, ParquetIndexed, literals, needles
@@ -73,10 +73,25 @@ class UnnestedConn(IndexedConn):
     # at connect, load every steps footer and file size into DuckDB's own metadata caches (``steps_prewarm``), so a
     # first run read skips the HEAD and the footer reads
     PREWARM: ClassVar[bool] = False
+    # a read-through disk cache shared by the reader processes of this machine (``diskcache``, X0082): the store's
+    # small structures (run locator, skip zones, call ids, word index directory, tool tables, footers sidecar) and the
+    # run locator built as a DuckDB file; None = off
+    DISK_CACHE: ClassVar[str | None] = None
+    DISK_CACHE_GB: ClassVar[float] = diskcache.DEFAULT_GB
 
     def __init__(self, root: Path | str, mode: Mode, threads: int, memory_gb: float, port: int | None = None,
                  cache: Path | None = None) -> None:  # fmt: skip
+        self.dcache: diskcache.DiskCache | None = None
+        if self.DISK_CACHE:
+            from trace_db.bench import s3local
+
+            place = s3local.Place(root, port)
+            cat = json.loads(place.get("catalog.json")[0] or b"{}")
+            self.dcache = diskcache.DiskCache(self.DISK_CACHE, place, int(self.DISK_CACHE_GB * diskcache.GB))
+            self.dcache.check([f"{b['dir']}/{n}" for b in cat.get("batches", []) for n in sorted(diskcache.SMALL)])
         super().__init__(root, mode, threads, memory_gb, port, cache)
+        if self.dcache is not None:
+            self._cached_views()
         self._open_extras()
         self._open_skip()
         if self.PREWARM:
@@ -85,6 +100,30 @@ class UnnestedConn(IndexedConn):
         self._edge: list[Word] = []
         self._cpu = ThreadPoolExecutor(self.CPU) if self.PIPELINE else None
         self._io = (self.texts.requests or ThreadPoolExecutor(8)) if self.PIPELINE else None
+
+    def _near(self, d: str, name: str) -> str:
+        """``d/name``, an object of the store, as a local copy in the disk cache if there is one."""
+        if self.dcache is not None and name in diskcache.SMALL:
+            root = self.dcache.place.root
+            if d.startswith(root + "/"):
+                local = self.dcache.file(f"{d[len(root) + 1 :]}/{name}")
+                if local is not None:
+                    return local
+        return f"{d}/{name}"
+
+    def _cached_views(self) -> None:
+        """The views of the base reader over the tool tables and the error text, from the disk cache; whole reads of
+        the footers sidecar from it too."""
+        assert self.dcache is not None
+        dirs = [f"{self.place.root}/{b['dir']}" for b in self.batches]
+        if self.has_tools:
+            for view, name in (("tool_spans", "tools"), ("error_spans", "errors")):
+                files = [self._near(d, f"{name}.parquet") for d in dirs]
+                self.con.execute(f"CREATE OR REPLACE VIEW {view} AS SELECT * FROM read_parquet({files})")
+        if self.has_errtext:
+            files = [self._near(d, "errtext.parquet") for d in dirs]
+            self.con.execute(f"CREATE OR REPLACE VIEW errtext AS SELECT * FROM read_parquet({files})")
+        self.texts.place = cast(Any, diskcache.CachedPlace(self.place, self.dcache))  # the same interface
 
     def _prewarm_steps(self) -> None:
         """Footers and sizes of all steps files into ``parquet_metadata_cache`` / the HTTP metadata cache (a count is
@@ -103,10 +142,10 @@ class UnnestedConn(IndexedConn):
                 return
             dirs.append(f"{self.home['runs']}/{batch['dir']}")
         self.con.execute("CREATE TABLE zones AS " + " UNION ALL ".join(
-            f"SELECT shard + {n} AS shard, * EXCLUDE (shard) FROM read_parquet('{d}/zones.parquet')"
+            f"SELECT shard + {n} AS shard, * EXCLUDE (shard) FROM read_parquet('{self._near(d, "zones.parquet")}')"
             for d, n in zip(dirs, self.base, strict=False)))  # fmt: skip
         self.con.execute("CREATE VIEW callids AS " + " UNION ALL ".join(
-            f"SELECT id, shard + {n} AS shard FROM read_parquet('{d}/callids.parquet')"
+            f"SELECT id, shard + {n} AS shard FROM read_parquet('{self._near(d, "callids.parquet")}')"
             for d, n in zip(dirs, self.base, strict=False)))  # fmt: skip
         self.has_skip = True
 
@@ -222,7 +261,8 @@ class UnnestedConn(IndexedConn):
                 return
             dirs.append(f"{self.home['runs']}/{batch['dir']}")
         self.con.execute("CREATE VIEW runloc AS " + " UNION ALL ".join(
-            f"SELECT trace_id, shard + {n} AS shard, run, rec, strs FROM read_parquet('{d}/runloc.parquet')"
+            f"SELECT trace_id, shard + {n} AS shard, run, rec, strs "
+            f"FROM read_parquet('{self._near(d, 'runloc.parquet')}')"
             for d, n in zip(dirs, self.base, strict=False)))  # fmt: skip
         self.has_runloc = True
         self._dirs = dirs
@@ -233,12 +273,25 @@ class UnnestedConn(IndexedConn):
         """The rows of a trace, (shard, run, record groups or None for "no hint", string groups): SQL on ``h.runloc``,
         a DuckDB table sorted by trace id (zone maps find the row group)."""
         if not self._runloc_ready:
-            self.con.execute("ATTACH ':memory:' AS h (COMPRESS)")
             sql = " UNION ALL ".join(
                 f"SELECT unhex(trace_id) AS k, shard + {n} AS shard, run, rec, strs "
-                f"FROM read_parquet('{d}/runloc.parquet')"
+                f"FROM read_parquet('{self._near(d, 'runloc.parquet')}')"
                 for d, n in zip(self._dirs, self.base, strict=False))  # fmt: skip
-            self.con.execute(f"CREATE TABLE h.runloc AS SELECT * FROM ({sql}) ORDER BY k, shard, run")
+            built = None
+            if self.dcache is not None:
+
+                def build(path: Path) -> None:
+                    self.con.execute(f"ATTACH '{path}' AS hb")
+                    self.con.execute(f"CREATE TABLE hb.runloc AS SELECT * FROM ({sql}) ORDER BY k, shard, run")
+                    self.con.execute("DETACH hb")
+
+                ins = [f"{b['dir']}/runloc.parquet" for b in self.batches]
+                built = self.dcache.derived("runloc.duckdb v1", ins, build, ".duckdb")
+            if built is not None:
+                self.con.execute(f"ATTACH '{built}' AS h (READ_ONLY)")
+            else:
+                self.con.execute("ATTACH ':memory:' AS h (COMPRESS)")
+                self.con.execute(f"CREATE TABLE h.runloc AS SELECT * FROM ({sql}) ORDER BY k, shard, run")
             self._runloc_ready = True
         try:
             k = bytes.fromhex(trace_id)
@@ -251,6 +304,8 @@ class UnnestedConn(IndexedConn):
         return [(s, r, rec, strs or []) for s, r, rec, strs in rows]
 
     def close(self) -> None:
+        if self.dcache is not None:
+            self.dcache.write_stats()
         for p in (self.hint_pool, self.read_pool, self._cpu):
             if p is not None:
                 p.shutdown()
@@ -270,12 +325,14 @@ class UnnestedConn(IndexedConn):
         sizes = np.ones(len(self.shards), np.int64)
         for d, base in zip(self.dirs, self.base, strict=False):
             rows = self.con.execute(
-                f"SELECT lo, hi, part, grp, postings FROM read_parquet('{d}/index.parquet') ORDER BY part, grp"
+                f"SELECT lo, hi, part, grp, postings FROM read_parquet('{self._near(d, 'index.parquet')}') "
+                "ORDER BY part, grp"
             ).fetchall()
             self.lo.append([r[0] for r in rows])
             self.hi.append([r[1] for r in rows])
             self.at.append([(r[2], r[3], r[4]) for r in rows])
-            for s, n in self.con.execute(f"SELECT shard, searched FROM read_parquet('{d}/sizes.parquet')").fetchall():
+            sizes_file = self._near(d, "sizes.parquet")
+            for s, n in self.con.execute(f"SELECT shard, searched FROM read_parquet('{sizes_file}')").fetchall():
                 sizes[base + s] = max(1, n)
         self.sizes = sizes
         self.con.execute("CREATE VIEW vocab AS " + " UNION ALL ".join(
