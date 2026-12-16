@@ -3,9 +3,9 @@
 For each runs/experiments/X????/ that has a scorecard, this keeps the experiment
 description, the setup manifest (command, commit, versions, hardware), the code
 patch on top of that commit, the scorecard, every comparison, and the per-query
-rows of each arm, zstd-compressed. Rows hold query ids, timings, request and byte
-counts and an answer digest, never query strings or trace text. Request logs and
-job traces stay local. Absolute local paths are rewritten relative to the repo.
+rows and job events (process starts, memory) of each arm, zstd-compressed.
+Rows hold query ids, timings, request and byte counts and an answer digest,
+never query strings or trace text. Request logs stay local. Absolute local paths are rewritten relative to the repo.
 
     python scripts/export_results.py
 """
@@ -42,10 +42,11 @@ def export_one(src: Path) -> bool:
     for name in names:
         text = (src / name).read_text(errors="replace")
         (dst / name).write_text(_relative(text) if name.endswith((".json", ".md")) else text)
-    for rows in sorted(src.glob("arms/*/queries.jsonl")):
-        out = dst / "rows" / f"{rows.parent.name}.jsonl.zst"
-        out.parent.mkdir(exist_ok=True)
-        out.write_bytes(zstandard.ZstdCompressor(level=19).compress(rows.read_bytes()))
+    for kind, suffix in (("queries", ""), ("trace", ".trace")):
+        for f in sorted(src.glob(f"arms/*/{kind}.jsonl")):
+            out = dst / "rows" / f"{f.parent.name}{suffix}.jsonl.zst"
+            out.parent.mkdir(exist_ok=True)
+            out.write_bytes(zstandard.ZstdCompressor(level=19).compress(f.read_bytes()))
     return True
 
 

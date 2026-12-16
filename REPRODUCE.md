@@ -295,8 +295,9 @@ change in queries over 5 s, bytes and requests, and the keep rule. On our rows, 
 0.304 (0.28 to 0.323) per query, 0.312 for look-ups, 0.326 for the 95th percentile, 6 fewer queries over 5 s and
 0.286 of the requests, as in the paper.
 
-The rows in `results/experiments` carry no job events, so for them `compare.py` assumes processes started every 40
-queries (the suite's chunk). On X0033, X0043, X0049 and X0060 this gives exactly our scorecards' headline numbers.
+Each folder in `results/experiments` carries the per-query rows and the job events of its suite
+(`rows/main.jsonl.zst`, `rows/main.trace.jsonl.zst`), so `compare.py` rescores it exactly, peak memory included.
+`scripts/export_results.py` regenerates the folder from `runs/experiments`.
 
 ## 5. Running one experiment
 
