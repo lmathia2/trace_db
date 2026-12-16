@@ -135,7 +135,13 @@ def iter_runs(shard: Path, wanted: set[int] | None = None) -> Iterator[tuple[int
 
 
 def corpus_files(corpus: Path) -> list[str]:
-    return sorted(p.name for p in (corpus / "shards").glob("*.jsonl.zst"))
+    """The corpus's shard file names: from ``shards/``, or, once the shards were deleted (the store is then the source
+    copy, see ``SOURCE.md``), from ``shards.sha256.jsonl``."""
+    names = sorted(p.name for p in (corpus / "shards").glob("*.jsonl.zst"))
+    listed = corpus / "shards.sha256.jsonl"
+    if not names and listed.exists():
+        names = sorted(json.loads(x)["file"] for x in listed.read_text().splitlines() if x.strip())
+    return names
 
 
 def make_layout(store: Path, corpus: Path, out: Path) -> dict[str, Any]:

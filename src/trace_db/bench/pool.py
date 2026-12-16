@@ -59,7 +59,7 @@ def plan(pool: Path = POOL, only: str | None = None) -> list[dict[str, Any]]:
     tasks: list[dict[str, Any]] = []
     hal_tasks: list[dict[str, Any]] = []
     part_tasks: list[dict[str, Any]] = []
-    for d in sorted(RAW_HF.iterdir()):
+    for d in sorted(RAW_HF.iterdir()) if RAW_HF.exists() else []:
         meta_p = d / ".fetched.json"
         if not d.is_dir() or not meta_p.exists():
             continue
@@ -366,6 +366,23 @@ def _clean_partial(pool: Path) -> None:
             p.unlink()
 
 
+def task_key(task_id: str) -> str:
+    """The part of a task id that does not depend on which sources are present: the 12 hex digits after the number
+    of a numbered task (``00042-0123456789ab``), the whole id of the others (``hal-``, ``part-``, ``url-``,
+    ``label-``)."""
+    return task_id.split("-", 1)[1] if task_id[:5].isdigit() and task_id[5:6] == "-" else task_id
+
+
+def remap_ids(tasks: list[dict[str, Any]], ids: dict[str, str]) -> list[dict[str, Any]]:
+    """The tasks whose key is in ``ids`` (key -> the full corpus's id), renamed to that id; the others dropped."""
+    out = []
+    for t in tasks:
+        full = ids.get(task_key(t["id"]))
+        if full is not None:
+            out.append({**t, "id": full})
+    return out
+
+
 def build(
     workers: int = 8,
     pool: Path = POOL,
@@ -374,16 +391,23 @@ def build(
     max_gb: float = 16.0,
     min_free_gb: float = 8.0,
     limit: int | None = None,
+    ids: dict[str, str] | None = None,
 ) -> dict[str, int]:
     """Convert every task that is not done yet, with all processes together under ``max_gb``.
 
     Tasks that do not fit even alone are listed in ``deferred.json`` and stay "to do"; they are
-    tried again by the next build. ``LowMemory`` stops the build; a rerun resumes it."""
+    tried again by the next build. ``LowMemory`` stops the build; a rerun resumes it.
+
+    ``ids`` (the dataset release, ``trace_db.bench.release``): the full corpus's task ids by the stable part of their
+    id (the 12 hex digits after the number). The number of a task depends on which sources are present, so a build of
+    some sources alone takes the ids the full corpus gave them, and converts only those tasks."""
     for sub in ("shards", "index", "coverage", "blobs"):
         (pool / sub).mkdir(parents=True, exist_ok=True)
     with guarded.exclusive(pool / ".build.lock"):
         _clean_partial(pool)
         tasks = [t for t in plan(pool, only) if not (exclude and exclude in t["repo"])]
+        if ids is not None:
+            tasks = remap_ids(tasks, ids)
         todo = [t for t in tasks if not (pool / "index" / f"{t['id']}.jsonl").exists()]
         (pool / ("plan.json" if not only else f"plan-{_sha(only.encode())[:8]}.json")).write_text(
             json.dumps({"tasks": len(tasks), "todo": len(todo)})

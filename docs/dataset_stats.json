@@ -1,0 +1,781 @@
+{
+ "all": {
+  "runs": 16644630,
+  "spans": 770789773,
+  "model_calls": 227024101,
+  "calls_with_usage": 11271822,
+  "json_bytes": 1333523055447,
+  "sources_with_runs": 532,
+  "spans_per_run": {
+   "p10": 4.0,
+   "p50": 48.0,
+   "p90": 48.0,
+   "p99": 164.0
+  },
+  "calls_per_run": {
+   "p10": 1.0,
+   "p50": 15.0,
+   "p90": 15.0,
+   "p99": 53.0
+  },
+  "bytes_per_run": {
+   "p10": 3828.0,
+   "p50": 62386.0,
+   "p90": 87676.0,
+   "p99": 379087.70999999903
+  },
+  "largest_source_share_runs": 0.7384243446685207,
+  "top10_share_runs": 0.9727667121468004,
+  "effective_sources": 1.7711478407511538,
+  "top_sources": [
+   {
+    "source": "AlienKevin/SWE-ZERO-12M-trajectories",
+    "runs": 12290800,
+    "bytes": 815439438623
+   },
+   {
+    "source": "aisa-group/ResearchArena-Trajectories",
+    "runs": 2052722,
+    "bytes": 7723164249
+   },
+   {
+    "source": "aisa-group/PostTrainBench-Trajectories",
+    "runs": 989261,
+    "bytes": 7091580282
+   },
+   {
+    "source": "nvidia/SWE-Zero-openhands-trajectories",
+    "runs": 318115,
+    "bytes": 60089346324
+   },
+   {
+    "source": "Andromede-AI/messier",
+    "runs": 165650,
+    "bytes": 16223317932
+   },
+   {
+    "source": "SWE-bench/SWE-smith-trajectories",
+    "runs": 102078,
+    "bytes": 21184934050
+   },
+   {
+    "source": "nebius/SWE-agent-trajectories",
+    "runs": 80035,
+    "bytes": 10256683894
+   },
+   {
+    "source": "AI-Secure/DTap-Bench-Agent-Trajectories",
+    "runs": 67561,
+    "bytes": 4965541509
+   },
+   {
+    "source": "nebius/SWE-rebench-openhands-trajectories",
+    "runs": 67074,
+    "bytes": 27880449111
+   },
+   {
+    "source": "agent-evals/hal_traces",
+    "runs": 58046,
+    "bytes": 87292369126
+   },
+   {
+    "source": "jedisct1/security-audits",
+    "runs": 35216,
+    "bytes": 2192429331
+   },
+   {
+    "source": "nvidia/SWE-Hero-openhands-trajectories",
+    "runs": 34269,
+    "bytes": 13312334135
+   },
+   {
+    "source": "lambdasec/frame-agent-traces",
+    "runs": 28721,
+    "bytes": 1689891702
+   },
+   {
+    "source": "nebius/SWE-rebench-leaderboard-trajectories",
+    "runs": 27333,
+    "bytes": 14538686569
+   },
+   {
+    "source": "agent-data/misc-merged-claude-code-traces-v1",
+    "runs": 24798,
+    "bytes": 6537521476
+   },
+   {
+    "source": "lambda/hermes-agent-reasoning-traces",
+    "runs": 22347,
+    "bytes": 2655550841
+   },
+   {
+    "source": "CooperBench/trajectories",
+    "runs": 16762,
+    "bytes": 9166498749
+   },
+   {
+    "source": "ChrisDing1105/unified-agent-trajectories",
+    "runs": 10092,
+    "bytes": 2877766229
+   },
+   {
+    "source": "Exgentic/traces-v2",
+    "runs": 10069,
+    "bytes": 53534181341
+   },
+   {
+    "source": "agent-distillation-hf/qwen35-4b-hf-hub-qa-v2-glm-53-pi-160-grpo-eval",
+    "runs": 8616,
+    "bytes": 874946103
+   }
+  ],
+  "by_format": [
+   {
+    "value": "trajectory",
+    "runs": 16413950,
+    "bytes": 1074564251531
+   },
+   {
+    "value": "session",
+    "runs": 154359,
+    "bytes": 115201909519
+   },
+   {
+    "value": "hal",
+    "runs": 58046,
+    "bytes": 87292369126
+   },
+   {
+    "value": "exgentic",
+    "runs": 10069,
+    "bytes": 53534181341
+   },
+   {
+    "value": "tracelab",
+    "runs": 8058,
+    "bytes": 2748064205
+   },
+   {
+    "value": "openinference",
+    "runs": 148,
+    "bytes": 182279725
+   }
+  ],
+  "by_harness": [
+   {
+    "value": "trajectory",
+    "runs": 16413950,
+    "bytes": 1074564251531
+   },
+   {
+    "value": "pi",
+    "runs": 102020,
+    "bytes": 97728907827
+   },
+   {
+    "value": "hal",
+    "runs": 58046,
+    "bytes": 87292369126
+   },
+   {
+    "value": "claude_code",
+    "runs": 47625,
+    "bytes": 9308883083
+   },
+   {
+    "value": "exgentic",
+    "runs": 10217,
+    "bytes": 53716461066
+   },
+   {
+    "value": "tracelab",
+    "runs": 8058,
+    "bytes": 2748064205
+   },
+   {
+    "value": "codex",
+    "runs": 4558,
+    "bytes": 5376445099
+   },
+   {
+    "value": "pi_events",
+    "runs": 156,
+    "bytes": 2787673510
+   }
+  ],
+  "by_license_class": [
+   {
+    "value": "permissive",
+    "runs": 16167050,
+    "bytes": 1155916730156
+   },
+   {
+    "value": "no license",
+    "runs": 289772,
+    "bytes": 153129792331
+   },
+   {
+    "value": "other",
+    "runs": 177327,
+    "bytes": 20498746393
+   },
+   {
+    "value": "non-commercial",
+    "runs": 5425,
+    "bytes": 3540148783
+   },
+   {
+    "value": "copyleft",
+    "runs": 4879,
+    "bytes": 253505764
+   },
+   {
+    "value": "gated",
+    "runs": 177,
+    "bytes": 184132020
+   }
+  ],
+  "by_group": [
+   {
+    "value": "main",
+    "runs": 16221177,
+    "bytes": 1192027281899
+   },
+   {
+    "value": "tag crawl",
+    "runs": 420106,
+    "bytes": 140063194168
+   },
+   {
+    "value": "human-labelled failures",
+    "runs": 3347,
+    "bytes": 1432579380
+   }
+  ],
+  "by_year": [
+   {
+    "value": "2000",
+    "runs": 1,
+    "bytes": 918551
+   },
+   {
+    "value": "2023",
+    "runs": 2,
+    "bytes": 15149369
+   },
+   {
+    "value": "2024",
+    "runs": 5693,
+    "bytes": 5334791750
+   },
+   {
+    "value": "2025",
+    "runs": 76952,
+    "bytes": 97316095111
+   },
+   {
+    "value": "2026",
+    "runs": 270206,
+    "bytes": 215110019108
+   },
+   {
+    "value": "no timestamp",
+    "runs": 16291776,
+    "bytes": 1015746081558
+   }
+  ]
+ },
+ "released": {
+  "runs": 16177354,
+  "spans": 751780661,
+  "model_calls": 221765045,
+  "calls_with_usage": 9122410,
+  "json_bytes": 1159710384703,
+  "sources_with_runs": 161,
+  "spans_per_run": {
+   "p10": 4.0,
+   "p50": 48.0,
+   "p90": 48.0,
+   "p99": 160.0
+  },
+  "calls_per_run": {
+   "p10": 1.0,
+   "p50": 15.0,
+   "p90": 15.0,
+   "p99": 52.0
+  },
+  "bytes_per_run": {
+   "p10": 3810.0,
+   "p50": 62237.0,
+   "p90": 85805.0,
+   "p99": 318374.47000000067
+  },
+  "largest_source_share_runs": 0.7597534182660527,
+  "top10_share_runs": 0.9913321424504897,
+  "effective_sources": 1.673451067549736,
+  "top_sources": [
+   {
+    "source": "AlienKevin/SWE-ZERO-12M-trajectories",
+    "runs": 12290800,
+    "bytes": 815439438623
+   },
+   {
+    "source": "aisa-group/ResearchArena-Trajectories",
+    "runs": 2052722,
+    "bytes": 7723164249
+   },
+   {
+    "source": "aisa-group/PostTrainBench-Trajectories",
+    "runs": 989261,
+    "bytes": 7091580282
+   },
+   {
+    "source": "nvidia/SWE-Zero-openhands-trajectories",
+    "runs": 318115,
+    "bytes": 60089346324
+   },
+   {
+    "source": "SWE-bench/SWE-smith-trajectories",
+    "runs": 102078,
+    "bytes": 21184934050
+   },
+   {
+    "source": "nebius/SWE-agent-trajectories",
+    "runs": 80035,
+    "bytes": 10256683894
+   },
+   {
+    "source": "AI-Secure/DTap-Bench-Agent-Trajectories",
+    "runs": 67561,
+    "bytes": 4965541509
+   },
+   {
+    "source": "nebius/SWE-rebench-openhands-trajectories",
+    "runs": 67074,
+    "bytes": 27880449111
+   },
+   {
+    "source": "jedisct1/security-audits",
+    "runs": 35216,
+    "bytes": 2192429331
+   },
+   {
+    "source": "nvidia/SWE-Hero-openhands-trajectories",
+    "runs": 34269,
+    "bytes": 13312334135
+   },
+   {
+    "source": "nebius/SWE-rebench-leaderboard-trajectories",
+    "runs": 27333,
+    "bytes": 14538686569
+   },
+   {
+    "source": "lambda/hermes-agent-reasoning-traces",
+    "runs": 22347,
+    "bytes": 2655550841
+   },
+   {
+    "source": "CooperBench/trajectories",
+    "runs": 16762,
+    "bytes": 9166498749
+   },
+   {
+    "source": "Exgentic/traces-v2",
+    "runs": 10069,
+    "bytes": 53534181341
+   },
+   {
+    "source": "uw-syfi__TraceLab-v0.0.2",
+    "runs": 8058,
+    "bytes": 2748064205
+   },
+   {
+    "source": "Hcompany/trajectories",
+    "runs": 7366,
+    "bytes": 931503670
+   },
+   {
+    "source": "OpenHands/openhands-evaluation-outputs",
+    "runs": 5693,
+    "bytes": 5334791750
+   },
+   {
+    "source": "search-engine-bench/trajectories",
+    "runs": 5420,
+    "bytes": 3390899191
+   },
+   {
+    "source": "Jadson/ox-alpha-pi-traces-emacs-bridge",
+    "runs": 4997,
+    "bytes": 596597971
+   },
+   {
+    "source": "sornnakub/Fable-5-traces",
+    "runs": 4772,
+    "bytes": 168020838
+   }
+  ],
+  "by_format": [
+   {
+    "value": "trajectory",
+    "runs": 16097056,
+    "bytes": 1007029558037
+   },
+   {
+    "value": "session",
+    "runs": 62171,
+    "bytes": 96398581120
+   },
+   {
+    "value": "exgentic",
+    "runs": 10069,
+    "bytes": 53534181341
+   },
+   {
+    "value": "tracelab",
+    "runs": 8058,
+    "bytes": 2748064205
+   }
+  ],
+  "by_harness": [
+   {
+    "value": "trajectory",
+    "runs": 16097056,
+    "bytes": 1007029558037
+   },
+   {
+    "value": "claude_code",
+    "runs": 39927,
+    "bytes": 6209864793
+   },
+   {
+    "value": "pi",
+    "runs": 19132,
+    "bytes": 86695645319
+   },
+   {
+    "value": "exgentic",
+    "runs": 10069,
+    "bytes": 53534181341
+   },
+   {
+    "value": "tracelab",
+    "runs": 8058,
+    "bytes": 2748064205
+   },
+   {
+    "value": "codex",
+    "runs": 2956,
+    "bytes": 705397498
+   },
+   {
+    "value": "pi_events",
+    "runs": 156,
+    "bytes": 2787673510
+   }
+  ],
+  "by_license_class": [
+   {
+    "value": "permissive",
+    "runs": 16167050,
+    "bytes": 1155916730156
+   },
+   {
+    "value": "non-commercial",
+    "runs": 5425,
+    "bytes": 3540148783
+   },
+   {
+    "value": "copyleft",
+    "runs": 4879,
+    "bytes": 253505764
+   }
+  ],
+  "by_group": [
+   {
+    "value": "main",
+    "runs": 16111171,
+    "bytes": 1064404561370
+   },
+   {
+    "value": "tag crawl",
+    "runs": 63197,
+    "bytes": 94068055418
+   },
+   {
+    "value": "human-labelled failures",
+    "runs": 2986,
+    "bytes": 1237767915
+   }
+  ],
+  "by_year": [
+   {
+    "value": "2023",
+    "runs": 2,
+    "bytes": 15149369
+   },
+   {
+    "value": "2024",
+    "runs": 5693,
+    "bytes": 5334791750
+   },
+   {
+    "value": "2025",
+    "runs": 18751,
+    "bytes": 9840659857
+   },
+   {
+    "value": "2026",
+    "runs": 88370,
+    "bytes": 158068485771
+   },
+   {
+    "value": "no timestamp",
+    "runs": 16064538,
+    "bytes": 986451297956
+   }
+  ]
+ },
+ "restricted": {
+  "runs": 467276,
+  "spans": 19009112,
+  "model_calls": 5259056,
+  "calls_with_usage": 2149412,
+  "json_bytes": 173812670744,
+  "sources_with_runs": 371,
+  "spans_per_run": {
+   "p10": 4.0,
+   "p50": 18.0,
+   "p90": 83.0,
+   "p99": 332.0
+  },
+  "calls_per_run": {
+   "p10": 1.0,
+   "p50": 4.0,
+   "p90": 26.0,
+   "p99": 91.0
+  },
+  "bytes_per_run": {
+   "p10": 10919.0,
+   "p50": 92606.5,
+   "p90": 425945.0,
+   "p99": 4203087.75
+  },
+  "largest_source_share_runs": 0.3545014081613436,
+  "top10_share_runs": 0.6881650245251201,
+  "effective_sources": 6.624947278314968,
+  "top_sources": [
+   {
+    "source": "Andromede-AI/messier",
+    "runs": 165650,
+    "bytes": 16223317932
+   },
+   {
+    "source": "agent-evals/hal_traces",
+    "runs": 58046,
+    "bytes": 87292369126
+   },
+   {
+    "source": "lambdasec/frame-agent-traces",
+    "runs": 28721,
+    "bytes": 1689891702
+   },
+   {
+    "source": "agent-data/misc-merged-claude-code-traces-v1",
+    "runs": 24798,
+    "bytes": 6537521476
+   },
+   {
+    "source": "ChrisDing1105/unified-agent-trajectories",
+    "runs": 10092,
+    "bytes": 2877766229
+   },
+   {
+    "source": "agent-distillation-hf/qwen35-4b-hf-hub-qa-v2-glm-53-pi-160-grpo-eval",
+    "runs": 8616,
+    "bytes": 874946103
+   },
+   {
+    "source": "open-agent-leaderboard/traces",
+    "runs": 7268,
+    "bytes": 1516117522
+   },
+   {
+    "source": "agent-distillation-hf/qwen35-4b-think-cfx-a-paper-urls-v2-glm-53-opencode-124-eval",
+    "runs": 6200,
+    "bytes": 962831060
+   },
+   {
+    "source": "nielsr/qwen35-9b-url-agent-v3-eval",
+    "runs": 6088,
+    "bytes": 984965257
+   },
+   {
+    "source": "nielsr/qwen35-4b-url-agent-oc2-eval",
+    "runs": 6084,
+    "bytes": 1141240483
+   },
+   {
+    "source": "nielsr/qwen35-4b-url-agent-v3-eval-public",
+    "runs": 6084,
+    "bytes": 878771651
+   },
+   {
+    "source": "SWE-Gym/OpenHands-Sampled-Trajectories",
+    "runs": 6055,
+    "bytes": 1810730973
+   },
+   {
+    "source": "agent-distillation-hf/qwen35-4b-think-grpo-base-calls-paper-urls-v2-opencode-124-eval",
+    "runs": 5550,
+    "bytes": 730716698
+   },
+   {
+    "source": "nielsr/qwen35-4b-url-agent-oc2-traces",
+    "runs": 5544,
+    "bytes": 1174125726
+   },
+   {
+    "source": "nielsr/qwen35-9b-url-agent-v3-ckpt-eval",
+    "runs": 4864,
+    "bytes": 617738378
+   },
+   {
+    "source": "agent-distillation-hf/babyai-repl-evals",
+    "runs": 4800,
+    "bytes": 726053212
+   },
+   {
+    "source": "owenqwenllmwine/bigpi-1",
+    "runs": 4673,
+    "bytes": 598312993
+   },
+   {
+    "source": "TeichAI/DeepSeek-v4-Pro-Agent",
+    "runs": 4006,
+    "bytes": 437614599
+   },
+   {
+    "source": "agent-distillation-hf/qwen35-4b-think-mixed-27b-grpo-hf-hub-qa-pi-160-eval",
+    "runs": 3840,
+    "bytes": 357091744
+   },
+   {
+    "source": "Ringo42069/jake-glm-companion",
+    "runs": 3556,
+    "bytes": 20289236
+   }
+  ],
+  "by_format": [
+   {
+    "value": "trajectory",
+    "runs": 316894,
+    "bytes": 67534693494
+   },
+   {
+    "value": "session",
+    "runs": 92188,
+    "bytes": 18803328399
+   },
+   {
+    "value": "hal",
+    "runs": 58046,
+    "bytes": 87292369126
+   },
+   {
+    "value": "openinference",
+    "runs": 148,
+    "bytes": 182279725
+   }
+  ],
+  "by_harness": [
+   {
+    "value": "trajectory",
+    "runs": 316894,
+    "bytes": 67534693494
+   },
+   {
+    "value": "pi",
+    "runs": 82888,
+    "bytes": 11033262508
+   },
+   {
+    "value": "hal",
+    "runs": 58046,
+    "bytes": 87292369126
+   },
+   {
+    "value": "claude_code",
+    "runs": 7698,
+    "bytes": 3099018290
+   },
+   {
+    "value": "codex",
+    "runs": 1602,
+    "bytes": 4671047601
+   },
+   {
+    "value": "exgentic",
+    "runs": 148,
+    "bytes": 182279725
+   }
+  ],
+  "by_license_class": [
+   {
+    "value": "no license",
+    "runs": 289772,
+    "bytes": 153129792331
+   },
+   {
+    "value": "other",
+    "runs": 177327,
+    "bytes": 20498746393
+   },
+   {
+    "value": "gated",
+    "runs": 177,
+    "bytes": 184132020
+   }
+  ],
+  "by_group": [
+   {
+    "value": "tag crawl",
+    "runs": 356909,
+    "bytes": 45995138750
+   },
+   {
+    "value": "main",
+    "runs": 110006,
+    "bytes": 127622720529
+   },
+   {
+    "value": "human-labelled failures",
+    "runs": 361,
+    "bytes": 194811465
+   }
+  ],
+  "by_year": [
+   {
+    "value": "2000",
+    "runs": 1,
+    "bytes": 918551
+   },
+   {
+    "value": "2025",
+    "runs": 58201,
+    "bytes": 87475435254
+   },
+   {
+    "value": "2026",
+    "runs": 181836,
+    "bytes": 57041533337
+   },
+   {
+    "value": "no timestamp",
+    "runs": 227238,
+    "bytes": 29294783602
+   }
+  ]
+ },
+ "sources_pinned": 552
+}
