@@ -250,7 +250,7 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <tr><td>Requests, all queries</td><td>535,463</td><td>153,191</td><td>0.29</td></tr>
 <tr><td>Most memory used</td><td>12.6 GB</td><td>11.1 GB</td><td>0.88</td></tr>
 </table></div>
-<p>Because look-ups make up 346 of the 587 queries, the plain geometric mean mostly describes them. Weighting each class equally, with the bootstrap drawn within each class, gives a larger gain, 0.24, mainly because the four link queries of Q12 became several hundred times faster. The final design with the merged simplification (X0049) has <span class="todo">its full scorecard to come</span>.</p>
+<p>Because look-ups make up 346 of the 587 queries, the plain geometric mean mostly describes them. Weighting each class equally, with the bootstrap drawn within each class, gives a larger gain, 0.24, mainly because the four link queries of Q12 became several hundred times faster. The merged simplification (X0049) keeps this scorecard within 3%, 0.315 (0.290–0.332) of the baseline per query with the same 12 slow queries, and makes a fresh client start in 0.8 s instead of 23 s (Section 4.5).</p>
 
 <h3>4.2 The climb</h3>
 <p>Figure 5 follows the kept lineage on the S3 model, from the baseline to the final design, with the one discarded suite on the way. Each measure tells part of the story: the store shrank first, then the slow queries went down, and the median fell last. Figure 6 shows each step as a paired comparison with its interval, and the running product of the kept steps.</p>
@@ -439,7 +439,7 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <p><i>Pipeline the text reads (X0014).</i> Text searches used to fetch a block, decode it, then fetch the next. Separating fetching from decoding, merging nearby ranges into 8 MB requests and keeping about 96 in flight cut requests by 41% and bytes by 12%, and per-query time to 0.95 (0.94–0.96).</p>
 <p><i>Load hint tables at start, and decode only what the query asks for (X0028, X0035).</i> These are two ideas, and the measurements separate them. Loading the run hints into memory at start (X0028) made per-query time 0.68 (0.65–0.71) of X0032 but was discarded for 19% more memory. X0035 added column projection: a run read used to decode a whole row group of 54,000 to 59,000 steps to return 8 to 280 of them, and attribute maps made up 58% of the bytes it decoded. Against X0028, projection alone gives 0.79 (0.77–0.82); together, 0.54 (0.51–0.57) of X0032, within the memory limit. Bytes and requests did not change: the cost was the reader's work, not S3.</p>
 <p><i>Keep every file's metadata in memory (X0043).</i> The request logs of X0035 showed that 1,056 of its 1,668 timed look-ups opened a steps file cold, which costs a size request and two footer reads in series before any data. Loading all 1,242 footers into DuckDB's own caches at start takes 2 seconds, about 3,700 requests, 174 MB of memory and about 20 lines of code. A run read fell from 146 ms to 44 ms, and the median query by a further 35%: 0.65 (0.58–0.67).</p>
-<p><i>Let DuckDB hold the locator (X0046b).</i> The locator of runs was a custom structure that took 30 seconds to build. As a DuckDB in-memory table it loads in under a second and answered look-ups at the same speed in its pilot, 1.00 (0.99–1.05), with 60 fewer lines of code. <span class="todo">Full suite (X0049) to come.</span></p>
+<p><i>Let DuckDB hold the locator (X0046b).</i> The locator of runs was a custom structure that took 30 seconds to build. As a DuckDB in-memory table it loads in under a second and answered look-ups at the same speed in its pilot, 1.00 (0.99–1.05), with 60 fewer lines of code. Its full suite (X0049, 5 repetitions, 587 of 587 right) is 3% slower than X0043 per query, 1.034 (1.027–1.039), with the same 95th percentile, 1.01 (0.94–1.04), the same 12 queries over 5 s and 16% less peak memory (9.3 GB). By the keep rule it would be discarded, being better on 1 metric of 10; it was merged anyway, for the simpler code and for a fresh client, which no longer waits 23 seconds to start (Section 4.5). Against the baseline it takes 0.315 (0.290–0.332) of the time per query.</p>
 
 <h3>4.4 Ablation: what each component contributes</h3>
 <p><span class="todo">To come.</span> Leave-one-out runs of the final design, and the baseline store with the two reader-side ideas added, separate the gain due to the store layout from the gain any DuckDB reader on S3 would get from caching footers and projecting columns.</p>
@@ -448,16 +448,16 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <p><i>A/A calibration.</i> <span class="todo">To come.</span></p>
 <p><i>Held-out queries.</i> <span class="todo">To come.</span></p>
 <p><i>Other S3 models.</i> <span class="todo">To come.</span></p>
-<p><i>Cold client.</i> The scorecard sets aside start-up and the first query of each class, as a long-running service would (Section 3.4). Table 9 re-scores the same stored rows as a client that starts fresh: every query timed on its first run, and start-up counted separately. The median gain holds: the final design takes 0.35 (0.32–0.39) of the baseline's time per query under cold timing, against 0.30 under service timing, and look-ups 0.36 (0.32–0.40). The tail does not. X0035 and X0043 build their run locator at start, which takes about 23 seconds per process, and the first queries of a fresh process wait for it. Under cold timing the final design has 26 queries over 5 s against the baseline's 19, and its 95th percentile is no clearly better: 1.28 (0.27–11.0). The locator of X0046b loads in under a second, which should remove most of this cost; its full suite (X0049) will show it. <span class="todo">X0049 cold-client numbers to come.</span></p>
+<p><i>Cold client.</i> The scorecard sets aside start-up and the first query of each class, as a long-running service would (Section 3.4). Table 9 re-scores the same stored rows as a client that starts fresh: every query timed on its first run, and start-up counted separately. The median gain holds: the final design takes 0.35 (0.32–0.39) of the baseline's time per query under cold timing, against 0.30 under service timing, and look-ups 0.36 (0.32–0.40). The tail does not. X0035 and X0043 build their run locator at start, which takes about 23 seconds per process, and the first queries of a fresh process wait for it. Under cold timing the final design has 26 queries over 5 s against the baseline's 19, and its 95th percentile is no clearly better: 1.28 (0.27–11.0). The locator of X0046b loads in under a second, and its full suite (X0049) shows that this removes the cost: start-up falls to 0.81 s per process, and a fresh client has the same 12 queries over 5 s as the scorecard, against the baseline's 19. Against the baseline under cold timing, X0049 takes 0.335 (0.309–0.355) of the time per query, has 7 fewer queries over 5 s (3 to 12 fewer), and its 95th percentile is 0.79 s against 1.21 s.</p>
 <div class="scroll"><table>
-<caption>Table 9: Cold-client view of the same suites: every query timed on its first run, nothing set aside, 3 repetitions in 45 to 48 fresh processes each. In brackets, the service-timing value from the scorecard. Start-up and time to first answer: median per process, with the range.</caption>
-<tr><th>Measure</th><th>Baseline X0033</th><th>X0032</th><th>X0035</th><th>Final X0043</th></tr>
-<tr><td>Median query</td><td>0.287 s (0.280)</td><td>0.284 s (0.279)</td><td>0.153 s (0.148)</td><td>0.100 s (0.096)</td></tr>
-<tr><td>95th percentile</td><td>1.21 s (0.77)</td><td>0.51 s (0.50)</td><td>1.65 s (0.33)</td><td>1.54 s (0.25)</td></tr>
-<tr><td>Queries over 5 s</td><td>19 (18)</td><td>12 (12)</td><td>26 (12)</td><td>26 (12)</td></tr>
-<tr><td>Median look-up</td><td>0.292 s (0.288)</td><td>0.289 s (0.286)</td><td>0.152 s (0.148)</td><td>0.099 s (0.085)</td></tr>
-<tr><td>Start-up</td><td>0.33 s (0.00–13.5)</td><td>0.27 s (0.00–0.51)</td><td>23.0 s (0.05–28.1)</td><td>22.8 s (0.08–33.2)</td></tr>
-<tr><td>Time to first answer</td><td>0.42 s (0.01–23.7)</td><td>0.34 s (0.01–0.73)</td><td>23.0 s (0.05–28.2)</td><td>22.8 s (0.09–33.2)</td></tr>
+<caption>Table 9: Cold-client view of the same suites: every query timed on its first run, nothing set aside, 3 repetitions in 45 to 48 fresh processes each (X0049: 5 repetitions, 75 processes). In brackets, the service-timing value from the scorecard. Start-up and time to first answer: median per process, with the range.</caption>
+<tr><th>Measure</th><th>Baseline X0033</th><th>X0032</th><th>X0035</th><th>X0043</th><th>Final X0049</th></tr>
+<tr><td>Median query</td><td>0.287 s (0.280)</td><td>0.284 s (0.279)</td><td>0.153 s (0.148)</td><td>0.100 s (0.096)</td><td>0.100 s (0.097)</td></tr>
+<tr><td>95th percentile</td><td>1.21 s (0.77)</td><td>0.51 s (0.50)</td><td>1.65 s (0.33)</td><td>1.54 s (0.25)</td><td>0.79 s (0.25)</td></tr>
+<tr><td>Queries over 5 s</td><td>19 (18)</td><td>12 (12)</td><td>26 (12)</td><td>26 (12)</td><td>12 (12)</td></tr>
+<tr><td>Median look-up</td><td>0.292 s (0.288)</td><td>0.289 s (0.286)</td><td>0.152 s (0.148)</td><td>0.099 s (0.085)</td><td>0.100 s (0.088)</td></tr>
+<tr><td>Start-up</td><td>0.33 s (0.00–13.5)</td><td>0.27 s (0.00–0.51)</td><td>23.0 s (0.05–28.1)</td><td>22.8 s (0.08–33.2)</td><td>0.81 s (0.08–1.04)</td></tr>
+<tr><td>Time to first answer</td><td>0.42 s (0.01–23.7)</td><td>0.34 s (0.01–0.73)</td><td>23.0 s (0.05–28.2)</td><td>22.8 s (0.09–33.2)</td><td>0.83 s (0.09–1.05)</td></tr>
 </table></div>
 <p><i>Concurrent users.</i> The scorecard runs one query at a time. To see how the design serves several users, one service process per design answered 200 queries from the suite at each of 1, 2, 4 and 8 closed-loop clients, on the same simulated S3, with the same admission rule for both: one query of a scanning class (text search, pattern, structure, conjunction) at a time. All 1,600 answers were right on both designs. Throughput hardly changes with the number of clients (Table 10): the few scanning queries run one at a time and set the wall time, so queries per second measures them rather than look-ups. The latency of the other queries is the better measure. Their 95th percentile rises from 0.63 s at one client to 3.3 s at eight on the baseline, and from 0.23 s to 0.68 s on the final design, which also stays below 10 GB of memory. Each design ran once, and each level holds only 5 scanning queries, so the tail over all queries is noisy: the baseline's 16.5 s at 4 clients is one query.</p>
 <div class="scroll"><table>
@@ -653,7 +653,7 @@ runs:[
 {id:"X0028",k:0,m:.199,o:12,s:137.82,n:"hint tables at start"},
 {id:"X0035",k:1,m:.1476,o:12,s:137.82,n:"hint tables + projection"},
 {id:"X0043",k:1,m:.0957,o:12,s:137.82,n:"preload every footer"},
-{id:"X0049",k:1,m:null,o:null,s:137.82,n:"+ locator in DuckDB (X0046b)"}],
+{id:"X0049",k:1,m:.0966,o:12,s:137.82,n:"+ locator in DuckDB (X0046b)"}],
 pairs:[
 {a:"X0034",b:"X0033",k:1,v:1.135,lo:1.098,hi:1.145,w:"30% smaller store",x:"look-ups 1.19, p95 0.94, store 0.70"},
 {a:"X0029",b:"X0034",k:1,v:.83,lo:.784,hi:.874,w:"4 fewer slow queries",x:"look-ups 0.85, p95 0.71, requests 0.72"},
@@ -662,7 +662,7 @@ pairs:[
 {a:"X0028",b:"X0032",k:0,v:.68,lo:.649,hi:.705,w:"memory +19%",x:"look-ups 0.68, p95 0.82"},
 {a:"X0035",b:"X0032",k:1,v:.535,lo:.51,hi:.566,w:"median halved",x:"look-ups 0.48, p95 0.67"},
 {a:"X0043",b:"X0035",k:1,v:.717,lo:.693,hi:.74,w:"no cold footers",x:"look-ups 0.68, p95 0.75"},
-{a:"X0049",b:"X0043",k:1,v:null,w:"same speed, less code"}],
+{a:"X0049",b:"X0043",k:1,v:1.034,lo:1.027,hi:1.039,w:"start-up 23 s → 0.8 s",x:"look-ups 1.03, p95 1.01, memory 0.84; merged for simpler code"}],
 direct:{a:"X0043",b:"X0033",v:.304,lo:.28,hi:.323},
 slow:[
 {q:"Q16-000",t:46.4,b:18.9,n:7.6,c:"keep",h:"pattern over all text; the word index names 30.2 GB of candidates, 7.6 GB of which hold a match; CPU-bound"},
