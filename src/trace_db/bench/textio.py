@@ -96,8 +96,12 @@ class Failed(RuntimeError):
 def scan(items: Iterable[Any], path_of: Callable[[Any], str], plan: Callable[[Any], Plan],
          decode: Callable[[Any, pa.Table], Any], fetch: Callable[[str, int, int], bytes], io: Executor,
          cpu: Executor, *, budget: int = BUDGET_BYTES, window: int = WINDOW, planners: int = 4,
-         unit: int = UNIT, gap: int = GAP_BYTES, cap: int = SPAN_MAX) -> list[Any]:  # fmt: skip
-    """Run ``decode(item, table)`` over the wanted row groups of every item; the list of its results."""
+         unit: int = UNIT, gap: int = GAP_BYTES, cap: int = SPAN_MAX,
+         done: Callable[[Any], None] | None = None) -> list[Any]:  # fmt: skip
+    """Run ``decode(item, table)`` over the wanted row groups of every item; the list of its results.
+
+    ``done(item)``, if given, runs (on the thread of the item's last decode) once every row group of the item is
+    decoded, so a caller can start the next step for that item while the others are still read."""
     results: list[Any] = []
     errors: list[BaseException] = []
     lock = threading.Lock()
@@ -170,7 +174,17 @@ def scan(items: Iterable[Any], path_of: Callable[[Any], str], plan: Callable[[An
             errors.append(e)
             spans = []
             p = Plan(None, [])
-        whole = Count(len(spans) + 1, slots.release)
+
+        def finish(item: Any = item) -> None:
+            try:
+                if done is not None and not errors:
+                    done(item)
+            except BaseException as e:  # noqa: BLE001
+                errors.append(e)
+            finally:
+                slots.release()
+
+        whole = Count(len(spans) + 1, finish)
         for sp in spans:
             room.take(sp[1] - sp[0])
             begin()

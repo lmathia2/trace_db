@@ -32,6 +32,9 @@ EDGE_GROUPS = 400  # row groups worth reading for a word of which only the begin
 Word = tuple[str, bool, bool]
 OWN_LISTS_BELOW = 0.5  # share of all shards under which the shards' own word lists are cheaper than the vocabulary
 FINGERPRINT_ABOVE = 2000  # strings with very long words left after all other words: fewer are simply looked at
+# the steps columns the search queries read through ``_steps(name=...)`` (``_spans_with``, ``_search_errtext``)
+STEP_COLS = ("trace_id", "span_id", "step", "source", "record_id", "gen_ai_tool_call_result_id")
+EMPTY_HITS = pa.table({"shard": pa.array([], pa.int32()), "text": pa.array([], pa.int32())})
 
 
 def member(a: Any, b: Any) -> Any:
@@ -73,6 +76,12 @@ class UnnestedConn(IndexedConn):
     # at connect, load every steps footer and file size into DuckDB's own metadata caches (``steps_prewarm``), so a
     # first run read skips the HEAD and the footer reads
     PREWARM: ClassVar[bool] = False
+    # ``text_overlap``: a search streams its phases per shard instead of running them one after another. As soon as
+    # every candidate row group of a shard is checked, the records of its hits are found (``holders``) and the steps
+    # that name them are read (``_steps_of``), while the strings of other shards are still being fetched; the query's
+    # SQL then reads those steps rows from a temp table instead of the steps files
+    OVERLAP: ClassVar[bool] = False
+    OVERLAP_STEPS: ClassVar[int] = 32  # steps reads (one DuckDB cursor each) at once
 
     def __init__(self, root: Path | str, mode: Mode, threads: int, memory_gb: float, port: int | None = None,
                  cache: Path | None = None) -> None:  # fmt: skip
@@ -85,6 +94,9 @@ class UnnestedConn(IndexedConn):
         self._edge: list[Word] = []
         self._cpu = ThreadPoolExecutor(self.CPU) if self.PIPELINE else None
         self._io = (self.texts.requests or ThreadPoolExecutor(8)) if self.PIPELINE else None
+        self._pre_steps: dict[str, str] = {}  # hits table -> temp table of the steps rows that name its records
+        self._ov = ThreadPoolExecutor(16) if self.PIPELINE and self.OVERLAP else None
+        self._ovs = ThreadPoolExecutor(self.OVERLAP_STEPS) if self.PIPELINE and self.OVERLAP else None
 
     def _prewarm_steps(self) -> None:
         """Footers and sizes of all steps files into ``parquet_metadata_cache`` / the HTTP metadata cache (a count is
@@ -251,7 +263,7 @@ class UnnestedConn(IndexedConn):
         return [(s, r, rec, strs or []) for s, r, rec, strs in rows]
 
     def close(self) -> None:
-        for p in (self.hint_pool, self.read_pool, self._cpu):
+        for p in (self.hint_pool, self.read_pool, self._cpu, self._ov, self._ovs):
             if p is not None:
                 p.shutdown()
         super().close()
@@ -739,8 +751,9 @@ class UnnestedConn(IndexedConn):
         return self.memo["steps", shard, run]
 
     def _scan(self, todo: list[int], cand: dict[int, pa.Array | None], phrase: str | None, regex: str | None,
-              ignore_case: bool) -> dict[int, list[pa.Array]]:  # fmt: skip
-        """The strings of these shards that contain the phrase (or match the pattern), by the I/O pipeline."""
+              ignore_case: bool, shard_done: Any = None) -> dict[int, list[pa.Array]]:  # fmt: skip
+        """The strings of these shards that contain the phrase (or match the pattern), by the I/O pipeline.
+        ``shard_done(shard, ids)``, if given, runs as soon as every row group of a shard is checked."""
         assert self._cpu is not None and self._io is not None
         self.texts.use_sidecar(self.batches)
         lock = threading.Lock()
@@ -763,14 +776,23 @@ class UnnestedConn(IndexedConn):
                 t = t.filter(pc.is_in(t.column("text"), ids))
             m = (pc.match_substring(t.column("t"), phrase) if phrase is not None
                  else pc.match_substring_regex(t.column("t"), regex, ignore_case=ignore_case))  # fmt: skip
-            return s, t.column("text").filter(m).combine_chunks()
+            got = t.column("text").filter(m).combine_chunks()
+            if len(got):
+                with lock:
+                    found.setdefault(s, []).append(got)
+            return s, got
 
-        got = textio.scan(todo, lambda s: self.path("strings", s), plan, decode, textio.fetcher(self.place),
-                          self._io, self._cpu, budget=self.BUDGET, cap=self.SPAN)  # fmt: skip
         found: dict[int, list[pa.Array]] = {}
-        for s, ids in got:
-            if len(ids):
-                found.setdefault(s, []).append(ids)
+
+        def done(s: int) -> None:
+            if shard_done is not None:
+                with lock:
+                    ids = list(found.get(s, ()))
+                if ids:
+                    shard_done(s, ids)
+
+        textio.scan(todo, lambda s: self.path("strings", s), plan, decode, textio.fetcher(self.place),
+                    self._io, self._cpu, budget=self.BUDGET, cap=self.SPAN, done=done)  # fmt: skip
         return found
 
     def hits(self, name: str, phrase: str | None, *, regex: str | None = None, ignore_case: bool = False,
@@ -794,6 +816,10 @@ class UnnestedConn(IndexedConn):
         self.looked_at = 0
         todo = [s for s in shards if cand[s] is None or len(cand[s])]  # type: ignore[arg-type]
         found: dict[int, list[pa.Array]] = {}
+        self._pre_steps.pop(name, None)
+        if self.PIPELINE and self.OVERLAP:
+            self._hits_streamed(name, todo, cand, phrase, regex, ignore_case)
+            return
         if self.PIPELINE:
             found = self._scan(todo, cand, phrase, regex, ignore_case)
         else:
@@ -814,23 +840,82 @@ class UnnestedConn(IndexedConn):
                     found.setdefault(s, []).append(ids)
         peaks.mark("check")
 
-        def holders(s: int) -> pa.Table:
-            path = self.path("records", s)
-            t = self.texts.read(path, list(range(len(self.texts.first(path)) - 1))).combine_chunks()
-            parts = t.column("parts").chunk(0)
-            m = pa.array(isin(parts.flatten().to_numpy(), np.concatenate([x.to_numpy() for x in found[s]])))
-            rows = pc.unique(pc.list_parent_indices(parts).filter(m))
-            ids = t.column("text").take(rows)
-            return pa.table({"shard": pa.array([s] * len(ids), pa.int32()), "text": ids})
-
-        empty = pa.table({"shard": pa.array([], pa.int32()), "text": pa.array([], pa.int32())})
-        held = pa.concat_tables([empty, *self.pool.map(holders, sorted(found))])
+        held = pa.concat_tables([EMPTY_HITS, *self.pool.map(lambda s: self._holders(s, found[s]), sorted(found))])
         peaks.mark("holders")
+        self._keep_hits(name, held)
+        peaks.mark("duckdb")
+
+    def _holders(self, s: int, strings: list[pa.Array]) -> pa.Table:
+        """(shard, text) of the records of shard ``s`` that hold any of these strings."""
+        path = self.path("records", s)
+        t = self.texts.read(path, list(range(len(self.texts.first(path)) - 1))).combine_chunks()
+        parts = t.column("parts").chunk(0)
+        m = pa.array(isin(parts.flatten().to_numpy(), np.concatenate([x.to_numpy() for x in strings])))
+        rows = pc.unique(pc.list_parent_indices(parts).filter(m))
+        ids = t.column("text").take(rows)
+        return pa.table({"shard": pa.array([s] * len(ids), pa.int32()), "text": ids})
+
+    def _keep_hits(self, name: str, held: pa.Table) -> None:
         self.con.register("found", held)
         self.con.execute(f"CREATE OR REPLACE TEMP TABLE {name} AS SELECT DISTINCT shard, text FROM found")
         self.con.unregister("found")
         pa.default_memory_pool().release_unused()
-        peaks.mark("duckdb")
+
+    # ------------------------------------------------------------------- streamed search (``text_overlap``)
+
+    def _steps_of(self, s: int, records: pa.Array) -> pa.Table:
+        """The steps rows of shard ``s`` that name one of these records (as record or as tool result), with the
+        columns the search queries use (``STEP_COLS``), on a cursor of its own."""
+        cols = ", ".join(STEP_COLS)
+        sql = (
+            f"SELECT {cols}, shard FROM {IndexedConn._steps(self, [s])} "
+            "WHERE record_id IN (SELECT unnest($1)) OR gen_ai_tool_call_result_id IN (SELECT unnest($1))"
+        )
+        cur = self.con.cursor()
+        try:
+            return cur.sql(sql, params=[records.to_pylist()]).to_arrow_table()
+        finally:
+            cur.close()
+
+    def _hits_streamed(self, name: str, todo: list[int], cand: dict[int, pa.Array | None], phrase: str | None,
+                       regex: str | None, ignore_case: bool) -> None:  # fmt: skip
+        """``hits`` with its phases overlapped per shard: check, then holders, then the steps that name them."""
+        assert self._ov is not None and self._ovs is not None
+        ov, ovs = self._ov, self._ovs
+        held: list[Future[pa.Table]] = []
+        steps: list[Future[pa.Table]] = []
+        lock = threading.Lock()
+
+        def chain(s: int, strings: list[pa.Array]) -> pa.Table:
+            t = self._holders(s, strings)
+            if t.num_rows:
+                with lock:
+                    steps.append(ovs.submit(self._steps_of, s, t.column("text")))
+            return t
+
+        def shard_done(s: int, strings: list[pa.Array]) -> None:
+            with lock:
+                held.append(ov.submit(chain, s, strings))
+
+        self._scan(todo, cand, phrase, regex, ignore_case, shard_done)
+        peaks.mark("check")
+        tables = [f.result() for f in held]  # every steps read is submitted once its holders are done
+        peaks.mark("holders")
+        self._keep_hits(name, pa.concat_tables([EMPTY_HITS, *tables]))
+        got = [f.result() for f in steps]
+        if got:
+            pre = f"{name}_steps"
+            self.con.register("pre", pa.concat_tables(got))
+            self.con.execute(f"CREATE OR REPLACE TEMP TABLE {pre} AS SELECT * FROM pre")
+            self.con.unregister("pre")
+            self._pre_steps[name] = pre
+        peaks.mark("steps")
+
+    def _steps(self, shards: list[int] | None = None, name: str = "") -> str:
+        """As in ``parquet_indexed``; for a hits table read by the streamed search, the steps rows it found."""
+        if name and name in self._pre_steps:
+            return f"(SELECT * FROM {self._pre_steps[name]})"
+        return super()._steps(shards, name)
 
 
 class ParquetUnnested(ParquetIndexed):
