@@ -302,7 +302,7 @@ def _take_timed_slot() -> Path:
 
 
 def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, port: int = 8400,
-        only: list[str] | None = None, strict: bool = False) -> int:  # fmt: skip
+        only: list[str] | None = None, strict: bool = False, force_reps: bool = False) -> int:  # fmt: skip
     """Run the suite into the experiment's arm (``ledger.start`` must have made the experiment). Returns the proxy
     port used (the first free one from ``port``; also written to run.json)."""
     exp = ledger.load(exp_id)
@@ -345,7 +345,13 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
                         log.query({"qid": q["qid"], "class": q["class"], "variant": q["params"].get("variant"),
                                    "rep": rep, "s": None, "right": False, "digest": None,
                                    "error": f"{r1.status}: {str(r1.value)[:150]}"})  # fmt: skip
-            if rep + 1 >= ledger.MIN_REPS and rep + 1 < reps and not only and ledger.enough(exp_id, arm):
+            if (
+                rep + 1 >= ledger.MIN_REPS
+                and rep + 1 < reps
+                and not only
+                and not force_reps
+                and ledger.enough(exp_id, arm)
+            ):
                 log.event("stop", after_reps=rep + 1, why="comparison settled or nothing to compare with")
                 break
     finally:
@@ -358,8 +364,11 @@ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, 
 
 def launch(exp_id: str, title: str, question: str, spec: dict[str, Any], *, parent: str | None, store_gb: float,
            index_gb: float, reps: int = 5, port: int = 8400,
-           remeasure_of: str | None = None) -> dict[str, Any]:  # fmt: skip
-    """Make the experiment, mark it running in the queue, run the suite, score it and decide keep or discard."""
+           remeasure_of: str | None = None, evaluate_against: str | None = None) -> dict[str, Any]:  # fmt: skip
+    """Make the experiment, mark it running in the queue, run the suite, score it and decide keep or discard.
+    With ``evaluate_against`` (an evaluation run, not a loop candidate): all ``reps`` repetitions run (no early stop),
+    the result is compared with that experiment (``ledger.evaluate``: vs_<id>.json, the verdict ``decide`` would
+    give, information only) and best.json and decisions.jsonl are never touched."""
     if (ledger.ROOT / exp_id / "experiment.json").exists():
         exp = ledger.load(exp_id)  # resume: repetitions and chunks already written are skipped
     else:
@@ -368,11 +377,19 @@ def launch(exp_id: str, title: str, question: str, spec: dict[str, Any], *, pare
                            command=[sys.executable, "-m", "trace_db.bench.suite", exp_id])  # fmt: skip
     (ledger.ROOT / exp_id / "run.json").write_text(json.dumps({"pid": os.getpid(), "port": port, "at": time.time()}))
     ledger.set_status(exp_id, "running", started=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-    run(exp_id, spec, reps=reps, port=port)  # run.json gets the port actually claimed
+    run(exp_id, spec, reps=reps, port=port, force_reps=bool(evaluate_against))  # run.json: the port claimed
     # decide only against a decided parent
-    while parent and not remeasure_of and not (ledger.ROOT / parent / "scorecard.json").exists():
+    while (
+        parent and not remeasure_of and not evaluate_against and not (ledger.ROOT / parent / "scorecard.json").exists()
+    ):
         time.sleep(60)
     card = ledger.score(exp)
+    if evaluate_against:
+        ev = ledger.evaluate(exp_id, evaluate_against)
+        exp.finish(f"EVALUATED vs {evaluate_against} (would be {ev['would_be']}): {ev['why']}")
+        ledger.set_status(exp_id, "done", finished=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                          decision=f"EVALUATED (would be {ev['would_be']})")  # fmt: skip
+        return card
     if remeasure_of:  # same code on a new instrument: scored, not judged; the best's re-measure is the new best
         why = f"REMEASURE of {remeasure_of} on {ledger.instrument_of(exp.meta)}"
         if ledger.best() == remeasure_of:
@@ -417,7 +434,8 @@ def main() -> None:
         return
     e = next(x for x in ledger.queue() if x["id"] == a.exp)
     launch(a.exp, e["title"], e["question"], e["spec"], parent=e.get("parent"), store_gb=e["store_gb"],
-           index_gb=e["index_gb"], reps=a.reps, port=a.port, remeasure_of=e.get("remeasure_of"))  # fmt: skip
+           index_gb=e["index_gb"], reps=a.reps, port=a.port, remeasure_of=e.get("remeasure_of"),
+           evaluate_against=e.get("evaluate_against"))  # fmt: skip
 
 
 if __name__ == "__main__":

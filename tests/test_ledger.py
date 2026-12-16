@@ -194,3 +194,19 @@ def test_progress_counts_slow_queries_removed() -> None:
     m = {"p50_time": {"hi": 0.95}, "p95_time": {"hi": 0.99}, "store_gb": {"hi": 1.0}, "over5": {"hi": -3.0}}
     assert ledger.progress({"metrics": m}) == ["over5"]
     assert ledger.progress({"metrics": m | {"over5": {"hi": -2.0}}}) == []
+
+
+def test_evaluate_never_touches_best(root: Path) -> None:
+    a = ledger.start("base", "q", {"main": {"store_gb": 182.4, "index_gb": 60.0}}, exp_id="X0001", total=120)
+    _suite(a.arm("main"), 6.0, 100.0)
+    ledger.score(a)
+    ledger.decide("X0001")
+    b = ledger.start("eval", "q", {"main": {"store_gb": 182.4, "index_gb": 60.0}}, exp_id="X0002", total=120)
+    _suite(b.arm("main"), 3.0, 50.0, seed=2)
+    ledger.score(b)
+    ev = ledger.evaluate("X0002", "X0001")
+    assert ev["would_be"] in ("KEEP", "DISCARD") and (b.dir / "vs_X0001.json").exists()
+    assert ledger.best() == "X0001"
+    assert "decision" not in json.loads((b.dir / "experiment.json").read_text())
+    assert not any('"X0002"' in line for line in (ledger.ROOT / "decisions.jsonl").read_text().splitlines())
+    assert "X0002" not in {v["id"] for v in ledger.pareto().values()}
