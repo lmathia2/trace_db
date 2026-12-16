@@ -375,7 +375,8 @@ def launch(exp_id: str, title: str, question: str, spec: dict[str, Any], *, pare
            remeasure_of: str | None = None, evaluate_against: str | None = None,
            query_file: str | None = None) -> dict[str, Any]:  # fmt: skip
     """Make the experiment, mark it running in the queue, run the suite, score it and decide keep or discard.
-    With ``evaluate_against`` (an evaluation run, not a loop candidate): all ``reps`` repetitions run (no early stop),
+    With ``evaluate_against`` (an evaluation run, not a loop candidate; "" = nothing to compare with):
+    all ``reps`` repetitions run (no early stop),
     the result is compared with that experiment (``ledger.evaluate``: vs_<id>.json, the verdict ``decide`` would
     give, information only) and best.json and decisions.jsonl are never touched.
     ``query_file`` (a queue entry's ``queries``): another query file (same format as the frozen set) for this
@@ -390,16 +391,15 @@ def launch(exp_id: str, title: str, question: str, spec: dict[str, Any], *, pare
                            command=[sys.executable, "-m", "trace_db.bench.suite", exp_id])  # fmt: skip
     (ledger.ROOT / exp_id / "run.json").write_text(json.dumps({"pid": os.getpid(), "port": port, "at": time.time()}))
     ledger.set_status(exp_id, "running", started=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-    run(exp_id, spec, reps=reps, port=port, force_reps=bool(evaluate_against))  # run.json: the port claimed
+    evaluating = evaluate_against is not None  # "" is an evaluation without a reference
+    run(exp_id, spec, reps=reps, port=port, force_reps=evaluating)  # run.json: the port claimed
     # decide only against a decided parent
-    while (
-        parent and not remeasure_of and not evaluate_against and not (ledger.ROOT / parent / "scorecard.json").exists()
-    ):
+    while parent and not remeasure_of and not evaluating and not (ledger.ROOT / parent / "scorecard.json").exists():
         time.sleep(60)
     card = ledger.score(exp)
-    if evaluate_against:
+    if evaluating:
         ev = ledger.evaluate(exp_id, evaluate_against)
-        exp.finish(f"EVALUATED vs {evaluate_against} (would be {ev['would_be']}): {ev['why']}")
+        exp.finish(f"EVALUATED vs {evaluate_against or 'nothing'} (would be {ev['would_be']}): {ev['why']}")
         ledger.set_status(exp_id, "done", finished=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                           decision=f"EVALUATED (would be {ev['would_be']})")  # fmt: skip
         return card

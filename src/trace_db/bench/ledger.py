@@ -974,10 +974,11 @@ def decide(eid: str, against: str | None = None) -> dict[str, Any]:
     return out
 
 
-def evaluate(eid: str, ref: str) -> dict[str, Any]:
+def evaluate(eid: str, ref: str | None) -> dict[str, Any]:
     """Evaluation mode (not a loop candidate): compare a finished experiment with ``ref`` exactly as ``decide`` would,
     write the full comparison to ``vs_<ref>.json`` and record the verdict ``decide`` *would* give, as information
-    only. Never touches best.json or decisions.jsonl and never sets ``decision`` (so nothing is kept or discarded)."""
+    only. Never touches best.json or decisions.jsonl and never sets ``decision`` (so nothing is kept or discarded).
+    Without ``ref`` (a reference measurement) nothing is compared: the run is only marked as an evaluation."""
     exp = load(eid)
     card = json.loads((exp.dir / "scorecard.json").read_text())
     c = next(iter(card["arms"].values()))
@@ -985,13 +986,17 @@ def evaluate(eid: str, ref: str) -> dict[str, Any]:
     if not passes(c):
         out |= {"would_be": "CRASH", "why": f"gates: {c['right']}/{c['queries']} right, peak {c.get('peak_gb')} GB"}
         v: dict[str, Any] = {}
+    elif not ref:
+        out |= {"would_be": "n/a", "why": "no reference: measured only"}
+        v = {}
     else:
         b = load(ref)
         bc = next(iter(json.loads((b.dir / "scorecard.json").read_text())["arms"].values()))
         same_instrument(b, exp)
         v = compare(effective_rows(b, b.primary()), effective_rows(exp, exp.primary()), bc, c)
         out |= {"would_be": "KEEP" if v["keep"] else "DISCARD", "why": _why(v)}
-    (exp.dir / f"vs_{ref}.json").write_text(json.dumps(out | v, indent=1))
+    if ref:
+        (exp.dir / f"vs_{ref}.json").write_text(json.dumps(out | v, indent=1))
     exp._write_meta(exp.meta | {"evaluation": {"against": ref, "would_be": out["would_be"], "why": out["why"]}})
     return out
 
