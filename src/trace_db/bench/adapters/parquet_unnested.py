@@ -821,10 +821,13 @@ class UnnestedConn(IndexedConn):
             ids = cand[s]
             if ids is not None:
                 t = t.filter(pc.is_in(t.column("text"), ids))
-            t = self._expand(s, t)
-            m = (pc.match_substring(t.column("t"), phrase) if phrase is not None
-                 else pc.match_substring_regex(t.column("t"), regex, ignore_case=ignore_case))  # fmt: skip
-            return s, t.column("text").filter(m).combine_chunks()
+
+            def match(col: Any) -> Any:
+                if phrase is not None:
+                    return pc.match_substring(col, phrase)
+                return pc.match_substring_regex(col, regex, ignore_case=ignore_case)
+
+            return s, compact.matching(t, self.path("chunks", s), self._pool, match)
 
         got = textio.scan(todo, lambda s: self.path("strings", s), plan, decode, textio.fetcher(self.place),
                           self._io, self._cpu, budget=self.BUDGET, cap=self.SPAN)  # fmt: skip
@@ -848,10 +851,13 @@ class UnnestedConn(IndexedConn):
             t = self.texts.read(self.path("strings", s), groups)
             if ids is not None:
                 t = t.filter(pc.is_in(t.column("text"), ids))
-            t = self._expand(s, t)
-            m = (pc.match_substring(t.column("t"), phrase) if phrase is not None
-                 else pc.match_substring_regex(t.column("t"), regex, ignore_case=ignore_case))  # fmt: skip
-            return s, t.column("text").filter(m).combine_chunks()
+
+            def match(col: Any) -> Any:
+                if phrase is not None:
+                    return pc.match_substring(col, phrase)
+                return pc.match_substring_regex(col, regex, ignore_case=ignore_case)
+
+            return s, compact.matching(t, self.path("chunks", s), self._pool, match)
 
         self.looked_at = 0
         todo = [s for s in shards if cand[s] is None or len(cand[s])]  # type: ignore[arg-type]

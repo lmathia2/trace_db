@@ -110,56 +110,124 @@ def gaps_of(offsets: np.ndarray, ids: np.ndarray) -> np.ndarray:
 
 
 def ids_of(offsets: np.ndarray, gaps: np.ndarray) -> np.ndarray:
-    """``gaps_of`` undone: the sorted ids of every list (int64)."""
+    """``gaps_of`` undone: the sorted ids of every list (int32). Works in int32 and in place: sums wrap around, and
+    every id is below 2^31, so differences of wrapped sums are exact."""
     if not len(gaps):
-        return np.empty(0, np.int64)
-    d = gaps.astype(np.int64) + 1
+        return np.empty(0, np.int32)
+    d = gaps.astype(np.int32)  # a copy
+    d += 1
     starts = offsets[:-1][np.diff(offsets) > 0]
     d[starts] -= 1
-    c = np.cumsum(d)
-    base = np.zeros(len(starts), np.int64)
-    base[1:] = c[starts[1:] - 1]
+    np.cumsum(d, out=d)
+    base = np.zeros(len(starts), np.int32)
+    base[1:] = d[starts[1:] - 1]
     lens = np.diff(np.append(starts, len(gaps)))
-    return c - np.repeat(base, lens)
+    d -= np.repeat(base, lens)
+    return d
 
 
 # ----------------------------------------------------------------------------------------------- strings
 
 
-class Pool:
-    """The shared chunks of shards, read by row group, a few shards' worth kept."""
+class Chunks:
+    """Chunks of some row groups of a chunk file in one buffer: chunk ``x`` is row ``start[x // 512] + x % 512``."""
 
-    def __init__(self, read: Callable[[str, list[int]], pa.Table], limit: int = 1 << 30) -> None:
+    def __init__(self, table: pa.Table, start: dict[int, int]) -> None:
+        col = table.column("b").combine_chunks()
+        if col.type != pa.binary():
+            col = col.cast(pa.binary())
+        bufs = col.buffers()
+        n = len(col)
+        self.offs = np.frombuffer(bufs[1], dtype=np.int32)[col.offset : col.offset + n + 1].astype(np.int64)
+        self.data = memoryview(bufs[2]) if bufs[2] is not None else memoryview(b"")
+        self.start = start
+        self.nbytes = len(self.data)
+
+    def __getitem__(self, x: int) -> memoryview:
+        r = self.start[x // CHUNKS_PER_GROUP] + x % CHUNKS_PER_GROUP
+        return self.data[self.offs[r] : self.offs[r + 1]]
+
+
+class Pool:
+    """The shared chunks of shards. A call that needs many row groups of a file reads that file's chunks from its
+    start up to the last one needed, once, into one buffer that the next calls (other threads too) use; a call that
+    needs a few reads just those. A few buffers are kept (``limit`` bytes)."""
+
+    MANY = 16  # row groups (about 1 MB each) from which the whole prefix of the file is read
+
+    def __init__(self, read: Callable[[str, list[int]], pa.Table], limit: int = 1 << 29) -> None:
         self.read, self.limit = read, limit
-        self.groups: OrderedDict[tuple[str, int], list[bytes]] = OrderedDict()
+        self.kept: OrderedDict[str, Chunks] = OrderedDict()
         self.size = 0
         self.lock = threading.Lock()
+        self.loading: dict[str, threading.Lock] = {}
 
-    def get(self, path: str, ids: np.ndarray) -> dict[int, bytes]:
+    def get(self, path: str, ids: np.ndarray) -> Chunks:
+        """A buffer that holds every chunk of ``ids``."""
         want = sorted({int(g) for g in np.unique(ids // CHUNKS_PER_GROUP)})
-        have: dict[int, list[bytes]] = {}
         with self.lock:
-            for g in want:
-                if (path, g) in self.groups:
-                    self.groups.move_to_end((path, g))
-                    have[g] = self.groups[path, g]
-        need = [g for g in want if g not in have]
-        if need:
-            t = self.read(path, need)
-            col = t.column("b").to_pylist()
-            at = 0
-            for g in need:  # row groups come back in the order asked; all but the last hold a full set of chunks
-                rows = CHUNKS_PER_GROUP if g != need[-1] or t.num_rows - at >= CHUNKS_PER_GROUP else t.num_rows - at
-                have[g] = col[at : at + rows]
-                at += rows
+            have = self.kept.get(path)
+            if have is not None and all(g in have.start for g in want):
+                self.kept.move_to_end(path)
+                return have
+            gate = self.loading.setdefault(path, threading.Lock())
+        if len(want) < self.MANY:
+            return Chunks(self.read(path, want), {g: i * CHUNKS_PER_GROUP for i, g in enumerate(want)})
+        with gate:
             with self.lock:
-                for g in need:
-                    self.groups[path, g] = have[g]
-                    self.size += sum(map(len, have[g]))
-                while self.size > self.limit and len(self.groups) > 1:
-                    _, old = self.groups.popitem(last=False)
-                    self.size -= sum(map(len, old))
-        return {g * CHUNKS_PER_GROUP + i: b for g, rows in have.items() for i, b in enumerate(rows)}
+                have = self.kept.get(path)
+                if have is not None and all(g in have.start for g in want):
+                    return have
+            groups = list(range(want[-1] + 1))
+            got = Chunks(self.read(path, groups), {g: g * CHUNKS_PER_GROUP for g in groups})
+            with self.lock:
+                if path in self.kept:
+                    self.size -= self.kept.pop(path).nbytes
+                self.kept[path] = got
+                self.size += got.nbytes
+                while self.size > self.limit and len(self.kept) > 1:
+                    _, old = self.kept.popitem(last=False)
+                    self.size -= old.nbytes
+            return got
+
+
+_GATE = threading.Semaphore(3)  # tables put together at once: each holds its chunks and its strings
+
+
+def expand_rows(t: pa.Table, chunks_path: str, pool: Pool) -> tuple[pa.Array, pa.Array, np.ndarray]:
+    with _GATE:
+        return _expand_rows(t, chunks_path, pool)
+
+
+def _expand_rows(t: pa.Table, chunks_path: str, pool: Pool) -> tuple[pa.Array, pa.Array, np.ndarray]:
+    """(text numbers, strings, positions in ``t``) of the rows of a compact strings table that were cut in chunks,
+    put together again. The strings are written once, into one buffer."""
+    c = t.column("c").combine_chunks()
+    rows = np.flatnonzero(c.is_valid().to_numpy(zero_copy_only=False))
+    if not len(rows):
+        return pa.array([], pa.int32()), pa.array([], pa.large_string()), rows
+    off = c.offsets.to_numpy() - c.offsets[0].as_py()
+    flat = c.flatten().to_numpy()  # the values of the valid rows, in order
+    lit = t.column("lit").combine_chunks()
+    lbuf = memoryview(lit.buffers()[2] or b"")
+    loff = np.frombuffer(lit.buffers()[1], dtype=np.int64)[lit.offset : lit.offset + len(lit) + 1]
+    got = pool.get(chunks_path, flat[flat >= 0]) if (flat >= 0).any() else None
+    out = bytearray()
+    ends = np.empty(len(rows) + 1, np.int64)
+    ends[0] = 0
+    for n, r in enumerate(rows.tolist()):
+        at = int(loff[r])
+        for x in flat[off[r] : off[r + 1]].tolist():
+            if x < 0:
+                out += lbuf[at : at - x]
+                at -= x
+            else:
+                assert got is not None
+                out += got[x]
+        ends[n + 1] = len(out)
+    text = t.column("text").combine_chunks().take(pa.array(rows))
+    strings = pa.Array.from_buffers(pa.large_string(), len(rows), [None, pa.py_buffer(ends), pa.py_buffer(out)])
+    return text, strings, rows
 
 
 def expand(t: pa.Table, chunks_path: str, pool: Pool) -> pa.Table:
@@ -167,33 +235,28 @@ def expand(t: pa.Table, chunks_path: str, pool: Pool) -> pa.Table:
     A table without the chunk columns is returned as it is."""
     if "c" not in t.column_names:
         return t
-    c = t.column("c").combine_chunks()
-    mask = c.is_valid().to_numpy(zero_copy_only=False)
-    if not mask.any():
+    _, more, rows = expand_rows(t, chunks_path, pool)
+    if not len(rows):
         return t.select(["text", "t"])
-    rows = np.flatnonzero(mask)
-    sub = c.filter(pa.array(mask))
-    off = sub.offsets.to_numpy()
-    flat = sub.flatten().to_numpy()
-    lit = t.column("lit").combine_chunks().filter(pa.array(mask)).to_pylist()
-    got = pool.get(chunks_path, flat[flat >= 0]) if (flat >= 0).any() else {}
-    texts = []
-    for i in range(len(rows)):
-        parts: list[Any] = []
-        at, mv = 0, memoryview(lit[i])
-        for x in flat[off[i] : off[i + 1]].tolist():
-            if x < 0:
-                parts.append(mv[at : at - x])
-                at -= x
-            else:
-                parts.append(got[x])
-        texts.append(b"".join(parts).decode("utf-8"))
     base = t.column("t").combine_chunks().cast(pa.large_string())
     n = len(base)
     idx = np.arange(n, dtype=np.int64)
     idx[rows] = n + np.arange(len(rows))
-    both = pa.concat_arrays([base, pa.array(texts, pa.large_string())])
-    return pa.table({"text": t.column("text"), "t": both.take(pa.array(idx))})
+    return pa.table({"text": t.column("text"), "t": pa.concat_arrays([base, more]).take(pa.array(idx))})
 
 
-__all__ = ["FwdVocab", "Pool", "expand", "gaps_of", "ids_of", "pq"]
+def matching(t: pa.Table, chunks_path: str, pool: Pool | None, match: Callable[[Any], Any]) -> pa.Array:
+    """The text numbers of the rows whose string ``match`` (strings -> booleans) accepts. In a compact table the
+    strings cut in chunks are matched after they are put together, the others as they are: the whole table is
+    never put together."""
+    if pool is None or "c" not in t.column_names:
+        return t.column("text").filter(match(t.column("t"))).combine_chunks()
+    ok = match(t.column("t")).fill_null(False)
+    hit = t.column("text").filter(ok).combine_chunks()
+    text, more, _ = expand_rows(t, chunks_path, pool)
+    if not len(text):
+        return hit
+    return pa.concat_arrays([hit, text.filter(match(more))])
+
+
+__all__ = ["Chunks", "FwdVocab", "Pool", "expand", "expand_rows", "matching", "gaps_of", "ids_of", "pq"]
