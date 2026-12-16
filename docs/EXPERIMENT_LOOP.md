@@ -127,6 +127,10 @@ Parquet decoding, column projection and HTTP/footer caching; small external inde
 X0044's record-level text index) decide which byte ranges DuckDB reads. An arm that moves locating into DuckDB
 (X0046) must match this on look-ups, not only on code size.
 
+**Simplifications** (user, 2026-12-16): an arm that removes custom code in favor of an engine feature with the
+same scorecard (look-ups within 5%, all digests right, peak within +0.3 GB) is merged on a passed S3 pilot,
+outside the keep rule (first: X0046b, run locator as a DuckDB in-memory table).
+
 **Slow queries in the stop rule** (user, 2026-12-16): a round also counts as progress if a kept arm removes at
 least 3 queries over 5 s with its whole interval (``ledger.STOP_OVER5``). The 12 slow text searches are 2% of the
 587 queries, above p95, so p50/p95 alone cannot see them.
