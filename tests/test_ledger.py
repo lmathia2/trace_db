@@ -188,3 +188,19 @@ def test_first_of_class_in_a_process_is_timed_on_its_repeat_run(
     assert marks == {"Q1-0": (True, True), "Q1-1": (False, False), "Q5-0": (False, True), "Q1-2": (False, False),
                      "Q5-1": (False, False)}  # fmt: skip
     assert max(ledger.secs(r) or 0 for r in rows) == 0.1  # the 20 s warm-ups are not timed
+
+
+def test_evaluate_never_touches_best(root: Path) -> None:
+    a = ledger.start("base", "q", {"main": {"store_gb": 182.4, "index_gb": 60.0}}, exp_id="X0001", total=120)
+    _suite(a.arm("main"), 6.0, 100.0)
+    ledger.score(a)
+    ledger.decide("X0001")
+    b = ledger.start("eval", "q", {"main": {"store_gb": 182.4, "index_gb": 60.0}}, exp_id="X0002", total=120)
+    _suite(b.arm("main"), 3.0, 50.0, seed=2)
+    ledger.score(b)
+    ev = ledger.evaluate("X0002", "X0001")
+    assert ev["would_be"] in ("KEEP", "DISCARD") and (b.dir / "vs_X0001.json").exists()
+    assert ledger.best() == "X0001"
+    assert "decision" not in json.loads((b.dir / "experiment.json").read_text())
+    assert not any('"X0002"' in line for line in (ledger.ROOT / "decisions.jsonl").read_text().splitlines())
+    assert "X0002" not in {v["id"] for v in ledger.pareto().values()}

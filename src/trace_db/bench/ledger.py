@@ -970,6 +970,28 @@ def decide(eid: str, against: str | None = None) -> dict[str, Any]:
     return out
 
 
+def evaluate(eid: str, ref: str) -> dict[str, Any]:
+    """Evaluation mode (not a loop candidate): compare a finished experiment with ``ref`` exactly as ``decide`` would,
+    write the full comparison to ``vs_<ref>.json`` and record the verdict ``decide`` *would* give, as information
+    only. Never touches best.json or decisions.jsonl and never sets ``decision`` (so nothing is kept or discarded)."""
+    exp = load(eid)
+    card = json.loads((exp.dir / "scorecard.json").read_text())
+    c = next(iter(card["arms"].values()))
+    out: dict[str, Any] = {"id": eid, "reference": ref, "evaluation_only": True, "at": _now()}
+    if not passes(c):
+        out |= {"would_be": "CRASH", "why": f"gates: {c['right']}/{c['queries']} right, peak {c.get('peak_gb')} GB"}
+        v: dict[str, Any] = {}
+    else:
+        b = load(ref)
+        bc = next(iter(json.loads((b.dir / "scorecard.json").read_text())["arms"].values()))
+        same_instrument(b, exp)
+        v = compare(effective_rows(b, b.primary()), effective_rows(exp, exp.primary()), bc, c)
+        out |= {"would_be": "KEEP" if v["keep"] else "DISCARD", "why": _why(v)}
+    (exp.dir / f"vs_{ref}.json").write_text(json.dumps(out | v, indent=1))
+    exp._write_meta(exp.meta | {"evaluation": {"against": ref, "would_be": out["would_be"], "why": out["why"]}})
+    return out
+
+
 def pareto() -> dict[str, dict[str, Any]]:
     """Per query class, the experiment with the lowest p95 time among those that pass the gates (GEPA-style archive:
     a candidate that wins any class is kept for later combination)."""
@@ -977,6 +999,8 @@ def pareto() -> dict[str, dict[str, Any]]:
     for d in sorted(ROOT.iterdir()) if ROOT.exists() else []:
         if not (d / "scorecard.json").exists():
             continue
+        if "evaluation" in json.loads((d / "experiment.json").read_text()):
+            continue  # evaluation runs are not loop candidates
         c = next(iter(json.loads((d / "scorecard.json").read_text())["arms"].values()), None)
         if not c or not passes(c):
             continue
