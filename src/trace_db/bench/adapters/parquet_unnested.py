@@ -506,8 +506,9 @@ class UnnestedConn(IndexedConn):
                 break
             if w in one_end:
                 some = bool(left.any())
-                if not some and (len(cur) < 2000 or self._cost(f) * ONE_END_STRINGS > len(cur)):
-                    continue  # the few strings left are cheaper to look at than this word's row groups
+                cost = self._cost(f)
+                if not some and (len(cur) < 2000 or cost * ONE_END_STRINGS > len(cur) or cost > 4 * EDGE_GROUPS):
+                    continue  # the strings left are cheaper to look at than this word's row groups
                 edge_step(w, f, some)
                 continue
             if not left.any() and self._cost(f) * 200_000 > 50 * max(1, len(cur)) and self._cost(f) > 8:
