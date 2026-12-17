@@ -26,6 +26,7 @@ th:first-child,td:first-child,.l{text-align:left}tr.g td{padding-top:12px;font-w
 svg{display:block;width:100%;overflow:visible;font:13px var(--sans)}svg text{fill:var(--ink)}svg .m{fill:var(--mute)}svg .ax{stroke:var(--line)}svg .lim{stroke:var(--ink);stroke-dasharray:4 3}
 .two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:24px}.sub{font-size:10pt;margin-bottom:4px;font-weight:600}
 table.sum td,table.sum th{white-space:nowrap}table.sum{font-size:9pt}table.sum td:first-child{white-space:normal;width:22%}sup{line-height:0}table.sum td,table.sum th{padding:1.5pt 5px}table.sum tr.g td{padding-top:5pt}table.sum tr.fn td{white-space:normal;font-size:8.5pt;padding-top:4pt;border-top:1px solid var(--ink)}
+table.abl{font-size:9pt}table.abl th,table.abl td{text-align:left;padding:1.5pt 4px}table.abl td:first-child{width:34%}table.abl.num td,table.abl.num th{text-align:right;white-space:nowrap}table.abl.num th{white-space:normal;vertical-align:bottom}table.abl.num td:first-child,table.abl.num th:first-child{text-align:left;white-space:normal;width:30%}table.abl.num tr.fn td{white-space:normal;text-align:left}ol.changes{padding-left:18px;margin:0 0 7pt}ol.changes li{margin-bottom:4pt;text-align:justify;list-style:none;margin-left:-18px}table.abl tr.fn td{font-size:8.5pt;padding-top:4pt;border-top:1px solid var(--ink)}
 .flow{display:grid;gap:8px;font:14px/1.45 var(--sans)}.flow>div{border:1px solid var(--grey);border-radius:4px;padding:9px 11px}.flow b{font-weight:600}
 .flow .parts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,130px),1fr));gap:6px;margin-top:7px}.flow .parts div{background:light-dark(#f4f4f4,#262626);padding:7px 9px;border-radius:3px}
 .flow .new{border:2px solid var(--hi)!important;background:var(--hibg)!important}
@@ -41,7 +42,7 @@ article>section>ol:not(.ref){padding-left:26px;margin:0 0 12px}ol li{margin-bott
 pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);padding:10px 12px;border-radius:4px}
 @media(max-width:600px){article{padding-top:30px}th,td{padding:4px 5px}}
 .appx.first{margin-top:28pt;border-top:1px solid var(--line);padding-top:4pt}
-@media print{@page{size:letter;margin:1in 1.1in}article{max-width:none;padding:0}.appx.first{break-before:page;border:none;margin-top:0}figure,table{break-inside:avoid}h2,h3{break-after:avoid}figure[style]{width:100%!important;left:0!important;transform:none!important}figure[style]>svg{width:74%!important;margin:0 auto}.todo{background:none;border:1px dashed currentColor}}
+@media print{@page{size:letter;margin:1in 1.1in}article{max-width:none;padding:0}.appx.first{break-before:page;border:none;margin-top:0}figure,table{break-inside:avoid}h2,h3{break-after:avoid}figure[style]{width:100%!important;left:0!important;transform:none!important}figure[style]>svg{width:74%!important;margin:0 auto}figure#arch>svg{width:100%!important}.todo{background:none;border:1px dashed currentColor}}
 </style>
 </head>
 <body>
@@ -64,27 +65,205 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <section>
 <h2>2 Setup</h2>
 <p><i>Data and queries.</i> The corpus combines 532 public sources: 16,644,630 runs with 771 million steps, or 1.33 TB as JSON. The workload is 587 queries in 17 classes with answers computed in advance by a separate program: look-ups (open a run, one call's input, rebuild a run; 346 queries) and scans, including four classes that search all of the text for a phrase, an exact string or a pattern (Appendix A).</p>
-<p><i>Starting architecture and storage.</i> The search starts from the best store of our earlier study [8], moved unchanged to S3: runs sorted by task in 1,242 shards, each with Parquet [3] files of steps, distinct texts and a word index, plus a run table; DuckDB [2] runs every query over HTTP, and a Python library decides which row groups to read (Appendix B.1). No experiment touched real S3: each reads from a local S3-compatible server [1] through its own proxy, which delays every request by 30 ms to the first byte, limits a connection to 90 MB/s and all traffic to 2,000 MB/s and 5,500 requests per second, and counts requests and bytes (Appendix B.2).</p>
-<p><i>Scorecard and rules.</i> A suite runs all 587 queries 3 to 5 times in fresh processes, and counts only if every answer is right and no process exceeds 14.4 GB. A candidate is compared with the current best by the geometric mean of per-query time ratios, with a 95% bootstrap interval, and kept if nothing gets worse and it is better on most headline measures or wins decisively; time counts three times as much as space (Appendices B.4 and B.5).</p>
-<p><i>The search.</i> In each round a reviewing agent (Claude Opus 5.5) reads the per-query rows and request logs of finished experiments and proposes ideas; implementing agents (Claude Sonnet 5.5) build them, and each idea passes an offline screen and an S3 pilot before a full suite (Figure 5; the search space is in Table 7). Four working hypotheses guided the queue: <i>H1</i>, round trips dominate; <i>H2</i>, repetition is the space lever; <i>H3</i>, text search is bound by candidate bytes; <i>H4</i>, the engine can do more of the work (Appendix B.3). The search tried 48 designs, 14 of which reached a full suite. Table 8 lists the evaluation experiments run afterwards.</p>
+<p><i>The baseline.</i> The search starts from the best store of our earlier study [8], moved unchanged to S3 (Appendix B.1, Figure 4). Runs are sorted by task and cut into 1,242 shards. Each shard holds three Parquet [3] files: <i>steps</i>, one row per step with typed columns; <i>texts</i>, each distinct message once as whole JSON; and a <i>word index</i>, each word with the texts that contain it. A run table lists every run with its shard, task, model and outcome, and is held in memory. DuckDB [2] runs the SQL and reads the steps files over HTTP, opening each file cold (a size request and two footer reads before any data); a Python library fetches the text row groups itself and checks matches exactly with PyArrow, since the word index only narrows the search. Opening a run therefore waits for several requests in series: the steps file's footer, its row group, then the texts file's footer and the texts. Every query arrives labelled with its class, and the library runs a plan written for that class; the final design does the same. On the scorecard the baseline answers all 587 queries correctly, with a median of 0.280 s, 18 queries over 5 s, a 182.4 GB store, and 535,463 requests and 212 GB read in one pass (Table 1, first column).</p>
+<p><i>Simulated S3.</i> No experiment touched real S3: each reads from a local S3-compatible server [1] through its own proxy, which delays every request by 30 ms to the first byte, limits a connection to 90 MB/s and all traffic to 2,000 MB/s and 5,500 requests per second, and counts requests and bytes (Appendix B.2).</p>
+<p><i>Scorecard and rules.</i> A suite runs all 587 queries 3 to 5 times in fresh processes, and counts only if every answer is right and no process exceeds 14.4 GB. Its scorecard reports the median and 95th-percentile query time, the median look-up, the queries over 5 s, the store size, the requests and bytes read in one pass of all queries, and peak memory. A candidate is compared with the current best by the geometric mean of per-query time ratios, with a 95% bootstrap interval, and kept if nothing gets worse and it is better on most headline measures or wins decisively; time counts three times as much as space (Appendices B.4 and B.5).</p>
+<p><i>The search.</i> In each round a reviewing agent (Claude Opus 5.5) reads the per-query rows and request logs of finished experiments and proposes ideas; implementing agents (Claude Sonnet 5.5) build them, and each idea passes an offline screen and an S3 pilot before a full suite (Figure 5; the search space is in Table 8). Four working hypotheses guided the queue: <i>H1</i>, round trips dominate; <i>H2</i>, repetition is the space lever; <i>H3</i>, text search is bound by candidate bytes; <i>H4</i>, the engine can do more of the work (Appendix B.3). The search tried 48 designs, 14 of which reached a full suite. Table 9 lists the evaluation experiments run afterwards.</p>
 </section>
 <section>
 <h2>3 Results</h2>
 <h3>3.1 The final design</h3>
-<p>Six changes were kept and one simplification merged (Table 1). No query class became slower (Table 13); weighting each class equally, the gain is 0.24 (Appendix C).</p>
-
-
-<h3>3.2 What the search kept</h3>
-<p>Figure 1 shows the final architecture. Storage changes decide which bytes exist on S3; retrieval changes decide how many requests a query waits for one after another. Each removed a cost visible in the previous best's request logs; numbers are per-query time against the parent (Appendix C, Figure 7).</p>
-
-<p><i>Storage.</i></p>
+<p>Figure 1 shows the final design. One long-running Python process answers every query. It embeds two engines that read the same Parquet files on S3 and hand each other Arrow tables in memory: <b>DuckDB</b> runs all SQL and reads the steps files and small tables through its own S3 client, and <b>PyArrow</b> decodes and checks text, which a fetcher in the library reads as signed range requests, up to 96 at a time. A small trace library plans each query. At start the service loads, in 2 s and about 3,700 requests, the run locator (a DuckDB table giving every run's shard and the row groups of its texts), skip zones for every shard, the footers of all 1,242 steps files and one file holding the footers of all text files; no query reads a footer after that. Each query takes one of three paths, set by its class label as in the baseline rather than inferred (see Limitations):</p>
 <ul class="tight">
-<li><i>Records split into shape and strings (X0002).</i> Each model call resends most of the conversation, so each JSON record is stored as a compact shape plus references to its strings, and each distinct string is stored once per shard, with one word index merged over the shard's strings. The store became 30% smaller at 1.14 times the time; it is the only step kept for space.</li>
-<li><i>Hint and side tables (X0003, X0011).</i> A per-run hint table lists every row group of steps, records and strings the run needs, so the reader can request them all at once instead of discovering them file by file; tool and error tables answer link and order questions without opening any text: 0.83, then 0.89, and the link queries became several hundred times faster.</li>
+<li><i>Run reads</i> (Q1, Q2, Q5, Q7, Q11, Q14; 480 queries). The locator names everything the run needs without a request; one wave then fetches its steps (DuckDB, only the columns the query names) and its records and strings (fetcher); PyArrow rebuilds each JSON text and DuckDB runs the class's SQL over the run.</li>
+<li><i>SQL over tables</i> (Q3, Q6, Q8 by id, Q9, Q10, Q12, Q13, Q15, Q17; 92 queries). DuckDB answers from the run, tool, error and call-id tables, or prunes shards with the skip zones and scans only the steps of those left. No text is read.</li>
+<li><i>Text search</i> (Q4, Q8 by string, Q16, and text conditions in Q10 and Q13; 15 queries). DuckDB finds the phrase's words in the vocabulary and PyArrow intersects their postings into candidate strings; the fetcher streams the candidates' row groups in 8 MB ranges under a 128 MB budget while 16 threads decode them and check each exactly with Arrow's substring or pattern kernels; the matches are mapped to their records and joined to the steps.</li>
 </ul>
+<figure id="arch" style="width:min(1000px,96vw);position:relative;left:50%;transform:translateX(-50%)">
+<svg viewBox="0 0 990 856" role="img" aria-label="The final architecture: one long-running query service in which DuckDB runs SQL and reads steps and small tables, and PyArrow decodes and checks texts that the library's own fetcher reads with parallel range requests; three query paths (run reads, SQL over tables, text search); what is held in memory; the store on S3; and the offline build. Letters A to G mark the seven design changes of Table 2." style="width:100%;height:auto;font-family:var(--sans)">
+<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+<text x="10" y="24" font-size="13" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">587 queries, three paths</tspan></text>
+<text x="10" y="40" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">path set by each query's class label</text>
+<text x="228" y="24" font-size="13" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Query service: one long-running Python process</tspan></text>
+<text x="228" y="40" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">a trace library plans each query; the engines pass Arrow tables in memory</text>
+<text x="718" y="24" font-size="13" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">S3 bucket (simulated)</tspan></text>
+<text x="718" y="40" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">30 ms to first byte · 90 MB/s per connection</text>
+<rect x="220" y="52" width="400" height="666" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<rect x="710" y="52" width="270" height="666" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="232" y="70" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--keep)">DuckDB</tspan> SQL; reads steps and small tables with its own S3 client</text>
+<text x="232" y="85" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--ink)">fetcher</tspan> the library's signed range requests, up to 96 in flight</text>
+<text x="232" y="100" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--alt)">PyArrow</tspan> decodes what the fetcher brings and checks text; no I/O</text>
+<rect x="10" y="132" width="185" height="166" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="19" y="150" font-size="12.5" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Run reads, 480</tspan></text>
+<text x="19" y="167" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q1 open a run</text>
+<text x="19" y="182" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q2 one call's input</text>
+<text x="19" y="197" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q5 retries · Q7 rebuild</text>
+<text x="19" y="212" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q11 steps around a step</text>
+<text x="19" y="227" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q14 follow a tool result</text>
+<text x="232" y="126" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Run read</tspan>: one wave of requests</text>
+<rect x="232" y="132" width="376" height="50" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="240" y="147" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">1  Locate</tspan></text>
+<text x="240" y="163.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--keep)">DuckDB</tspan> locator table: shard, run, and the row groups of</text>
+<text x="240" y="177.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">its records and strings; no request</text>
+<rect x="571" y="136" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="578.5" y="147.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">B</text>
+<rect x="588" y="136" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="595.5" y="147.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">G</text>
+<rect x="232" y="190" width="376" height="50" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="240" y="205" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">2  Fetch, all at once</tspan></text>
+<text x="240" y="221.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--keep)">DuckDB</tspan> steps, only the columns the query names; <tspan font-weight="700" style="fill:var(--ink)">fetcher</tspan></text>
+<text x="240" y="235.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">the run's records and strings row groups, in parallel</text>
+<rect x="571" y="194" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="578.5" y="205.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">E</text>
+<rect x="588" y="194" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="595.5" y="205.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">F</text>
+<rect x="232" y="248" width="376" height="50" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="240" y="263" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">3  Answer</tspan></text>
+<text x="240" y="279.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--alt)">PyArrow</tspan> rebuilds each JSON text from shape and strings;</text>
+<text x="240" y="293.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--keep)">DuckDB</tspan> runs the class's SQL over the run</text>
+<rect x="588" y="252" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="595.5" y="263.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">A</text>
+<polyline points="195,215 230,215" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<rect x="10" y="334" width="185" height="96" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="19" y="352" font-size="12.5" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">SQL over tables, 92</tspan></text>
+<text x="19" y="369" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q3 Q9 filters, ranges</text>
+<text x="19" y="384" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q6 counts · Q17 trends</text>
+<text x="19" y="399" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q8 by id · Q15 a task's runs</text>
+<text x="19" y="414" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q10 order · Q12 links · Q13</text>
+<text x="232" y="328" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">SQL</tspan>: no text read</text>
+<rect x="232" y="334" width="376" height="66" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="240" y="349" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">1  Query the small tables</tspan></text>
+<text x="240" y="365.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--keep)">DuckDB</tspan> answers from the run, tool, error and call-id tables,</text>
+<text x="240" y="379.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">or prunes shards with the skip zones and scans only the</text>
+<text x="240" y="394.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">steps of those left</text>
+<rect x="588" y="338" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="595.5" y="349.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">C</text>
+<polyline points="195,364 230,364" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<rect x="10" y="466" width="185" height="166" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="19" y="484" font-size="12.5" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Text search, 15</tspan></text>
+<text x="19" y="501" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q4 phrase · Q16 pattern</text>
+<text x="19" y="516" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q8 exact string</text>
+<text x="19" y="531" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">text conditions of Q10, Q13</text>
+<text x="19" y="546" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">over all 1.33 TB of text</text>
+<text x="232" y="460" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Text search</tspan>: index, then candidates</text>
+<rect x="232" y="466" width="376" height="50" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="240" y="481" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">1  Candidates</tspan></text>
+<text x="240" y="497.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--keep)">DuckDB</tspan> finds the words in the vocabulary; <tspan font-weight="700" style="fill:var(--alt)">PyArrow</tspan></text>
+<text x="240" y="511.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">intersects their postings into candidate strings</text>
+<rect x="588" y="470" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="595.5" y="481.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">A</text>
+<rect x="232" y="524" width="376" height="50" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="240" y="539" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">2  Fetch and check, overlapped</tspan></text>
+<text x="240" y="555.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--ink)">fetcher</tspan> 8 MB ranges under a 128 MB budget; <tspan font-weight="700" style="fill:var(--alt)">PyArrow</tspan></text>
+<text x="240" y="569.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">decodes and checks each candidate exactly, 16 threads</text>
+<rect x="588" y="528" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="595.5" y="539.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">D</text>
+<rect x="232" y="582" width="376" height="50" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="240" y="597" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">3  Answer</tspan></text>
+<text x="240" y="613.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--alt)">PyArrow</tspan> maps matching strings to their records;</text>
+<text x="240" y="627.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--keep)">DuckDB</tspan> joins them to the steps</text>
+<rect x="588" y="586" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="595.5" y="597.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">A</text>
+<polyline points="195,549 230,549" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<text x="232" y="654" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Held in memory, loaded at start (2 s)</tspan></text>
+<rect x="232" y="660" width="184" height="60" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="240" y="675" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Run locator</tspan> (DuckDB table)</text>
+<text x="240" y="691" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">16.6 M runs with their hints</text>
+<text x="240" y="706" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">· skip zones of every shard</text>
+<rect x="379" y="704" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="386.5" y="715.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">B</text>
+<rect x="396" y="704" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="403.5" y="715.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">G</text>
+<rect x="424" y="660" width="184" height="60" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="432" y="675" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Footers</tspan>, none read again</text>
+<text x="432" y="691" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">1,242 steps files: DuckDB cache</text>
+<text x="432" y="706" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">text files: one sidecar file</text>
+<rect x="571" y="704" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="578.5" y="715.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">D</text>
+<rect x="588" y="704" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="595.5" y="715.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">F</text>
+<rect x="722" y="132" width="246" height="40" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="731" y="148" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">steps, per shard × 1,242</tspan></text>
+<text x="731" y="164.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">one row per step, typed columns</text>
+<rect x="722" y="182" width="246" height="60" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="731" y="198" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">records and strings, per shard</tspan></text>
+<text x="731" y="214.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">records: the shape of each JSON text</text>
+<text x="731" y="228.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">strings: each distinct string once</text>
+<rect x="948" y="186" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="955.5" y="197.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">A</text>
+<rect x="722" y="334" width="246" height="92" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="731" y="350" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Small tables</tspan></text>
+<text x="731" y="366.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">run locator with run hints</text>
+<text x="731" y="380.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">tool and error tables · call ids</text>
+<text x="731" y="395.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">skip zones per shard</text>
+<text x="731" y="409.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">run table</text>
+<rect x="931" y="338" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="938.5" y="349.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">B</text>
+<rect x="948" y="338" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="955.5" y="349.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">C</text>
+<rect x="722" y="466" width="246" height="60" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="731" y="482" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Word index, merged</tspan></text>
+<text x="731" y="498.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">vocabulary · postings · long-word</text>
+<text x="731" y="512.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">tables · one footer file for all</text>
+<rect x="931" y="470" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="938.5" y="481.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">A</text>
+<rect x="948" y="470" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="955.5" y="481.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">D</text>
+<polyline points="608,206 640,206 640,154 720,154" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<polyline points="608,220 720,220" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<polyline points="608,356 720,356" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<polyline points="608,380 652,380 652,164 720,164" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<text x="612" y="396" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">pruned</text>
+<text x="612" y="409" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">scans</text>
+<polyline points="608,488 720,488" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<polyline points="608,549 700,549 700,232 720,232" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<polyline points="608,607 686,607 686,204 720,204" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<polyline points="608,690 708,690" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)" stroke-dasharray="5 4"/>
+<text x="628" y="678" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">at start:</text>
+<text x="628" y="710" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">~3,700 req.</text>
+<text x="734" y="560" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Store</tspan></text>
+<text x="734" y="576" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">137.8 GB, of which 51.6 GB index</text>
+<text x="734" y="591" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">(baseline 182.4 GB, 60.6 GB index)</text>
+<text x="734" y="616" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">One pass of the 587 queries</tspan></text>
+<text x="734" y="632" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">153,191 requests, 127 GB read</text>
+<text x="734" y="647" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">(baseline 535,463 requests, 212 GB)</text>
+<text x="734" y="670" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Median query 0.096 s (baseline 0.280 s)</text>
+<text x="734" y="685" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Queries over 5 s: 12 (baseline 18)</text>
+<text x="10" y="760" font-size="13" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Build: offline, once</tspan></text>
+<rect x="10" y="770" width="170" height="72" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="19" y="788" font-size="12.5" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">OTLP traces</tspan></text>
+<text x="19" y="805" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">1.33 TB, 16.6 M runs</text>
+<polyline points="180,806 203,806" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<rect x="205" y="770" width="170" height="72" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="214" y="788" font-size="12.5" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Sort and cut</tspan></text>
+<text x="214" y="805" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">by task; 1,242 shards</text>
+<polyline points="375,806 398,806" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<rect x="400" y="770" width="170" height="72" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="409" y="788" font-size="12.5" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Split JSON texts</tspan></text>
+<text x="409" y="805" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">into shape + strings;</text>
+<text x="409" y="820" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">each string once</text>
+<rect x="550" y="822" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="557.5" y="833.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">A</text>
+<polyline points="570,806 593,806" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<rect x="595" y="770" width="170" height="72" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
+<text x="604" y="788" font-size="12.5" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Write Parquet</tspan></text>
+<text x="604" y="805" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">steps, records, strings,</text>
+<text x="604" y="820" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">index, small tables</text>
+<rect x="711" y="822" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="718.5" y="833.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">B</text>
+<rect x="728" y="822" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="735.5" y="833.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">C</text>
+<rect x="745" y="822" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="752.5" y="833.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">D</text>
+<polyline points="765,806 845,806 845,720" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
+<text x="852" y="784" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">upload</text>
+</svg>
+<figcaption>Figure 1: The final architecture. Left, the 587 queries by path; each query arrives with its class, which sets the path. Middle, the query service: numbered steps of each path, with the engine that does each (DuckDB, the library's fetcher, PyArrow), and what is held in memory. Right, the store on S3; bottom, the offline build. Arrows to S3 are requests; a run read waits for one wave, where the baseline needed four steps in series (Figure 4). Shaded boxes and letters mark the design changes A to G of Table 2. Store and request totals are those of the scorecard (Table 1).</figcaption>
+</figure>
+<p>Table 1 puts the final design next to the baseline on every scorecard measure. It answers all 587 queries correctly in 0.30 of the baseline's time per query, with a median of 0.096 s instead of 0.280 s, 12 queries over 5 s instead of 18, 71% fewer requests, 40% fewer bytes read and a 24% smaller store; no query class became slower (Table 14).</p>
 <div class="scroll"><table class="sum">
 <caption>Table 1: The baseline and the final design. Brackets give 95% intervals, and for slow queries the lowest and highest of 3 repetitions. The last column repeats the comparison on 583 held-out queries (Section 3.3).</caption>
-<tr><th>Measure</th><th>Baseline (X0033)</th><th>Final (X0043)</th><th>Final ÷<br>baseline</th><th>Held-out<br>final ÷ baseline</th></tr>
+<tr><th>Measure</th><th>Baseline</th><th>Final</th><th>Final ÷<br>baseline</th><th>Held-out<br>final ÷ baseline</th></tr>
 <tr class="g"><td colspan="5">Queries</td></tr>
 <tr><td>Correct answers</td><td>587 of 587</td><td>587 of 587</td><td></td><td>582 · 579<sup>a</sup></td></tr>
 <tr><td>Queries over 5 seconds</td><td>18 (18–18)</td><td>12 (12–12)</td><td>−6 (−11 to −1)</td><td>−3 (−7 to 0)</td></tr>
@@ -99,196 +278,65 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <tr><td>Most memory used</td><td>12.6 GB</td><td>11.1 GB</td><td>0.88</td><td>0.74</td></tr>
 <tr class="fn"><td colspan="5"><sup>a</sup> Baseline and final design right on 582 and 579 of 583, before the fix of Section 3.3; one held-out query was invalid. <sup>b</sup> Geometric mean of per-query ratios over look-ups.</td></tr>
 </table></div>
-<p><i>Retrieval.</i></p>
-<ul class="tight">
-<li><i>Metadata in memory (X0035, X0043, X0046b).</i> The service holds the run locator, the hints and all 1,242 Parquet footers in memory, the footers in DuckDB's caches. Hints in memory with column projection gave 0.54 at unchanged bytes and requests: the cost was the reader's work between round trips. Loading the footers removed three serial requests per cold file; a run read fell from 146 to 44 ms (0.65). The locator as a DuckDB table kept the scorecard within 3%, cut a fresh start from 23 s to 0.8 s and the code by 60 lines.</li>
-<li><i>Pipelined text reads (X0014).</i> A text search reads the word index, then fetches the candidate strings in coalesced 8 MB ranges, about 96 in flight, apart from decoding: 41% fewer requests, 0.95.</li>
-</ul>
-<p>Together these reduce a look-up to one wave of parallel range requests whose targets are already known in memory, and a text search to two waves, index then strings. Across all queries the final design sends 71% fewer requests and reads 40% fewer bytes (Table 1).</p>
+<h3>3.2 What each change contributes</h3>
+<p>Seven changes, A to G in Figure 1, turned the baseline into the final design. Table 2 follows the scorecard from the baseline through each change in the order it was kept, all re-measured on the final S3 model, and gives what switching the change off costs the final design. The list below says, for each, what changed, why, and what moved on the scorecard.</p>
+<div class="scroll"><table class="abl num">
+<caption>Table 2: The scorecard from the baseline to the final design, one kept change at a time. <i>Time ÷ previous</i>: per-query time against the row above (geometric mean of per-query ratios). <i>Off ÷ final</i>: the final design with the change switched off, against the final design; above 1 means the change helps. Requests and GB are for one pass of the 587 queries. Every row answers 587 of 587 correctly. Table 1's final column is row F; G was merged afterwards. A dash: not measured. Intervals are in Appendices C and D.</caption>
+<tr><th>Change</th><th>Time ÷ previous</th><th>Median s</th><th>95th pct. s</th><th>Over 5 s</th><th>Store GB</th><th>Requests</th><th>GB read</th><th>Peak GB</th><th>Off ÷ final</th></tr>
+<tr><td>Baseline</td><td></td><td>0.280</td><td>0.77</td><td>18</td><td>182.4</td><td>535,463</td><td>212</td><td>12.6</td><td></td></tr>
+<tr><td><b>A</b> Store each string once</td><td>1.14</td><td>0.325</td><td>0.72</td><td>17</td><td>127.0</td><td>395,039</td><td>195</td><td>11.3</td><td>—</td></tr>
+<tr><td><b>B1, C</b> One-wave run reads; tool and error tables</td><td>0.83</td><td>0.279</td><td>0.51</td><td>13</td><td>137.2</td><td>284,772</td><td>146</td><td>11.4</td><td rowspan="2">1.56<sup>a</sup></td></tr>
+<tr><td><b>B2</b> Run hint table</td><td>0.89</td><td>0.279</td><td>0.51</td><td>13</td><td>137.8</td><td>258,036</td><td>145</td><td>11.1</td></tr>
+<tr><td><b>D</b> Pipelined text reads</td><td>0.95</td><td>0.279</td><td>0.50</td><td>12</td><td>137.8</td><td>151,900</td><td>128</td><td>9.6</td><td>0.98<sup>b</sup></td></tr>
+<tr><td><b>E</b> Column projection, hints in memory</td><td>0.54</td><td>0.148</td><td>0.33</td><td>12</td><td>137.8</td><td>156,078</td><td>128</td><td>10.5</td><td>1.25</td></tr>
+<tr><td><b>F</b> All footers loaded at start</td><td>0.72</td><td>0.096</td><td>0.25</td><td>12</td><td>137.8</td><td>153,191</td><td>127</td><td>11.1</td><td>—<sup>c</sup></td></tr>
+<tr><td><b>G</b> Locator as a DuckDB table</td><td>1.03</td><td>0.097</td><td>0.25</td><td>12</td><td>137.8</td><td>163,507</td><td>128</td><td>9.3</td><td>—</td></tr>
+<tr class="fn"><td colspan="10"><sup>a</sup> The run hint tables switched off; look-ups 1.77. <sup>b</sup> 2% faster without, but 1.65 times the requests, 1.15 times the bytes and 1.38 times the memory. <sup>c</sup> Not switched off in the final design; added to the baseline store it gives 0.80 of the baseline's time.</td></tr>
+</table></div>
+<ol class="tight changes">
+<li><b>A. Store each string once.</b> <i>Change:</i> each JSON text is split into a shape and its strings; each distinct string is stored once per shard, and one word index is merged over all shards. <i>Why:</i> every model call resends most of the conversation, so the same strings recur from step to step. <i>Scorecard:</i> the store fell from 182.4 to 127.0 GB (0.70) and the index by 32%, with 26% fewer requests; but a text now has two pieces to fetch, so time per query rose to 1.14 and the median to 0.325 s. The rule that time counts three times space allowed the trade, and later changes more than recovered the time. It cannot be switched off without another store.</li>
+<li><b>B. Read a run in one wave (B1, B2).</b> <i>Change:</i> a run's steps and texts are requested together instead of one after the other (B1); a hint table then names every records and strings row group each run needs (B2). <i>Why:</i> opening a run waited for several requests in series, each at least 30 ms. <i>Scorecard:</i> B1 with C gave 0.83, the 95th percentile from 0.72 to 0.51 s, 4 fewer queries over 5 s, 28% fewer requests and 25% fewer bytes, for an 8% larger store (the hint and side tables); B2 gave a further 0.89, mostly on scans (0.76), with 9% fewer requests. Switched off, the final design takes 1.56 times as long and a look-up 1.77 times: the largest single contribution.</li>
+<li><b>C. Tool and error tables</b> (with B1). <i>Change:</i> small tables of tool calls, errors and their links. <i>Why:</i> link and order questions (Q10, Q12) had to read steps and texts to find parents and siblings. <i>Scorecard:</i> the link queries became several hundred times faster; overall time is counted with B1.</li>
+<li><b>D. Pipelined text reads.</b> <i>Change:</i> fetching and decoding run on separate threads; nearby row groups merge into ranges of up to 8 MB, about 96 in flight under a 128 MB budget; the footers of all text files come from one file. <i>Why:</i> a text search fetched a block, decoded it, then fetched the next, so requests waited on the CPU. <i>Scorecard:</i> 0.95, 41% fewer requests (258,036 to 151,900), 12% fewer bytes, peak memory from 11.1 to 9.6 GB, and one fewer query over 5 s. Switched off from the final design it is now 2% faster, but needs 65% more requests and 38% more memory: its value is now requests and memory, which cost money on real S3.</li>
+<li><b>E. Column projection, hints in memory.</b> <i>Change:</i> the hint tables are loaded into memory at start, and a run read decodes only the steps columns the query names. <i>Why:</i> a run read decoded a whole row group of 54,000 to 59,000 steps to return 8 to 280, and attribute maps were 58% of the bytes decoded; the cost was the reader's work between round trips, not S3. <i>Scorecard:</i> 0.54, the median from 0.279 to 0.148 s and the 95th percentile from 0.50 to 0.33 s, at unchanged requests and bytes and 0.8 GB more memory. Switched off, 1.25, and look-ups 1.40.</li>
+<li><b>F. All footers loaded at start.</b> <i>Change:</i> the footers of all 1,242 steps files go into DuckDB's metadata caches at start (2 s, about 3,700 requests, 174 MB). <i>Why:</i> 1,056 of 1,668 timed look-ups opened a steps file cold, a size request and two footer reads in series before any data. <i>Scorecard:</i> 0.72, the median from 0.148 to 0.096 s, look-ups 0.68; a run read fell from 146 to 44 ms. It is generic reader tuning: on the baseline store alone it gives 0.80.</li>
+<li><b>G. Locator as a DuckDB table.</b> <i>Change:</i> the custom run locator became a DuckDB in-memory table. <i>Why:</i> the custom structure took 23 s to load, so a fresh service waited before its first query. <i>Scorecard:</i> 1.03 per query, the same 12 queries over 5 s, peak memory from 11.1 to 9.3 GB, start-up from 23 to 0.8 s and 60 fewer lines of code. By the keep rule it would be discarded; it was merged for the simpler code and the start-up.</li>
+</ol>
+<p>Each change helps a different dimension: A the store, B, E and F look-up time, C link queries, D requests and memory, G start-up. E and F are reader tuning any DuckDB reader on S3 can use: added to the baseline store they give 0.67 of its time, about a third of the total gain on a log scale; the store layout and its indexes (A to D) give the rest, and the drop from 14 to 12 queries over 5 s (Appendix D).</p>
 <h3>3.3 Robustness</h3>
 <p><i>Held-out queries.</i> On 583 new queries drawn afterwards with a new seed, the typical gain holds, 0.32 against 0.30 (Table 1, last column), but the tail gain is about half as large, so part of it was fitted to the original set. It also exposed a bug in exact-string search, since fixed (Appendix E).</p>
-<p><i>Cold client and concurrent users.</i> A fresh process of the final design (X0049) starts in 0.8 s and has the scorecard's 12 slow queries, against the baseline's 19; a shared disk cache (X0082) cuts the cold 95th percentile from 0.79 to 0.26 s. With eight concurrent clients, the 95th percentile of queries other than scans is 0.68 s, against 3.3 s for the baseline (Appendix E).</p>
-<p><i>Ablation and A/A calibration.</i> Without the run hint tables a query takes 1.56 times as long, without column projection 1.25; footer prewarming and projection give the baseline store 0.80 and 0.67 of its time, a third of the total gain. Runs of identical code differ by up to 2% (Appendices D, E).</p>
-<p><i>Other S3 models.</i> Under six variations of the S3 model (latency, a slow tail, bandwidth, request rate) the final design takes 0.29 to 0.32 of the baseline's time and the same queries stay slow, but a slow tail doubles five text searches (Appendix E).</p>
-<figure style="width:min(1000px,96vw);position:relative;left:50%;transform:translateX(-50%)">
-<svg viewBox="0 0 990 790" role="img" aria-label="The final architecture: a long-running query service with the run locator, run hints and all file footers in memory, an embedded DuckDB, and a pipelined text fetcher, reading a store on S3 made of small tables, per-shard steps, records and strings files, and one merged word index. A look-up takes one wave of requests; a text search reads the word index and then coalesced ranges." style="width:100%;height:auto;font-family:var(--sans)">
-<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
-<text x="10" y="24" font-size="13" font-weight="600" text-anchor="start" fill="currentColor" style="">587 queries, 17 classes</text>
-<text x="228" y="24" font-size="13" font-weight="600" text-anchor="start" fill="currentColor" style="">Query service: one long-running process</text>
-<text x="228" y="40" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">Python trace library + embedded DuckDB</text>
-<text x="718" y="24" font-size="13" font-weight="600" text-anchor="start" fill="currentColor" style="">S3 bucket (simulated)</text>
-<text x="718" y="40" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">30 ms to first byte · 90 MB/s per connection</text>
-<rect x="220" y="52" width="400" height="608" rx="6" style="stroke:currentColor;fill:none" stroke-width="1.2"/>
-<rect x="710" y="52" width="270" height="608" rx="6" style="stroke:currentColor;fill:none" stroke-width="1.2"/>
-<text x="232" y="72" font-size="11.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Trace library: plans each query, routes it by class</text>
-<rect x="10" y="90" width="185" height="112" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
-<text x="19" y="108" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Look-ups</text>
-<text x="19" y="125" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q1 open a run</text>
-<text x="19" y="140" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q2 one call’s input</text>
-<text x="19" y="155" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q7 rebuild · Q11 window</text>
-<text x="19" y="170" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q14 · Q15 (+ Q5)</text>
-<rect x="10" y="232" width="185" height="112" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
-<text x="19" y="250" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Filters, counts, links</text>
-<text x="19" y="267" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q3 Q6 Q9 Q17 filters, counts</text>
-<text x="19" y="282" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q10 order in a run</text>
-<text x="19" y="297" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q12 links · Q13 conditions</text>
-<rect x="10" y="374" width="185" height="112" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
-<text x="19" y="392" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Text search</text>
-<text x="19" y="409" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q4 phrase · Q16 pattern</text>
-<text x="19" y="424" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q8 exact string</text>
-<text x="19" y="439" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">over all 1.3 TB of text</text>
-<rect x="232" y="90" width="180" height="112" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="241" y="108" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">1  Find the run</text>
-<text x="241" y="125" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">locator: DuckDB table</text>
-<text x="241" y="140" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">hints: every row group</text>
-<text x="241" y="155" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">the run needs</text>
-<text x="241" y="170" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">no S3 request</text>
-<rect x="241" y="183" width="50" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
-<text x="266.0" y="194" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0046b</text>
-<rect x="295" y="183" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
-<text x="316.5" y="194" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0003</text>
-<rect x="430" y="90" width="178" height="112" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="439" y="108" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">2  Read the run</text>
-<text x="439" y="125" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">DuckDB decodes only</text>
-<text x="439" y="140" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">the columns asked for;</text>
-<text x="439" y="155" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">footers already cached,</text>
-<text x="439" y="170" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">so no footer reads</text>
-<rect x="439" y="183" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
-<text x="460.5" y="194" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0035</text>
-<rect x="486" y="183" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
-<text x="507.5" y="194" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0043</text>
-<polyline points="412,135 428,135" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<rect x="232" y="232" width="376" height="112" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
-<text x="241" y="250" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">DuckDB SQL</text>
-<text x="241" y="267" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">filters, joins, windows and exact counts in SQL</text>
-<text x="241" y="282" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">over the small tables; skip zones prune shards;</text>
-<text x="241" y="297" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">links and order from the tool and error tables,</text>
-<text x="241" y="312" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">without reading any text</text>
-<rect x="241" y="325" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
-<text x="262.5" y="336" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0003</text>
-<rect x="232" y="374" width="180" height="112" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
-<text x="241" y="392" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">2  Decode and check</text>
-<text x="241" y="409" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">candidates matched</text>
-<text x="241" y="424" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">exactly; the word index</text>
-<text x="241" y="439" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">only narrows the search</text>
-<rect x="430" y="374" width="178" height="112" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="439" y="392" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">1  Fetch</text>
-<text x="439" y="409" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">8 MB coalesced ranges,</text>
-<text x="439" y="424" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">about 96 in flight,</text>
-<text x="439" y="439" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">separate from decoding</text>
-<rect x="439" y="467" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
-<text x="460.5" y="478" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0014</text>
-<polyline points="428,419 414,419" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<text x="232" y="520" font-size="12" font-weight="600" text-anchor="start" fill="currentColor" style="">Loaded once at start, then shared by every query</text>
-<rect x="232" y="530" width="180" height="56" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="241" y="548" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Run locator</text>
-<text x="241" y="565" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">all 16.6 M runs, &lt; 1 s</text>
-<rect x="430" y="530" width="178" height="56" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="439" y="548" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Run hints</text>
-<text x="439" y="565" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">row groups of every run</text>
-<rect x="232" y="594" width="180" height="56" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="241" y="612" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Footers</text>
-<text x="241" y="629" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">all 1,242 steps files, 2 s</text>
-<rect x="430" y="594" width="178" height="56" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="439" y="612" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Text footer file</text>
-<text x="439" y="629" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">one read, not 1,242</text>
-<rect x="356" y="537" width="50" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
-<text x="381.0" y="548" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0046b</text>
-<rect x="559" y="537" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
-<text x="580.5" y="548" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0035</text>
-<rect x="363" y="601" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
-<text x="384.5" y="612" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0043</text>
-<rect x="559" y="601" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
-<text x="580.5" y="612" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0014</text>
-<polyline points="195,146.0 230,146.0" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<polyline points="195,288.0 230,288.0" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<polyline points="195,430.0 230,430.0" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<rect x="722" y="90" width="246" height="112" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
-<text x="731" y="108" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Per shard, × 1,242</text>
-<text x="731" y="125" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">steps: one row per step</text>
-<text x="731" y="140" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">records: the shape of</text>
-<text x="731" y="155" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">each JSON text</text>
-<text x="731" y="170" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">strings: each distinct string once</text>
-<rect x="731" y="183" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
-<text x="752.5" y="194" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0002</text>
-<rect x="722" y="232" width="246" height="112" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
-<text x="731" y="250" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Small tables</text>
-<text x="731" y="267" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">run table</text>
-<text x="731" y="282" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">run hints</text>
-<text x="731" y="297" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">tool and error tables</text>
-<text x="731" y="312" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">skip zones per shard</text>
-<rect x="731" y="325" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
-<text x="752.5" y="336" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0003</text>
-<rect x="778" y="325" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
-<text x="799.5" y="336" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0011</text>
-<rect x="722" y="374" width="246" height="112" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="731" y="392" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Text index</text>
-<text x="731" y="409" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">one word index merged over</text>
-<text x="731" y="424" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">all shards, with long-word</text>
-<text x="731" y="439" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">tables; one footer file</text>
-<rect x="731" y="467" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
-<text x="752.5" y="478" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0002</text>
-<rect x="778" y="467" width="43" height="15" rx="3" style="stroke:var(--hi);fill:none"/>
-<text x="799.5" y="478" font-size="10.5" font-weight="600" text-anchor="middle" style="fill:var(--hi)">X0014</text>
-<polyline points="608,130 720,130" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<text x="644" y="104" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">one wave of</text>
-<text x="644" y="117" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">requests</text>
-<polyline points="608,288 720,288" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<text x="644" y="280" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">scans</text>
-<polyline points="608,404 720,404" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<text x="644" y="396" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">① word list</text>
-<polyline points="608,454 634,454 634,180 720,180" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<text x="640" y="250" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">② ranges</text>
-<text x="640" y="263" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">of texts</text>
-<polyline points="608,558 709,558" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)" stroke-dasharray="5 4"/>
-<text x="644" y="534" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">at start:</text>
-<text x="644" y="547" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">~3,700 requests</text>
-<text x="734" y="512" font-size="12" font-weight="600" text-anchor="start" fill="currentColor" style="">Store</text>
-<text x="734" y="528" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">137.8 GB, of which 51.6 GB index</text>
-<text x="734" y="543" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">(baseline 182.4 GB, 60.6 GB index)</text>
-<text x="734" y="572" font-size="12" font-weight="600" text-anchor="start" fill="currentColor" style="">One pass of the 587 queries</text>
-<text x="734" y="588" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">153,191 requests, 127 GB read</text>
-<text x="734" y="603" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">(baseline 535,463 requests, 212 GB)</text>
-<text x="734" y="628" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Median query 0.096 s (baseline 0.280 s)</text>
-<text x="734" y="643" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Queries over 5 s: 12 (baseline 18)</text>
-<text x="10" y="692" font-size="13" font-weight="600" text-anchor="start" fill="currentColor" style="">Build: offline, once</text>
-<rect x="10" y="702" width="170" height="72" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
-<text x="19" y="720" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">OTLP traces</text>
-<text x="19" y="737" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">1.33 TB, 16.6 M runs</text>
-<rect x="205" y="702" width="170" height="72" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
-<text x="214" y="720" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Sort and cut</text>
-<text x="214" y="737" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">by task; 1,242 shards</text>
-<rect x="400" y="702" width="170" height="72" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
-<text x="409" y="720" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Split JSON texts</text>
-<text x="409" y="737" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">into shape + strings;</text>
-<text x="409" y="752" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">each string once</text>
-<rect x="595" y="702" width="170" height="72" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
-<text x="604" y="720" font-size="12.5" font-weight="600" text-anchor="start" fill="currentColor" style="">Write Parquet</text>
-<text x="604" y="737" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">steps, records, strings,</text>
-<text x="604" y="752" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">index, small tables</text>
-<polyline points="180,738 203,738" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<polyline points="375,738 398,738" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<polyline points="570,738 593,738" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<polyline points="765,738 845,738 845,662" fill="none" stroke="currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<text x="852" y="716" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">upload</text>
-<text x="10" y="788" font-size="1" font-weight="400" text-anchor="start" fill="currentColor" style=""></text>
-</svg>
-<figcaption>Figure 1: The final architecture. Left, the 17 query classes in three groups; middle, the long-running query service and what it holds in memory; right, the store on S3; bottom, the offline build. Arrows to S3 are requests; the baseline needed four steps in series for a look-up (Figure 4). Shaded boxes and tags mark what an experiment added or changed. Store and request totals are those of the scorecard (Table 1).</figcaption>
-</figure>
+<p><i>Cold client and concurrent users.</i> A fresh process of the final design starts in 0.8 s and has the scorecard's 12 slow queries, against the baseline's 19; a shared disk cache cuts the cold 95th percentile from 0.79 to 0.26 s. With eight concurrent clients, the 95th percentile of queries other than scans is 0.68 s, against 3.3 s for the baseline (Appendix E).</p>
+<p><i>Other S3 models.</i> Under six variations of the S3 model (latency, a slow tail, bandwidth, request rate) the final design takes 0.29 to 0.32 of the baseline's time and the same queries stay slow, but a slow tail doubles five text searches. Runs of identical code differ by up to 2% (Appendix E).</p>
+
 </section>
 <section>
 <h2>4 Discussion</h2>
-<p>The search supports H1 (round trips dominate) and H2 (repetition is the space lever), partly supports H3, and rejects H4 except for DuckDB's metadata caches (Appendix I). Of the twelve queries over 5 s, six are bound by the reader's serial phases, the clearest target for further work (Appendices G and H).</p>
+<p><i>Round trips, not bytes, set the time on S3.</i> Every kept change after A removed requests that had to happen one after another, or work done between them (H1 supported). B turned opening a run into one wave of requests; D kept many requests in flight during a text search; F removed three serial requests per cold file. E, with the hints moved into memory, changed neither requests nor bytes, yet gave the largest single step (0.54): on S3 the reader's CPU work between round trips adds to every round trip, so decoding less matters as much as fetching less. The working rule that came out of the search is to count the requests a query must make one after another, and remove them.</p>
+<p><i>Repetition is the only large space lever.</i> Storing each string once cut the store by 30% (H2 supported), because agent traces repeat the conversation at every model call. It cost 14% in time, which later changes more than recovered. Every later attempt to shrink the store further saved 2% to 12% and cost round trips, so none was kept.</p>
+<p><i>Small indexes outside the engine, not new engines.</i> Using more of the engines' own machinery on S3 (a DuckDB database file, sorted files with zone maps and bloom filters, the engines' full-text indexes) was slower or did not fit (H4 rejected), except DuckDB's metadata caches and an in-memory DuckDB table used as caches. The design converged on a division of labour: DuckDB does SQL, steps decoding, column projection and file metadata; PyArrow decodes and checks text; small indexes held in memory (locator, hints, skip zones) decide which byte ranges either reads. About a third of the total gain is reader tuning any DuckDB reader on S3 could adopt (E and F on the baseline store give 0.67); the other two thirds need the new layout and its indexes.</p>
+<p><i>Text search remains the gap.</i> Sharper indexes and links took six queries under 5 s, but twelve remain (H3 partly supported; Appendix H). Five are searches over all text whose candidates the word index cannot narrow: even reading only the row groups the index names, they would take 7 to 19 s, and four would stay over 5 s with an ideal index, because the matches themselves are that large; decoding and matching also runs at about 1 GB/s on 16 threads, half the modelled bandwidth. The other six are bound by the reader running phases one after another with too few requests in flight; their floors say 1 to 3 s is possible, which makes them the clearest target.</p>
+<p><i>How far the result generalizes.</i> The typical gain held on 583 new queries (0.32 against 0.30) and under six other S3 models (0.29 to 0.32), and the same queries stayed slow throughout. The tail gain was about half as large on the new queries, so part of it was fitted to the original set, and a slow S3 tail doubled five text searches for a reason we have not found. The gain also assumes a long-running service with its state in memory; a fresh client gets most of it only with a shared disk cache (Section 3.3).</p>
+<p><i>The search itself.</i> The rules of measurement changed the answer more than once: timing a query's second run let DuckDB's caches answer it, which made one idea look 2.4 times faster than it was. The cheap stages did most of the filtering (14 of 48 ideas needed a full suite), and an idea discarded three times for side effects became part of the largest gain once paired with projection. An automated search on a fixed scorecard is only as good as its rules, which therefore need the same scrutiny as the designs (Appendices I.2 and J).</p>
 </section>
 
 <section>
 <h2>5 Conclusion</h2>
-<p>An S3-backed trace database needs no new engine: Parquet, DuckDB and small in-memory indexes answer every query correctly, the median query nearly three times faster and 12 instead of 18 queries over 5 s, a gain that holds on new queries, fresh clients, concurrent users and other S3 models. The principle: count the requests made one after another, and remove them.</p>
+<p>An S3-backed store for agent traces needs no new engine. Parquet files read by DuckDB and PyArrow, with a few small indexes held in memory, answer all 587 queries correctly in 0.30 of the baseline's time per query, with the median nearly three times faster, 12 instead of 18 queries over 5 s, 71% fewer requests and a 24% smaller store. The gain holds on new queries, for fresh clients with a shared cache, for concurrent users and under other S3 models.</p>
+<p>The design rests on two observations about traces on object storage: traces repeat their conversations, so storing each string once is the space lever; and on S3 every request made in series costs tens of milliseconds, so the reader should know in advance everything a query needs and ask for it in one wave. What remains is search over all text, where the word index cannot narrow the candidates, and the work a real system adds around the store: inferring the plan, ingesting live traces, and enforcing access.</p>
 </section>
 
 <section>
 <h2>Limitations</h2>
-<p>The S3 model is deterministic, with no slow tail, errors or throttling (six variations are tested in Appendix E; errors are not); all runs used one machine; the text classes have only 2 to 5 queries each. The hypotheses were not registered in advance, and the timing rules changed during the search, with every suite re-scored (Appendices I and J).</p>
+<p>The results hold for the setting measured. Beyond the statistical limits, a real trace store must solve problems the benchmark left out (Appendix I.3).</p>
+<ul class="tight">
+<li><i>Simulated S3.</i> The S3 model has a fixed first byte and no errors or throttling; six variations are tested (Appendix E), but real S3, retries and the price per request are not. The pipelined text reads, for example, pay off mainly in requests, which cost money only on real S3.</li>
+<li><i>One machine, one workload.</i> All runs used one machine under a memory limit. The text classes, which decide the slow-query count, have only 2 to 5 queries each, and one source supplies nearly three quarters of the runs. The best design was chosen on the same 587 queries; on held-out queries its tail gain is half as large.</li>
+<li><i>Routing is given, not inferred.</i> Every query arrives labelled with its class, and the library runs a plan written for that class, in the baseline and in the final design alike. A real system must infer the plan from an API call or from SQL; the cost of doing so is not measured.</li>
+<li><i>A static store in one process.</i> The store is built once and never updated; live ingest, index merges, compaction and atomic version switches are not measured. All state sits in one service process: at ten times the data the locator and footers in memory grow with it, and a fresh client pays the cold costs of Table 12.</li>
+<li><i>Access and privacy.</i> Traces hold prompts, code and tool output. Access scopes for indexes and caches, and redaction of secrets before indexing, are not modelled.</li>
+<li><i>Exact search only.</i> Text search is exact phrase, string and pattern matching; ranked, fuzzy or semantic search needs other indexes.</li>
+<li><i>Process.</i> The hypotheses were not registered in advance, and the timing rules changed during the search, with every suite re-scored (Appendices I and J). Suites stopped after 3 repetitions once settled, so some intervals are coarse.</li>
+</ul>
 </section>
 
 <section>
@@ -308,9 +356,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <section class="appx first">
 <h2>Appendix A: Data and queries</h2>
 <h3>A.1 Sources and scale</h3>
-<p>The dataset combines 532 public sources, each fixed to one version. Together they hold 16,644,630 runs with 771 million steps, of which 227 million are model calls. Written out as JSON, this is 1.33 TB. Table 2 lists the groups and Figure 2 shows how unevenly they are spread. SWE-ZERO, a very large collection of coding runs, holds 74% of the runs. The trajectory sets and coding sessions are far fewer but much longer, and HAL, Exgentic and TRAIL record every model call in full, as a monitoring tool would. Run length spans three orders of magnitude, from 4 steps in a typical training row to over a thousand in the longest coding sessions.</p>
+<p>The dataset combines 532 public sources, each fixed to one version. Together they hold 16,644,630 runs with 771 million steps, of which 227 million are model calls. Written out as JSON, this is 1.33 TB. Table 3 lists the groups and Figure 2 shows how unevenly they are spread. SWE-ZERO, a very large collection of coding runs, holds 74% of the runs. The trajectory sets and coding sessions are far fewer but much longer, and HAL, Exgentic and TRAIL record every model call in full, as a monitoring tool would. Run length spans three orders of magnitude, from 4 steps in a typical training row to over a thousand in the longest coding sessions.</p>
 <div class="scroll"><table>
-<caption>Table 2: The dataset by group of sources. Steps per run: median, with the 10th and 90th percentiles in brackets. Some sources hold runs of two kinds and are counted in both groups.</caption>
+<caption>Table 3: The dataset by group of sources. Steps per run: median, with the 10th and 90th percentiles in brackets. Some sources hold runs of two kinds and are counted in both groups.</caption>
 <tr><th>Group</th><th>Sources</th><th>Runs</th><th>Share of runs</th><th>Share of bytes</th><th>Steps per run</th></tr>
 <tbody id="t1"></tbody>
 </table></div>
@@ -331,9 +379,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 </figure>
 
 <h3>A.3 Queries</h3>
-<p>The 587 queries fall into seventeen classes (Table 3). They were drawn from the data with a fixed seed, and a separate program that shares no code with any store worked out every answer in advance. For the scorecard, classes Q1, Q2 and Q7 count as look-ups (346 queries) and all others as scans. Applied to the run in Figure 3, Q1 returns its 19 steps in order; Q2 for step 6 returns the messages that call received, 1,019 tokens of which 770 had been sent before; Q5 returns the chain of steps 2 to 4, two failed calls and a successful one with identical input; and Q7 rebuilds the original document byte for byte. The text-search classes (Q4, Q8, Q13, Q16) search all 1.33 TB for a phrase, exact string or pattern. Elsewhere this report names queries by id. It shows search phrases only where they are generic error messages, and no answers or trace text.</p>
+<p>The 587 queries fall into seventeen classes (Table 4). They were drawn from the data with a fixed seed, and a separate program that shares no code with any store worked out every answer in advance. For the scorecard, classes Q1, Q2 and Q7 count as look-ups (346 queries) and all others as scans. Applied to the run in Figure 3, Q1 returns its 19 steps in order; Q2 for step 6 returns the messages that call received, 1,019 tokens of which 770 had been sent before; Q5 returns the chain of steps 2 to 4, two failed calls and a successful one with identical input; and Q7 rebuilds the original document byte for byte. The text-search classes (Q4, Q8, Q13, Q16) search all 1.33 TB for a phrase, exact string or pattern. Elsewhere this report names queries by id. It shows search phrases only where they are generic error messages, and no answers or trace text.</p>
 <div class="scroll"><table class="nw">
-<caption>Table 3: The 587 queries, by class, with one real query of each class. Identifiers are shown as ⟨run id⟩, ⟨step id⟩ and ⟨task id⟩; the Q8 string, copied from a trace, is not shown.</caption>
+<caption>Table 4: The 587 queries, by class, with one real query of each class. Identifiers are shown as ⟨run id⟩, ⟨step id⟩ and ⟨task id⟩; the Q8 string, copied from a trace, is not shown.</caption>
 <tr><th>Class</th><th class="l">What it returns</th><th class="l">Example</th><th>Queries</th></tr>
 <tr><td>Q1</td><td class="l">every step of a run, in order</td><td class="l" style="white-space:normal">Open run ⟨run id⟩.</td><td>121</td></tr>
 <tr><td>Q2</td><td class="l">one call's full input</td><td class="l" style="white-space:normal">The messages model call ⟨step id⟩ of run ⟨run id⟩ received.</td><td>105</td></tr>
@@ -358,22 +406,22 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <section class="appx">
 <h2>Appendix B: Method in detail</h2>
 <h3>B.1 The starting architecture</h3>
-<p>The search starts from the indexed Parquet store of the earlier report, the best of the three systems there, moved unchanged to S3 (Figure 4). The runs are sorted so that attempts at the same task lie together, and cut into 1,242 shards of about 1 GB of JSON each. Each shard holds three kinds of Parquet file: steps, with one row per step and typed columns; texts, with each distinct message stored once per shard; and a word index, listing every word and the texts that contain it. A small run table lists every run with its shard, task, model and outcome, so many questions never touch the large files. DuckDB [2] runs all queries and reads the files over HTTP. A Python library around it holds the trace-specific logic: it uses the run table and the word index to decide which files and row groups to read, and checks text matches exactly, since the word index only narrows the search.</p>
+<p>The search starts from the indexed Parquet store of the earlier report, the best of the three systems there, moved unchanged to S3 (Figure 4). The runs are sorted so that attempts at the same task lie together, and cut into 1,242 shards of about 1 GB of JSON each. Each shard holds three kinds of Parquet file: steps, with one row per step and typed columns; texts, with each distinct message stored once per shard; and a word index, listing every word and the texts that contain it. A small run table lists every run with its shard, task, model and outcome, so many questions never touch the large files. DuckDB [2] runs the SQL and reads the steps files and the run table over HTTP. A Python library around it holds the trace-specific logic: it uses the run table and the word index to decide which files and row groups to read, fetches the text row groups itself, and decodes and checks them exactly with PyArrow, since the word index only narrows the search. Each query arrives with its class, and the library runs a plan written for that class.</p>
 <figure>
 <div class="flow">
-<div><b>Query process</b>: the Python library and DuckDB, started per batch of queries<div class="parts"><div>run table loaded at start</div><div>DuckDB reads Parquet over HTTP; each file opened cold: a size request and two footer reads before any data</div><div>run reads decode whole row groups (<code>SELECT *</code>)</div></div></div>
+<div><b>Query process</b>: the Python library and DuckDB, started per batch of queries<div class="parts"><div>run table loaded at start</div><div>DuckDB runs the SQL and reads the steps files over HTTP; each file opened cold: a size request and two footer reads before any data</div><div>the library fetches text row groups itself; PyArrow decodes them and checks matches</div><div>run reads decode whole row groups (<code>SELECT *</code>)</div></div></div>
 <div><b>Per shard on S3</b>, 1,242 shards<div class="parts"><div>steps: one row per step, all attributes</div><div>texts: each distinct message once, as whole JSON</div><div>word index: words, and for each word the texts that contain it</div></div></div>
-<div><b>Look-up</b> (open a run)<div class="path"><div>find the run's shard in the run table</div><div>open the steps file: size and footer requests</div><div>read the run's row group</div><div>open the texts file and read the texts</div></div></div>
-<div><b>Text search</b><div class="path"><div>per shard: read the word list</div><div>read the texts that contain the words</div><div>check each text exactly</div><div>read the steps of the matches</div></div></div>
+<div><b>Look-up</b> (open a run)<div class="path"><div>find the run's shard in the run table</div><div>open the steps file: size and footer requests</div><div>read the run's row group</div><div>open the texts file and read the texts (library fetch, PyArrow decode)</div></div></div>
+<div><b>Text search</b><div class="path"><div>per shard: read the word list</div><div>read the texts that contain the words</div><div>check each text exactly (PyArrow)</div><div>read the steps of the matches</div></div></div>
 <div class="foot">182.4 GB on S3, of which 60.6 GB index · one pass of the 587 queries reads 212 GB in 535,463 requests</div>
 </div>
 <figcaption>Figure 4: The starting architecture (baseline). Each box in a query path is at least one S3 request that must finish before the next starts. On disk these steps cost microseconds; on S3 each costs at least 30 ms.</figcaption>
 </figure>
 
 <h3>B.2 Simulated object storage</h3>
-<p>The setup is air-gapped: no experiment touched real S3. Each experiment reads from a local S3-compatible server [1] that runs in a sandbox allowing only loopback connections, with credentials that exist only on this machine. Between the reader and the server sits a proxy of the experiment's own. It delays and throttles every request according to a fixed model (Table 4) and counts requests and bytes by kind of file. The model has no randomness, so two runs of the same code read the same bytes in the same requests. All results in this report use this one model; Appendix E tests how they change under others.</p>
+<p>The setup is air-gapped: no experiment touched real S3. Each experiment reads from a local S3-compatible server [1] that runs in a sandbox allowing only loopback connections, with credentials that exist only on this machine. Between the reader and the server sits a proxy of the experiment's own. It delays and throttles every request according to a fixed model (Table 5) and counts requests and bytes by kind of file. The model has no randomness, so two runs of the same code read the same bytes in the same requests. All results in this report use this one model; Appendix E tests how they change under others.</p>
 <div class="scroll"><table>
-<caption>Table 4: The S3 model. It is an assumption based on published guidance [4], not a measurement of S3.</caption>
+<caption>Table 5: The S3 model. It is an assumption based on published guidance [4], not a measurement of S3.</caption>
 <tr><th>Parameter</th><th>Value</th><th class="l">Basis</th></tr>
 <tr><td>Wait for the first byte</td><td>30 ms per request</td><td class="l">typical S3 first-byte latency is 10 to 50 ms</td></tr>
 <tr><td>Bandwidth per connection</td><td>90 MB/s</td><td class="l">AWS guidance of about 85 to 90 MB/s per connection</td></tr>
@@ -391,9 +439,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 </dl>
 
 <h3>B.4 The scorecard</h3>
-<p>One experiment is one candidate: a store and a reader. Each is measured the same way, by a suite: all 587 queries, repeated 3 to 5 times, in batches of 40, each batch in a fresh process with 12 DuckDB threads, 5 GB for DuckDB and 14.4 GB for the process. Each query runs twice in a row. The first run is the one timed, because on the second run DuckDB's own caches can answer the identical query, which says nothing about storage. The design is meant to run as a long-lived service, which pays some costs once: opening files, loading tables. So the first query of each process, and the first query of each class within a process, are timed on their second run instead, and process start is reported separately. Appendix E also reports a cold client that pays all of these. Bytes and requests are counted on the second run. Table 5 lists what the scorecard reports.</p>
+<p>One experiment is one candidate: a store and a reader. Each is measured the same way, by a suite: all 587 queries, repeated 3 to 5 times, in batches of 40, each batch in a fresh process with 12 DuckDB threads, 5 GB for DuckDB and 14.4 GB for the process. Each query runs twice in a row. The first run is the one timed, because on the second run DuckDB's own caches can answer the identical query, which says nothing about storage. The design is meant to run as a long-lived service, which pays some costs once: opening files, loading tables. So the first query of each process, and the first query of each class within a process, are timed on their second run instead, and process start is reported separately. Appendix E also reports a cold client that pays all of these. Bytes and requests are counted on the second run. Table 6 lists what the scorecard reports.</p>
 <div class="scroll"><table>
-<caption>Table 5: What the scorecard reports for one suite.</caption>
+<caption>Table 6: What the scorecard reports for one suite.</caption>
 <tr><th>Measure</th><th class="l">How it is computed</th></tr>
 <tr class="g"><td colspan="2">Gates: the suite counts only if both hold</td></tr>
 <tr><td>Correct answers</td><td class="l">587 of 587 in every repetition</td></tr>
@@ -411,9 +459,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 </table></div>
 
 <h3>B.5 Comparison and decision rules</h3>
-<p>A candidate is compared with the current best on the same 587 queries (Table 6). The comparison is paired: each query's time under the candidate is divided by its time under the best.</p>
+<p>A candidate is compared with the current best on the same 587 queries (Table 7). The comparison is paired: each query's time under the candidate is divided by its time under the best.</p>
 <div class="scroll"><table>
-<caption>Table 6: How a candidate is compared with the current best. Ratios are candidate over best, so lower is better.</caption>
+<caption>Table 7: How a candidate is compared with the current best. Ratios are candidate over best, so lower is better.</caption>
 <tr><th>Step</th><th class="l">Rule</th></tr>
 <tr><td>Ratios</td><td class="l">Time is the geometric mean of per-query ratios, over all queries, look-ups only, and scans only. Other ratios compare totals or percentiles. Slow queries are compared as a difference in count.</td></tr>
 <tr><td>Uncertainty</td><td class="l">A 95% interval from 1,000 bootstrap resamples (seed 7). Each resample draws queries with replacement and, for each, the median of its repetitions drawn with replacement.</td></tr>
@@ -425,9 +473,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <p>The timing rules changed twice during the loop: first-run timing was introduced, and then the per-class warm-up rule. Each time, every earlier suite was re-scored from its stored rows, which turned two earlier keeps (X0009, X0018) into discards. All numbers in this report use the final rules. Appendix J lists every departure from the rules.</p>
 
 <h3>B.6 The search space</h3>
-<p>A candidate is an architecture: a storage layout on S3 together with the reader that queries it. Table 7 lists the dimensions the search could change. Answers had to stay identical, and the engine stayed embedded: DuckDB or SQLite, with no server process.</p>
+<p>A candidate is an architecture: a storage layout on S3 together with the reader that queries it. Table 8 lists the dimensions the search could change. Answers had to stay identical, and the engine stayed embedded: DuckDB or SQLite, with no server process.</p>
 <div class="scroll"><table>
-<caption>Table 7: The dimensions of the search space, with examples of the candidates tried in each.</caption>
+<caption>Table 8: The dimensions of the search space, with examples of the candidates tried in each.</caption>
 <tr><th>Dimension</th><th class="l">Choices tried</th></tr>
 <tr><td>Layout of text</td><td class="l">whole messages once per shard; JSON split into shape and strings; strings shared across a source; chunk-level dedup</td></tr>
 <tr><td>Layout of steps</td><td class="l">sorted by task; sorted by run in large files; one nested row per run; row-group size</td></tr>
@@ -447,16 +495,16 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <div><b>Screen</b>The idea is first checked offline on a few shards: its size, and whether it can help the queries it targets. Most ideas stopped here.</div>
 <div><b>Pilot</b>It runs on S3 against the current best, on the query classes it targets, with interleaved repetitions, and must pass a gate stated in advance.</div>
 <div><b>Suite</b>All 587 queries as in Appendix B.4, each experiment with its own S3 proxy. Only one timed suite runs at a time.</div>
-<div><b>Decide</b>The rules of Table 6 compare the suite with the current best. A kept idea is merged and becomes the new best.</div>
+<div><b>Decide</b>The rules of Table 7 compare the suite with the current best. A kept idea is merged and becomes the new best.</div>
 </div>
 <figcaption>Figure 5: One round of the search. Every idea, kept or not, keeps its rows, request counts and setup, so later rounds can replay and re-score it.</figcaption>
 </figure>
 <p>Three roles run the search. A reviewer (Claude Opus 5.5 at high effort) proposes ideas from the measurements. Implementers (Claude Sonnet 5.5) build each idea in its own git worktree and run it. An orchestrator schedules jobs, applies the rules and merges kept code. A person set the goal and the rules, and intervened in a few places: adding ideas from their own architecture notes (X0046, X0047), dropping lines of work, and two overrides (Appendix J). All jobs ran under a memory guard on one machine, an Apple M4 Max with 16 cores and 64 GB.</p>
 
 <h3>B.8 Experiments</h3>
-<p>The search evaluated 48 candidate designs (X0001 to X0048) and one simplification (X0046b). Fourteen reached a full suite; the rest stopped at a screen or a pilot. After the search ended, a review of this report asked for further experiments to test the robustness of its claims (Table 8). These are evaluation runs: they are scored the same way, but they cannot change the best design.</p>
+<p>The search evaluated 48 candidate designs (X0001 to X0048) and one simplification (X0046b). Fourteen reached a full suite; the rest stopped at a screen or a pilot. After the search ended, a review of this report asked for further experiments to test the robustness of its claims (Table 9). These are evaluation runs: they are scored the same way, but they cannot change the best design.</p>
 <div class="scroll"><table>
-<caption>Table 8: Evaluation experiments added after the search.</caption>
+<caption>Table 9: Evaluation experiments added after the search.</caption>
 <tr><th>Experiment</th><th class="l">Question</th><th class="l">Design</th></tr>
 <tr><td>Lineage on one model</td><td class="l">How much did each early kept step contribute on the final S3 model?</td><td class="l">re-measure X0002, X0003, X0011 (as X0034, X0029, X0031)</td></tr>
 <tr><td>Full suite of the final design</td><td class="l">Does the merged simplification hold on all queries?</td><td class="l">X0049: X0043 + X0046b, 5 repetitions</td></tr>
@@ -499,9 +547,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 
 <section class="appx">
 <h2>Appendix D: Ablation</h2>
-<p>Two kinds of run separate what each part of the final design contributes. Leave-one-out runs (X0052–X0055) switch off one component of the final design (X0049) and keep the rest; 3 repetitions each, all 587 of 587 right, all with the same 12 queries over 5 s. Two runs add the reader-side ideas to the baseline store (X0056, X0057), to measure how much of the gain any DuckDB reader on S3 would get without the new layout. Table 9 gives the ratios.</p>
+<p>Two kinds of run separate what each part of the final design contributes. Leave-one-out runs (X0052–X0055) switch off one component of the final design (X0049) and keep the rest; 3 repetitions each, all 587 of 587 right, all with the same 12 queries over 5 s. Two runs add the reader-side ideas to the baseline store (X0056, X0057), to measure how much of the gain any DuckDB reader on S3 would get without the new layout. Table 10 gives the ratios.</p>
 <div class="scroll"><table>
-<caption>Table 9: Ablation. Leave-one-out rows: the final design with one component off ÷ the final design (X0049); above 1 means the component helps. Baseline rows: the baseline store with reader ideas added ÷ the baseline (X0033); below 1 means the idea helps without the new layout. 95% intervals in brackets.</caption>
+<caption>Table 10: Ablation. Leave-one-out rows: the final design with one component off ÷ the final design (X0049); above 1 means the component helps. Baseline rows: the baseline store with reader ideas added ÷ the baseline (X0033); below 1 means the idea helps without the new layout. 95% intervals in brackets.</caption>
 <tr><th class="l">Run</th><th>Per-query time</th><th>Look-ups</th><th>Scans</th><th>95th pct.</th><th>Requests</th><th>GB read</th><th>Peak memory</th></tr>
 <tr><td class="l">X0055: no run hint tables</td><td>1.56 (1.50–1.63)</td><td>1.77 (1.69–1.86)</td><td>1.30 (1.23–1.38)</td><td>1.18 (0.98–1.25)</td><td>0.91 (0.83–1.02)</td><td>0.99 (0.97–1.00)</td><td>1.02</td></tr>
 <tr><td class="l">X0052: no column projection</td><td>1.25 (1.20–1.29)</td><td>1.40 (1.33–1.47)</td><td>1.05 (1.01–1.09)</td><td>1.07 (0.97–1.18)</td><td>1.01 (1.00–1.02)</td><td>1.00 (1.00–1.00)</td><td>1.05</td></tr>
@@ -519,9 +567,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <section class="appx">
 <h2>Appendix E: Robustness in detail</h2>
 <p><i>A/A calibration.</i> X0043's code and settings were run twice more (X0050, X0051, 3 repetitions each), so any difference between the three runs is noise. Compared as the loop would compare a candidate with the best, no pair would have been kept: X0050 against X0043 is better on 2 metrics of 10, with time per query 0.982 (0.980–0.989); X0051 against X0043 on 2, with 0.995 (0.990–0.998); X0051 against X0050 on none, with 1.013 (1.006–1.015). None is worse on any metric or query class. The rule therefore made no false decision, but the intervals are too narrow: identical code differs by up to 2% with intervals that exclude 1, because the bootstrap over queries and repetitions within one run misses the variation between runs, such as the state of the machine and of the S3 server. Differences under about 2% should not be read as real; they can count toward the majority, but cannot reach it alone, and the 5% margin for "worse" absorbs them. X0049's 3% slowdown against X0043 (Appendix C) is just above this floor.</p>
-<p><i>Held-out queries.</i> Every decision in the search was made on the same 587 queries, so the gains may be fitted to them. A second set of 583 queries was drawn afterwards with a new seed from the same generators, sharing no query and no trace with the first: the same count per class, except Q6, whose four cohort queries have no free parameter and so cannot differ. The classes the first set fixes by hand (Q4, Q9, Q10, Q12, Q13, Q16, Q17) got new constants of the same kinds. The baseline (X0059) and the final design (X0060) each ran it 3 times. Table 10 sets the result against the first set.</p>
+<p><i>Held-out queries.</i> Every decision in the search was made on the same 587 queries, so the gains may be fitted to them. A second set of 583 queries was drawn afterwards with a new seed from the same generators, sharing no query and no trace with the first: the same count per class, except Q6, whose four cohort queries have no free parameter and so cannot differ. The classes the first set fixes by hand (Q4, Q9, Q10, Q12, Q13, Q16, Q17) got new constants of the same kinds. The baseline (X0059) and the final design (X0060) each ran it 3 times. Table 11 sets the result against the first set.</p>
 <div class="scroll"><table>
-<caption>Table 10: Final design ÷ baseline on the 583 held-out queries and on the original 587, with 95% intervals. Held-out: 3 repetitions per design.</caption>
+<caption>Table 11: Final design ÷ baseline on the 583 held-out queries and on the original 587, with 95% intervals. Held-out: 3 repetitions per design.</caption>
 <tr><th>Measure</th><th>Held-out set</th><th>Original set</th></tr>
 <tr><td>Per-query time, geometric mean</td><td>0.32 (0.30–0.34)</td><td>0.30 (0.28–0.32)</td></tr>
 <tr><td>Look-ups</td><td>0.32 (0.31–0.34)</td><td>0.31 (0.29–0.33)</td></tr>
@@ -534,9 +582,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 
 <p>The typical gain holds out of sample: 0.32 of the baseline's time per query, against 0.30 on the queries the search was tuned on. The tail gain is smaller: three fewer slow queries rather than six, with an interval that touches zero, and a 95th percentile at 0.45 rather than 0.33. Part of the tail gain on the original set was fitted to it. The held-out set also found an error. One held-out query (Q16-001) was invalid by construction, a pattern the reference answer reads as a literal string, and both designs answered it the same way. But the final design returned wrong answers on three exact-string queries of Q8, which the baseline answered correctly, identically on all three repetitions; all four Q8 queries of the original set were right. The gate of all answers right therefore does not hold for the final design on new queries. The cause was a mismatch of definitions. The unnested store keeps a record as its long strings, unescaped, and a compact shape of the rest, and the reader looked for a phrase in each part on its own, while the reference answer looks in the record's whole JSON text. A Q8 phrase is a random slice of that text, and the three that failed held quotes or escapes, so they lay across parts; none of the four original Q8 phrases did. The fix sends such phrases to a second path, which searches for their longest part and checks the whole record text of each candidate, and leaves every other phrase on the old path. With it, all 28 queries of both sets that use text search match their reference answers, apart from the invalid Q16-001 (checked untimed on a local copy of the store). Every phrase of the original set takes the old path, so the scorecards of X0043 and X0049 stand; the three held-out Q8 queries were not re-timed. Patterns (Q16) are still matched per part, and are right on every valid query of both sets, but the same mismatch could arise for them. Leaving the four queries out changes none of the ratios above beyond rounding.</p>
 <p><i>Other S3 models.</i> Every other result uses one S3 model. To test whether the ranking and the slow queries depend on it, the baseline (X0033's store and reader) and the final design (X0043) each ran a fixed subset of 138 queries, 2 repetitions, under the reference model and six variations of it (X0061 to X0074): a first byte of 10 or 60 ms instead of 30; a slow tail, the first byte drawn from a lognormal with the same 30 ms median and a 99th percentile of 250 ms; half the total bandwidth (1,000 MB/s); half the bandwidth per connection (45 MB/s); and 3,500 requests per second instead of 5,500. The subset, fixed before any run, holds every query of the eight classes that have slow queries and 10 seeded queries of each other class. The ranking does not depend on the model: the final design takes 0.290 to 0.321 of the baseline's time per query at every point (0.295, 0.24–0.36, at the reference), the intervals all overlap, the rule keeps it at every point, and every answer is right. Latency matters most, and more to the baseline, which makes 3.4 times as many requests: at 60 ms its 95th percentile rises from 38.7 to 62.0 s, the final design's from 12.5 to 15.9 s. Bandwidth and the request rate move neither design beyond run-to-run noise, so at these settings neither is bound by them. The slow queries belong to the queries, not to the model: the final design's 11 queries over 5 s in the subset are over 5 s at every point, and at most one other crosses (Q13-002, which varies between runs, at 10 ms and at half bandwidth; Q10-010 under the tail); the baseline's set changes by up to three queries. One effect was not expected. Under the tail, five of the final design's slow text searches (Q4-001 to Q4-003, Q16-000, Q16-001) each read about 13 GB more of the step files, and their time doubles (Q4-002: 22.6 to 44.0 s); every other kind of file is read as before, and the answers are right. The proxy does not retry and the reader has no timers, so the extra reads must come from how DuckDB schedules the scan when some requests are slow; we have not found the mechanism. With it, the final design sends 1.54 times its reference requests (the baseline 1.13), and look-ups keep less of their gain (0.45 of the baseline's time against 0.36), presumably because a look-up's wave of parallel requests waits for its slowest one. Real S3 has such a tail, so these queries may be slower there than Table 1 shows.</p>
-<p><i>Cold client.</i> The scorecard sets aside start-up and the first query of each class, as a long-running service would (Appendix B.4). Table 11 re-scores the same stored rows as a client that starts fresh: every query timed on its first run, and start-up counted separately. The median gain holds: the final design takes 0.35 (0.32–0.39) of the baseline's time per query under cold timing, against 0.30 under service timing, and look-ups 0.36 (0.32–0.40). The tail does not. X0035 and X0043 build their run locator at start, which takes about 23 seconds per process, and the first queries of a fresh process wait for it. Under cold timing the final design has 26 queries over 5 s against the baseline's 19, and its 95th percentile is no clearly better: 1.28 (0.27–11.0). The locator of X0046b loads in under a second, and its full suite (X0049) shows that this removes the cost: start-up falls to 0.81 s per process, and a fresh client has the same 12 queries over 5 s as the scorecard, against the baseline's 19. Against the baseline under cold timing, X0049 takes 0.335 (0.309–0.355) of the time per query, has 7 fewer queries over 5 s (3 to 12 fewer), and its 95th percentile is 0.79 s against 1.21 s. What a fresh process still pays is reading the store's small structures (catalog, hint tables, footers) from S3. X0082 keeps them in a read-through disk cache (at most 4 GB; 1.3 GB used) shared by all reader processes on the machine, keyed by object name and ETag, with the run locator built once as a DuckDB file. Only the first process pays the start-up (0.81 s); the median falls to 0.06 s, the time to first answer to 0.14 s, and the cold 95th percentile to 0.26 s, almost the service value (0.24 s). Under cold timing it takes 0.85 (0.80–0.89) of X0049's time per query and 0.32 (0.28–0.85) of its 95th percentile; under service timing 0.91 (0.88–0.94), better on 4 of 10 metrics, so the rule would not keep it for a long-running service, for which it was not built. The queries over 5 s stay at 12.</p>
+<p><i>Cold client.</i> The scorecard sets aside start-up and the first query of each class, as a long-running service would (Appendix B.4). Table 12 re-scores the same stored rows as a client that starts fresh: every query timed on its first run, and start-up counted separately. The median gain holds: the final design takes 0.35 (0.32–0.39) of the baseline's time per query under cold timing, against 0.30 under service timing, and look-ups 0.36 (0.32–0.40). The tail does not. X0035 and X0043 build their run locator at start, which takes about 23 seconds per process, and the first queries of a fresh process wait for it. Under cold timing the final design has 26 queries over 5 s against the baseline's 19, and its 95th percentile is no clearly better: 1.28 (0.27–11.0). The locator of X0046b loads in under a second, and its full suite (X0049) shows that this removes the cost: start-up falls to 0.81 s per process, and a fresh client has the same 12 queries over 5 s as the scorecard, against the baseline's 19. Against the baseline under cold timing, X0049 takes 0.335 (0.309–0.355) of the time per query, has 7 fewer queries over 5 s (3 to 12 fewer), and its 95th percentile is 0.79 s against 1.21 s. What a fresh process still pays is reading the store's small structures (catalog, hint tables, footers) from S3. X0082 keeps them in a read-through disk cache (at most 4 GB; 1.3 GB used) shared by all reader processes on the machine, keyed by object name and ETag, with the run locator built once as a DuckDB file. Only the first process pays the start-up (0.81 s); the median falls to 0.06 s, the time to first answer to 0.14 s, and the cold 95th percentile to 0.26 s, almost the service value (0.24 s). Under cold timing it takes 0.85 (0.80–0.89) of X0049's time per query and 0.32 (0.28–0.85) of its 95th percentile; under service timing 0.91 (0.88–0.94), better on 4 of 10 metrics, so the rule would not keep it for a long-running service, for which it was not built. The queries over 5 s stay at 12.</p>
 <div class="scroll"><table>
-<caption>Table 11: Cold-client view of the same suites: every query timed on its first run, nothing set aside, 3 repetitions in 45 to 48 fresh processes each (X0049 and X0082: 5 repetitions, 75 processes). In brackets, the service-timing value from the scorecard. Start-up and time to first answer: median per process, with the range.</caption>
+<caption>Table 12: Cold-client view of the same suites: every query timed on its first run, nothing set aside, 3 repetitions in 45 to 48 fresh processes each (X0049 and X0082: 5 repetitions, 75 processes). In brackets, the service-timing value from the scorecard. Start-up and time to first answer: median per process, with the range.</caption>
 <tr><th>Measure</th><th>Baseline X0033</th><th>X0032</th><th>X0035</th><th>X0043</th><th>Final X0049</th><th>X0049 + disk cache X0082</th></tr>
 <tr><td>Median query</td><td>0.287 s (0.280)</td><td>0.284 s (0.279)</td><td>0.153 s (0.148)</td><td>0.100 s (0.096)</td><td>0.100 s (0.097)</td><td>0.095 s (0.085)</td></tr>
 <tr><td>95th percentile</td><td>1.21 s (0.77)</td><td>0.51 s (0.50)</td><td>1.65 s (0.33)</td><td>1.54 s (0.25)</td><td>0.79 s (0.25)</td><td>0.26 s (0.24)</td></tr>
@@ -545,9 +593,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <tr><td>Start-up</td><td>0.33 s (0.00–13.5)</td><td>0.27 s (0.00–0.51)</td><td>23.0 s (0.05–28.1)</td><td>22.8 s (0.08–33.2)</td><td>0.81 s (0.08–1.04)</td><td>0.06 s (0.00–0.81)</td></tr>
 <tr><td>Time to first answer</td><td>0.42 s (0.01–23.7)</td><td>0.34 s (0.01–0.73)</td><td>23.0 s (0.05–28.2)</td><td>22.8 s (0.09–33.2)</td><td>0.83 s (0.09–1.05)</td><td>0.14 s (0.01–0.81)</td></tr>
 </table></div>
-<p><i>Concurrent users.</i> The scorecard runs one query at a time. To see how the design serves several users, one service process per design answered 200 queries from the suite at each of 1, 2, 4 and 8 closed-loop clients, on the same simulated S3, with the same admission rule for both: one query of a scanning class (text search, pattern, structure, conjunction) at a time. All 1,600 answers were right on both designs. Throughput hardly changes with the number of clients (Table 12): the few scanning queries run one at a time and set the wall time, so queries per second measures them rather than look-ups. The latency of the other queries is the better measure. Their 95th percentile rises from 0.63 s at one client to 3.3 s at eight on the baseline, and from 0.23 s to 0.68 s on the final design, which also stays below 10 GB of memory. Each design ran once, and each level holds only 5 scanning queries, so the tail over all queries is noisy: the baseline's 16.5 s at 4 clients is one query.</p>
+<p><i>Concurrent users.</i> The scorecard runs one query at a time. To see how the design serves several users, one service process per design answered 200 queries from the suite at each of 1, 2, 4 and 8 closed-loop clients, on the same simulated S3, with the same admission rule for both: one query of a scanning class (text search, pattern, structure, conjunction) at a time. All 1,600 answers were right on both designs. Throughput hardly changes with the number of clients (Table 13): the few scanning queries run one at a time and set the wall time, so queries per second measures them rather than look-ups. The latency of the other queries is the better measure. Their 95th percentile rises from 0.63 s at one client to 3.3 s at eight on the baseline, and from 0.23 s to 0.68 s on the final design, which also stays below 10 GB of memory. Each design ran once, and each level holds only 5 scanning queries, so the tail over all queries is noisy: the baseline's 16.5 s at 4 clients is one query.</p>
 <div class="scroll"><table>
-<caption>Table 12: One service process under 1 to 8 concurrent clients, 200 queries per level, one run per design. Non-scan p95: the 95th percentile of the 195 queries outside the scanning classes. Requests and GB are those the proxy saw for the whole level.</caption>
+<caption>Table 13: One service process under 1 to 8 concurrent clients, 200 queries per level, one run per design. Non-scan p95: the 95th percentile of the 195 queries outside the scanning classes. Requests and GB are those the proxy saw for the whole level.</caption>
 <tr><th>Clients</th><th>Queries/s<br>base · final</th><th>Median<br>base · final</th><th>Non-scan p95<br>base · final</th><th>Peak memory<br>base · final</th><th>Requests<br>base · final</th><th>GB read<br>base · final</th></tr>
 <tr><td>1</td><td>0.57 · 1.97</td><td>0.24 s · 0.068 s</td><td>0.63 s · 0.23 s</td><td>10.7 · 7.8 GB</td><td>331,849 · 101,544</td><td>75.8 · 41.5</td></tr>
 <tr><td>2</td><td>0.61 · 2.07</td><td>0.22 s · 0.079 s</td><td>0.69 s · 0.32 s</td><td>11.4 · 9.1 GB</td><td>392,461 · 132,542</td><td>81.4 · 55.3</td></tr>
@@ -559,9 +607,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 
 <section class="appx">
 <h2>Appendix F: Results by class</h2>
-<p>No class became slower from baseline to final (Table 13). Look-ups and links gained most. Text searches gained about threefold but remain far from the target.</p>
+<p>No class became slower from baseline to final (Table 14). Look-ups and links gained most. Text searches gained about threefold but remain far from the target.</p>
 <div class="scroll"><table class="nw">
-<caption>Table 13: Median time per class, baseline and final, and the geometric mean of per-query ratios with its 95% interval.</caption>
+<caption>Table 14: Median time per class, baseline and final, and the geometric mean of per-query ratios with its 95% interval.</caption>
 <tr><th>Class</th><th>Queries</th><th>Baseline</th><th>Final</th><th>Final ÷ baseline</th></tr>
 <tr><td>Q1</td><td>121</td><td>0.267 s</td><td>0.053 s</td><td>0.18 (0.15–0.19)</td></tr>
 <tr><td>Q2</td><td>105</td><td>0.370 s</td><td>0.112 s</td><td>0.36 (0.35–0.38)</td></tr>
@@ -586,9 +634,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 
 <section class="appx">
 <h2>Appendix G: What did not work</h2>
-<p>Table 14 lists the ideas of the last phase that were stopped, with the number each was judged on. They fall into three groups. Moving work into the engine's own structures was slower on S3 or would not fit. Making the store smaller by adding a step on the read path cost a round trip per step. Finer text indexes helped one or two queries each, too few to meet the stop rule.</p>
+<p>Table 15 lists the ideas of the last phase that were stopped, with the number each was judged on. They fall into three groups. Moving work into the engine's own structures was slower on S3 or would not fit. Making the store smaller by adding a step on the read path cost a round trip per step. Finer text indexes helped one or two queries each, too few to meet the stop rule.</p>
 <div class="scroll"><table>
-<caption>Table 14: Ideas that reached a screen or pilot late in the loop or after it, and were not kept.</caption>
+<caption>Table 15: Ideas that reached a screen or pilot late in the loop or after it, and were not kept.</caption>
 <tr><th>Idea</th><th class="l">What it tried</th><th class="l">Stopped at</th><th class="l">What we measured</th></tr>
 <tr><td>X0036</td><td class="l">look-up tables in one DuckDB database file on S3</td><td class="l">pilot</td><td class="l">0.90 to 0.94 of the best on first runs, against a gate of 0.85; 11% larger</td></tr>
 <tr><td>X0037</td><td class="l">route each class to the reader settings best for it</td><td class="l">screen</td><td class="l">0.99 in cross-validation: most per-class winners were noise</td></tr>
@@ -615,7 +663,7 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <figcaption>Figure 8: The twelve queries over 5 s in the final design. Bars are the median of three repetitions. Hover for the shape of each query and its numbers.</figcaption>
 </figure>
 <p>No query runs at its floor; all are 2 to 5 times above it. They fall into two groups. Six cannot go under 5 s on this layout with any reader. Five are text searches over all text: the word index cannot narrow their candidates further (using more of a pattern's words removes nothing), and their floors are 7.4 to 18.9 s. Even an ideal index would leave four of them at 6.5 to 10.4 s, because the matches themselves are that large. The four dense ones are also bound by the CPU: decompressing and matching runs at about 1 GB/s on 16 threads, half the modelled bandwidth. The sixth, a count over every steps file, is slow only as the first query of a fresh process, when it makes about 28,000 requests; in a warm process it takes 3.3 s.</p>
-<p>The other six have floors of 1 to 3 s and are bound by the reader: it runs phases one after another (the long-word tables before the texts; the three searches of a Q13 query in turn), and keeps too few requests in flight, 15 to 28 where the model allows hundreds. The record-level index of X0044 took three of them under 5 s in its pilot, but not in its full suite (X0058): there it shortens two (Q13-003 9.4 to 6.5 s, Q4-004 6.6 to 5.3 s) and slows an exact-string search 13 times, and these queries vary between runs by more than its gain (Q13-002: 3.0 s in X0043's suite, 6.4 s in X0049's). A reader that overlaps the phases of a text search (X0079) cut the dense queries by 10% to 45% in its pilot (Q4-001 from 34.9 to 19.0 s, Q16-000 from 48.7 to 39.3 s) but took at most one query under 5 s, and the variant with more requests in flight used 1.3 GB more memory; it failed its gate (Table 14). These six are the clearest target for further work: their floors say a reader could answer them in 1 to 3 s.</p>
+<p>The other six have floors of 1 to 3 s and are bound by the reader: it runs phases one after another (the long-word tables before the texts; the three searches of a Q13 query in turn), and keeps too few requests in flight, 15 to 28 where the model allows hundreds. The record-level index of X0044 took three of them under 5 s in its pilot, but not in its full suite (X0058): there it shortens two (Q13-003 9.4 to 6.5 s, Q4-004 6.6 to 5.3 s) and slows an exact-string search 13 times, and these queries vary between runs by more than its gain (Q13-002: 3.0 s in X0043's suite, 6.4 s in X0049's). A reader that overlaps the phases of a text search (X0079) cut the dense queries by 10% to 45% in its pilot (Q4-001 from 34.9 to 19.0 s, Q16-000 from 48.7 to 39.3 s) but took at most one query under 5 s, and the variant with more requests in flight used 1.3 GB more memory; it failed its gate (Table 15). These six are the clearest target for further work: their floors say a reader could answer them in 1 to 3 s.</p>
 </section>
 
 <section class="appx">
@@ -624,7 +672,7 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <p><i>H1, round trips dominate: supported.</i> Every kept step after X0002 removed requests that had to happen in series, or work between them. Hints made a run one wave of requests, pipelining kept many requests in flight, and prewarmed footers removed three serial requests per file. Projection and the hint tables did not change requests at all; they removed CPU work between them, which on S3 adds to every round trip.</p>
 <p><i>H2, repetition is the space lever: supported.</i> Storing each string once gave the only large saving, 30%, at a cost of 14% in per-query time on the final S3 model. Every later attempt to shrink the store further saved 2% to 12% and cost round trips.</p>
 <p><i>H3, text search is bound by candidate bytes: partly supported.</i> Sharper indexes and links took 6 queries under 5 s. Of the 12 that remain, five are bound by the candidates this word index names, and four of those would stay over 5 s even if only the matches were read. The other six are bound by the reader's serial phases, not by bytes. In practice the dense searches are also bound by the CPU, which decodes and matches at half the modelled bandwidth.</p>
-<p><i>H4, the engine can do more of the work: rejected, with one exception.</i> A DuckDB database file, sorted files with zone maps and bloom filters, and the engines' full-text indexes were each slower on S3 or would not fit. DuckDB's metadata caches and an in-memory table, used as caches rather than as indexes on S3, were the exception. The architecture the search converged on is a clear division of labor. DuckDB does SQL, Parquet decoding, column projection and caching of file metadata. Small indexes outside it, held in memory, decide which byte ranges it reads.</p>
+<p><i>H4, the engine can do more of the work: rejected, with one exception.</i> A DuckDB database file, sorted files with zone maps and bloom filters, and the engines' full-text indexes were each slower on S3 or would not fit. DuckDB's metadata caches and an in-memory table, used as caches rather than as indexes on S3, were the exception. The architecture the search converged on is a clear division of labor. DuckDB does SQL, decoding of the steps files, column projection and caching of file metadata; PyArrow decodes and checks the text that the library fetches itself. Small indexes outside both, held in memory, decide which byte ranges they read.</p>
 
 <h3>I.2 What we learned about the search itself</h3>
 <p>Three things mattered as much as the ideas. First, the measuring rules changed the answer. Timing the second run let DuckDB's caches answer repeated queries, which made one idea look 2.4 times faster when it was not. Second, the cheap stages did most of the filtering: of 48 ideas, only 14 needed a full suite. Third, an idea discarded once can return: the hint tables of X0015 to X0028 were discarded three times for side effects, and became part of the largest single gain in X0035 once paired with projection.</p>
@@ -633,9 +681,20 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <p><i>The S3 model is a model.</i> Its first byte is fixed at 30 ms with no slow tail, errors or throttling, and its total bandwidth is set by this machine, not a cloud network. Under six variations, including a slow tail and a lower request rate, the ranking and the slow queries hold, but the tail doubles five text searches (Appendix E). Errors and real S3 were not tested.</p>
 <p><i>One machine, one workload.</i> All runs shared one machine under a memory guard. The text classes, which decide the slow-query count, have only 2 to 5 queries each, and SWE-ZERO dominates the runs.</p>
 <p><i>Selection on the same queries.</i> The best design was chosen on the same 587 queries it is reported on. The held-out set in Appendix E addresses this.</p>
-<p><i>A service, not a client.</i> The scorecard assumes a long-running service. A client that starts fresh pays the start-up of Table 11, and under cold timing the final design's tail is not better than the baseline's.</p>
+<p><i>A service, not a client.</i> The scorecard assumes a long-running service. A client that starts fresh pays the start-up of Table 12, and under cold timing the final design's tail is not better than the baseline's.</p>
 <p><i>Few repetitions.</i> Suites stopped after 3 repetitions once the comparison was settled, so some intervals are coarse.</p>
 <p><i>Hypotheses not pre-registered.</i> H1 to H4 guided the queue but were not fixed as formal tests before the loop, and the rules changed during it (Appendix J).</p>
+
+<p><i>What a real system would still need.</i> The benchmark isolates storage and retrieval; a deployed trace store must also solve the following, none of which was measured.</p>
+<ul class="tight">
+<li><i>Query routing.</i> Every query arrives with its class (Table 4) and the library runs a plan written for that class; the baseline had per-class plans too, so the comparison is like for like. A real system must infer the path. A typed API (open a run, a call's input, search text, count by source) carries the route in the call and fits trace tools and agent tools. For SQL, rewrite rules over the parsed query would cover the three paths: an equality on a run or step id uses the locator; <code>contains</code>, <code>LIKE</code> or a pattern on a text column uses the word index; anything else is DuckDB SQL with skip zones and the side tables. Queries that combine paths (Q10, Q13) need the rules to compose. The cost of inferring the plan is the gap between such a router and the hand-routed design.</li>
+<li><i>Ingest and updates.</i> The store is built once, offline, from a frozen corpus. Live traces arrive continuously; a real store needs a publisher that appends shards, merges the word index and the locator, compacts small files, and switches readers to a new version atomically. Index merges and compaction cost time and requests that the scorecard does not count.</li>
+<li><i>State and scale.</i> The service holds the locator for 16.6 M runs and every footer in memory and takes 2 s to start. At ten times the data this state grows with it; several services need to share or partition it, and a fresh client pays the cold costs of Table 12.</li>
+<li><i>Access control and privacy.</i> Traces hold prompts, code and tool output, some of it sensitive. Indexes, caches and the locator must inherit the access scope of their inputs, and secrets need redaction before indexing; none of this is in the benchmark, and filtering by scope may weaken the indexes.</li>
+<li><i>Real S3 and its bill.</i> The simulated S3 has no errors, throttling or variable latency, and requests cost nothing. On real S3, retries, request limits per prefix and price per request would change some trade-offs; the text pipeline (D) pays mainly in requests, which cost money there.</li>
+<li><i>Search beyond exact text.</i> Text search here is exact phrase, string and pattern matching. Users of trace stores also ask for ranked, fuzzy or semantic search, which needs other indexes.</li>
+<li><i>Concurrency.</i> Up to eight clients were tested on one machine; a shared service under many users would need admission control so that one text scan cannot hold back every look-up.</li>
+</ul>
 
 <h3>I.4 Next steps</h3>
 <p><i>Find why a slow tail multiplies reads.</i> Under the tail model five text searches read 13 GB more of the step files (Appendix E). Tracing DuckDB's scan of those files, and bounding how far it reads ahead, comes before any run on real S3.</p>
@@ -650,7 +709,7 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <section class="appx">
 <h2>Appendix J: Departures from the rules</h2>
 <div class="scroll"><table>
-<caption>Table 15: Where the loop departed from the rules of Table 6, and why.</caption>
+<caption>Table 16: Where the loop departed from the rules of Table 7, and why.</caption>
 <tr><th>What</th><th class="l">Departure</th><th class="l">Decided by</th></tr>
 <tr><td>Timing rules</td><td class="l">first-run timing, then the per-class warm-up rule, introduced during the loop; every suite re-scored; X0009 and X0018 changed from keep to discard</td><td class="l">person, on evidence of cache effects</td></tr>
 <tr><td>Stop rule</td><td class="l">"at least 3 fewer queries over 5 s" added as a fourth criterion during the loop</td><td class="l">person</td></tr>
@@ -665,7 +724,7 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <section class="appx">
 <h2>Appendix K: All ideas</h2>
 <div class="scroll"><table>
-<caption>Table 16: Every idea in the queue, with how far it went.</caption>
+<caption>Table 17: Every idea in the queue, with how far it went.</caption>
 <tr><th>Idea</th><th class="l">What it tried</th><th class="l">Outcome</th></tr>
 <tr><td>X0001</td><td class="l">baseline: indexed Parquet store on S3</td><td class="l">reference (measured as X0033)</td></tr>
 <tr><td>X0002</td><td class="l">each string once; one merged word index</td><td class="l">kept: store 0.70</td></tr>
@@ -680,9 +739,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <tr><td>X0017, X0019–X0027</td><td class="l">memory floor; fixes and combinations; faster text matching; three-letter maps; shared strings; stronger compression</td><td class="l">dropped at screen or pilot</td></tr>
 <tr><td>X0028–X0034, X0038–X0041</td><td class="l">re-measures of earlier designs when the S3 model gained bandwidth limits</td><td class="l">X0032 (X0014) became the best; X0028 (X0018) discarded for memory; X0029, X0031, X0034 re-run for this report</td></tr>
 <tr><td>X0035</td><td class="l">decode only the columns a query names</td><td class="l">kept</td></tr>
-<tr><td>X0036, X0037</td><td class="l">DuckDB database file; per-class route</td><td class="l">stopped (Table 14)</td></tr>
+<tr><td>X0036, X0037</td><td class="l">DuckDB database file; per-class route</td><td class="l">stopped (Table 15)</td></tr>
 <tr><td>X0043</td><td class="l">preload every steps footer into DuckDB's caches</td><td class="l">kept; final best</td></tr>
-<tr><td>X0042, X0044–X0046, X0048</td><td class="l">compaction; text indexes; engine full-text search; sorted files</td><td class="l">stopped (Table 14)</td></tr>
+<tr><td>X0042, X0044–X0046, X0048</td><td class="l">compaction; text indexes; engine full-text search; sorted files</td><td class="l">stopped (Table 15)</td></tr>
 <tr><td>X0047</td><td class="l">one row per run with nested steps</td><td class="l">dropped: look-ups already fast</td></tr>
 <tr><td>X0046b</td><td class="l">run locator as a DuckDB table</td><td class="l">merged as a simplification</td></tr>
 </table></div>
@@ -690,9 +749,9 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 
 <section class="appx">
 <h2>Appendix L: Cost</h2>
-<p>Table 17 prices both designs at assumed S3 Standard list prices (us-east-1, December 2026): $0.023 per GB-month of storage, $0.0004 per 1,000 GET requests, and no charge for transfer within a region. Request counts are those of the scorecard, counted on the second run of each query; a client without caches makes more requests (for X0043, 259,509 instead of 153,191 for one pass, or $0.104 instead of $0.061).</p>
+<p>Table 18 prices both designs at assumed S3 Standard list prices (us-east-1, December 2026): $0.023 per GB-month of storage, $0.0004 per 1,000 GET requests, and no charge for transfer within a region. Request counts are those of the scorecard, counted on the second run of each query; a client without caches makes more requests (for X0043, 259,509 instead of 153,191 for one pass, or $0.104 instead of $0.061).</p>
 <div class="scroll"><table>
-<caption>Table 17: Cost of storage and of queries.</caption>
+<caption>Table 18: Cost of storage and of queries.</caption>
 <tr><th>Measure</th><th>Baseline X0033</th><th>Final X0043</th></tr>
 <tr><td>Storage per month</td><td>182.4 GB, $4.20</td><td>137.8 GB, $3.17</td></tr>
 <tr><td>One pass of the 587 queries</td><td>535,463 requests, 212 GB read, $0.214</td><td>153,191 requests, 127 GB read, $0.061</td></tr>
