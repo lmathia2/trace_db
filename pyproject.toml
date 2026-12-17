@@ -1,7 +1,7 @@
 [project]
 name = "trace-db"
 version = "0.1.0"
-description = "Trace-native store for agent trajectories built from basic primitives: Lance on S3, DuckDB, and a dependency-free core."
+description = "Trace-native store for agent trajectories built from basic primitives: Parquet on S3 read by DuckDB, and a dependency-free core."
 readme = "README.md"
 requires-python = ">=3.12"
 # The core library must stay free of third-party runtime dependencies.

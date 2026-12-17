@@ -133,7 +133,8 @@ Codex) and the HAL evaluation traces, with longer runs.
 ```bash
 git clone https://github.com/lmathia2/trace_db && cd trace_db
 git checkout dataset-v3                      # the code that built the corpus and the paper
-uv sync --extra all                          # the `hal` extra decrypts the HAL archives
+brew install uv git-lfs && git lfs install   # system tools (macOS; see REPRODUCE.md 4.1)
+uv sync --extra all                          # Python 3.12 and every package into .venv, incl. the hf CLI
 .venv/bin/hf auth login                      # accept the terms of PatronusAI/TRAIL and microsoft/AgentRx first
 PYTHONPATH=src .venv/bin/python -m trace_db.bench.release rebuild
 ```

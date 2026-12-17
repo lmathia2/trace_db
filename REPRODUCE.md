@@ -30,9 +30,12 @@ Their licenses are mixed: 351 of the 532 state no license, which is not permissi
 gated or private Hugging Face repository. microsoft/AgentRx is also gated behind a form. `docs/DATA_SOURCES.md`
 lists every source with its license and run count, and `docs/data_sources.json` holds the exact revision of each.
 
-No trace data is shared. The one command that rebuilds the pool of section 4.3 from the sources is:
+No trace data is shared. After the environment of section 4.1, the one command that rebuilds the pool of section 4.3
+from the sources is:
 
 ```bash
+PY=.venv/bin/python
+.venv/bin/hf auth login                                  # a read token; accept TRAIL's and AgentRx's terms first
 PYTHONPATH=src $PY -m trace_db.bench.release rebuild    # fetch + convert + verify
 ```
 
@@ -115,6 +118,18 @@ PY=.venv/bin/python
 ```
 
 ### 4.1 Environment and bundle
+
+System tools (macOS on Apple silicon; `sandbox-exec` and `curl` come with macOS):
+
+```bash
+xcode-select --install               # git, if not installed yet
+brew install uv git-lfs              # or uv from https://docs.astral.sh/uv/; we used uv 0.10.9, git-lfs 3.7.1
+git lfs install                      # once per user: some sources are fetched with git and LFS
+```
+
+Python and its packages: `uv sync` reads `.python-version` (3.12) and `uv.lock`, downloads Python 3.12 if needed,
+and creates `.venv` in the clone. Use that interpreter for every command (`$PY` below); no other environment is
+needed. The `bench` extra brings `huggingface_hub` and its CLI, `.venv/bin/hf`, used to log in for the gated sources.
 
 ```bash
 uv sync --extra all                  # Python 3.12, versions from uv.lock; the `hal` extra decrypts HAL archives
