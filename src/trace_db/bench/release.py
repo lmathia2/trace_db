@@ -1,23 +1,25 @@
-"""The dataset release: the v3 corpus as published on Hugging Face, and how to restore the full corpus from it.
+"""The dataset release: the v3 corpus rebuilt, byte for byte, from its pinned public sources.
 
 The corpus (``data/corpus/v3-pool``) is 1,923 shards of canonical OTLP JSON lines (zstd, one frame per line), each
-shard made from one source. Sources whose license allows redistribution are *released*: their shards, index,
-coverage and blobs are uploaded as they are, byte for byte. The others (no license stated, a license that needs
-review, or gated) are *restricted*: you download them from their pinned revisions and convert them yourself, and
-``pool.build(ids=...)`` gives their shards the names the full corpus gave them. Every shard is then checked against
-the SHA-256 of the corpus the paper used (``scripts/reproduce/expected/pool_shards.sha256.jsonl``).
+shard made from one source. No trace data is redistributed: each of the 552 sources is downloaded at the revision
+pinned in ``docs/data_sources.json`` (from its own host, under its own license), converted with this repository's
+converters, and every shard is checked against the SHA-256 of the corpus the paper used
+(``scripts/reproduce/expected/pool_shards.sha256.jsonl``). ``docs/dataset/shards.jsonl`` maps every shard to its source
+and license class; ``docs/dataset/sources.jsonl`` lists every source.
 
 User commands (run from a clone of the repository, ``PYTHONPATH=src``)::
 
-    python -m trace_db.bench.release download    # released shards -> data/corpus/v3-pool (resumable)
-    python -m trace_db.bench.release fetch       # restricted sources at their pinned revisions -> data/raw
-    python -m trace_db.bench.release convert     # restricted sources -> their shards in data/corpus/v3-pool
+    python -m trace_db.bench.release fetch       # the sources at their pinned revisions -> data/raw (resumable)
+    python -m trace_db.bench.release convert     # the sources -> their shards in data/corpus/v3-pool (resumable)
     python -m trace_db.bench.release verify      # all 1,923 shards against the expected SHA-256
-    python -m trace_db.bench.release restore     # the four in order
+    python -m trace_db.bench.release rebuild     # the three in order
 
-Maintainer commands: ``split`` (which shards are released), ``stage`` (the upload folder, after the released shards
-were exported from the store with ``rebuild_corpus export``), ``stats`` (size, distribution and diversity, for the
-dataset card and ``docs/DATASET.md``), ``upload``.
+``--only REPO ...`` restricts fetch, convert and verify to some sources (``verify --only`` checks their shards); the
+shards get the names the full corpus gave them whichever sources are present. ``--released`` restricts them to the
+sources whose license allows redistribution.
+
+Maintainer commands: ``split`` (the manifests in ``docs/dataset``), ``stats`` (size, distribution and diversity, for
+``docs/DATASET.md``).
 
 Trace content is data: nothing here prints it. Outputs hold counts, sizes, hashes, source names and licenses.
 """
@@ -28,18 +30,15 @@ import argparse
 import hashlib
 import json
 import os
-import shutil
 import subprocess
 import sys
-from collections import Counter
 from pathlib import Path
 from typing import Any
 
 from trace_db.bench import paths
 
-REPO_ID = "lambert-mathias/agent-traces-v3"
 POOL = paths.SHARED / "corpus" / "v3-pool"
-STAGE = paths.SHARED / "release" / "hf"
+MANIFEST = paths.ROOT / "docs" / "dataset"
 EXPECTED = paths.ROOT / "scripts" / "reproduce" / "expected" / "pool_shards.sha256.jsonl"
 SOURCES_JSON = paths.ROOT / "docs" / "data_sources.json"
 STATS_JSON = paths.ROOT / "docs" / "dataset_stats.json"
@@ -98,8 +97,8 @@ def _task_repo(pool: Path, task: str) -> str | None:
 
 
 def split(pool: Path = POOL) -> dict[str, Any]:
-    """``manifest/shards.jsonl``: every task of the corpus with its source, license and whether it is released, and
-    its expected SHA-256; ``manifest/sources.jsonl``: every source. Written into the stage folder."""
+    """``docs/dataset/shards.jsonl``: every task of the corpus with its source, license and whether it is released,
+    and its expected SHA-256; ``docs/dataset/sources.jsonl``: every source."""
     src, exp = sources(), _expected()
     rows = []
     for name in sorted(exp):
@@ -111,11 +110,11 @@ def split(pool: Path = POOL) -> dict[str, Any]:
                      "license": s.get("license"), "license_class": license_class(s.get("license")),
                      "released": released(s.get("license")), "sha256": e["orig_sha256"], "bytes": e["orig_bytes"],
                      "lines": e["orig_lines"], "zst_bytes": e["zst_bytes"]})  # fmt: skip
-    (STAGE / "manifest").mkdir(parents=True, exist_ok=True)
-    with (STAGE / "manifest" / "shards.jsonl").open("w") as f:
+    MANIFEST.mkdir(parents=True, exist_ok=True)
+    with (MANIFEST / "shards.jsonl").open("w") as f:
         for r in rows:
             f.write(json.dumps(r) + "\n")
-    with (STAGE / "manifest" / "sources.jsonl").open("w") as f:
+    with (MANIFEST / "sources.jsonl").open("w") as f:
         for repo, s in sorted(src.items()):
             f.write(json.dumps({"source": repo, "url": s.get("url"), "revision": s.get("revision"),
                                 "license": s.get("license"), "license_class": license_class(s.get("license")),
@@ -129,57 +128,13 @@ def split(pool: Path = POOL) -> dict[str, Any]:
             "unknown_repo": sum(r["repo"] is None for r in rows)}  # fmt: skip
 
 
-def manifest(stage: Path = STAGE) -> list[dict[str, Any]]:
-    return [json.loads(x) for x in (stage / "manifest" / "shards.jsonl").read_text().splitlines() if x]
+def manifest() -> list[dict[str, Any]]:
+    return [json.loads(x) for x in (MANIFEST / "shards.jsonl").read_text().splitlines() if x]
 
 
-def stage(pool: Path = POOL, out: Path = STAGE) -> dict[str, Any]:
-    """Complete the upload folder: index, coverage and blobs of the released tasks next to their exported shards
-    (``out/shards``), and empty shards for released tasks with no runs. Checks every released shard's SHA-256."""
-    rows = [r for r in manifest(out) if r["released"]]
-    for sub in ("shards", "index", "coverage", "blobs"):
-        (out / sub).mkdir(parents=True, exist_ok=True)
-    blobs: set[str] = set()
-    missing, bad = [], []
-    for r in rows:
-        task = r["task"]
-        for sub in ("index", "coverage"):
-            src_p, dst = pool / sub / f"{task}.jsonl", out / sub / f"{task}.jsonl"
-            if src_p.exists() and not dst.exists():
-                shutil.copy2(src_p, dst)
-        idx = pool / "index" / f"{task}.jsonl"
-        if idx.exists():
-            with idx.open() as f:
-                for line in f:
-                    blobs.update(json.loads(line).get("blobs") or [])
-        shard = out / r["file"]
-        if r["lines"] == 0 and not shard.exists():
-            shard.write_bytes(b"")
-        if not shard.exists():
-            missing.append(task)
-            continue
-        if _shard_sha(shard) != r["sha256"]:
-            bad.append(task)
-    for b in sorted(blobs):
-        src_b, dst_b = pool / "blobs" / b[:2] / b, out / "blobs" / b[:2] / b
-        if not dst_b.exists():
-            dst_b.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_b, dst_b)
-    (out / "release.json").write_text(json.dumps(_summary(out), indent=1) + "\n")
-    return {"released": len(rows), "missing": len(missing), "bad_sha": bad, "blobs": len(blobs)}
-
-
-def _summary(stage_dir: Path) -> dict[str, Any]:
-    rows = manifest(stage_dir)
-    rel = [r for r in rows if r["released"]]
-    by = Counter(r["license_class"] for r in rows if r["lines"])
-    return {"name": "agent-traces-v3", "corpus": "trace_db v3 pool", "format": "canonical OTLP/JSON lines, zstd",
-            "tasks": len(rows), "released_tasks": len(rel), "restricted_tasks": len(rows) - len(rel),
-            "released_runs": sum(r["lines"] for r in rel), "all_runs": sum(r["lines"] for r in rows),
-            "released_json_bytes": sum(r["bytes"] for r in rel), "all_json_bytes": sum(r["bytes"] for r in rows),
-            "released_zst_bytes": sum(r["zst_bytes"] for r in rel),
-            "all_zst_bytes": sum(r["zst_bytes"] for r in rows), "shards_by_license_class": dict(by),
-            "expected_sha256": "scripts/reproduce/expected/pool_shards.sha256.jsonl (code repository)"}  # fmt: skip
+def _select(only: list[str] | None = None, released_only: bool = False) -> list[dict[str, Any]]:
+    """The shards of the chosen sources (all by default)."""
+    return [r for r in manifest() if (not only or r["repo"] in only) and (r["released"] or not released_only)]
 
 
 def _shard_sha(p: Path) -> str:
@@ -249,51 +204,27 @@ def stats(pool: Path = POOL) -> dict[str, Any]:
     return {k: (v["runs"], v["json_bytes"]) if isinstance(v, dict) else v for k, v in out.items()}
 
 
-def upload(stage_dir: Path = STAGE, repo_id: str = REPO_ID, private: bool = True, only_meta: bool = False) -> str:
-    from huggingface_hub import HfApi
-
-    api = HfApi()
-    api.create_repo(repo_id, repo_type="dataset", private=private, exist_ok=True)
-    if only_meta:
-        allow = ["README.md", "release.json", "manifest/*"]
-        api.upload_folder(repo_id=repo_id, repo_type="dataset", folder_path=str(stage_dir), allow_patterns=allow,
-                          commit_message="dataset card and manifests")  # fmt: skip
-    else:
-        api.upload_folder(repo_id=repo_id, repo_type="dataset", folder_path=str(stage_dir),
-                          commit_message="released shards, index, coverage and blobs")  # fmt: skip
-    return f"https://huggingface.co/datasets/{repo_id}"
-
-
-# ------------------------------------------------------------------------------------------------ user
-
-
-def download(pool: Path = POOL, repo_id: str = REPO_ID, revision: str | None = None) -> str:
-    """The released shards, index, coverage, blobs and manifests into the pool folder (resumable)."""
-    from huggingface_hub import snapshot_download
-
-    pool.mkdir(parents=True, exist_ok=True)
-    return snapshot_download(repo_id, repo_type="dataset", revision=revision, local_dir=str(pool))
-
-
-def _restricted(pool: Path) -> list[dict[str, Any]]:
-    return [r for r in manifest(pool) if not r["released"]]
-
-
-def fetch(pool: Path = POOL, workers: int = 8) -> dict[str, Any]:
-    """Download every restricted source at its pinned revision: Hugging Face and URL sources with ``trace-bench
-    fetch-all --only``, human-labelled ones into ``data/raw/labelled``. Gated sources need their terms accepted and
-    ``hf auth login`` first. What this downloads stays on your machine."""
+def fetch(only: list[str] | None = None, released_only: bool = False, workers: int = 8) -> dict[str, Any]:
+    """Download the sources at their pinned revisions: Hugging Face and URL sources with ``trace-bench fetch-all
+    --only`` into ``data/raw/hf`` and ``data/raw/url``, human-labelled ones into ``data/raw/labelled``. Gated sources
+    need their terms accepted and ``hf auth login`` first. What this downloads stays on your machine."""
     from trace_db.bench.sources import labelled
     from trace_db.bench.sources.fetch import fetch_repo
 
-    repos = sorted({r["repo"] for r in _restricted(pool) if r["repo"]})
+    repos = sorted({r["repo"] for r in _select(only, released_only) if r["repo"]})
     lab = {s.repo: s for s in labelled.SOURCES}
     plain = [r for r in repos if r not in lab]
     failed = []
     if plain:
         cmd = [sys.executable, "-m", "trace_db.bench.cli", "fetch-all", "--workers", str(workers), "--only", *plain]
-        if subprocess.run(cmd, env={**os.environ, "PYTHONPATH": str(paths.ROOT / "src")}).returncode:
-            failed.append("fetch-all")
+        subprocess.run(cmd, env={**os.environ, "PYTHONPATH": str(paths.ROOT / "src")})
+        # fetch-all keeps going past a failed source; a source is fetched once its folder is marked
+        from trace_db.bench.pool import RAW_HF, RAW_URL
+
+        for r in plain:
+            hf, url = RAW_HF / r.replace("/", "__") / ".fetched.json", RAW_URL / r
+            if not hf.exists() and not (url.is_dir() and any(url.iterdir())):
+                failed.append(r)
     for repo in (r for r in repos if r in lab):
         s = lab[repo]
         dest = paths.SHARED / "raw" / "labelled" / repo.replace("/", "__")
@@ -308,64 +239,56 @@ def fetch(pool: Path = POOL, workers: int = 8) -> dict[str, Any]:
     return {"sources": len(repos), "failed": failed}
 
 
-def convert(pool: Path = POOL, max_gb: float = 16.0, workers: int = 8) -> dict[str, Any]:
-    """Convert the restricted sources into their shards, under the ids the full corpus gave them."""
+def convert(
+    pool: Path = POOL,
+    only: list[str] | None = None,
+    released_only: bool = False,
+    max_gb: float = 16.0,
+    workers: int = 8,
+) -> dict[str, Any]:
+    """Convert the fetched sources into their shards, under the ids the full corpus gave them."""
     from trace_db.bench import pool as poolmod
 
-    ids = {poolmod.task_key(r["task"]): r["task"] for r in _restricted(pool)}
+    ids = {poolmod.task_key(r["task"]): r["task"] for r in _select(only, released_only)}
     return poolmod.build(workers=workers, pool=pool, max_gb=max_gb, ids=ids)
 
 
-def verify(pool: Path = POOL) -> dict[str, Any]:
-    """Every shard of the corpus against the expected SHA-256 (decompressed bytes)."""
-    exp = _expected()
+def verify(pool: Path = POOL, only: list[str] | None = None, released_only: bool = False) -> dict[str, Any]:
+    """The chosen shards (all 1,923 by default) against the expected SHA-256 of their decompressed bytes. A task
+    that gave no runs has an empty shard."""
+    rows = _select(only, released_only)
     ok, missing, bad = 0, [], []
-    for name, e in sorted(exp.items()):
-        p = pool / "shards" / name
+    for r in rows:
+        p = pool / r["file"]
         if not p.exists():
-            missing.append(name)
-            continue
-        if _shard_sha(p) == e["orig_sha256"]:
+            missing.append(r["task"])
+        elif _shard_sha(p) == r["sha256"]:
             ok += 1
         else:
-            bad.append(name)
-    return {"shards": len(exp), "identical": ok, "missing": len(missing), "different": bad[:20],
-            "different_count": len(bad), "complete": ok == len(exp)}  # fmt: skip
+            bad.append(r["task"])
+    return {"shards": len(rows), "identical": ok, "missing": len(missing), "missing_first": missing[:20],
+            "different": bad[:20], "different_count": len(bad), "complete": ok == len(rows)}  # fmt: skip
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("command", choices=["split", "stage", "stats", "upload", "download", "fetch", "convert",
-                                        "verify", "restore"])  # fmt: skip
+    ap.add_argument("command", choices=["split", "stats", "fetch", "convert", "verify", "rebuild"])
     ap.add_argument("--pool", type=Path, default=POOL)
-    ap.add_argument("--repo", default=REPO_ID)
-    ap.add_argument("--revision", help="download: a dataset revision (default: the latest)")
+    ap.add_argument("--only", nargs="+", metavar="REPO", help="these sources only (as in docs/dataset/sources.jsonl)")
+    ap.add_argument("--released", action="store_true", help="only the sources whose license allows redistribution")
     ap.add_argument("--max-gb", type=float, default=16.0)
     ap.add_argument("--workers", type=int, default=8)
-    ap.add_argument("--public", action="store_true", help="upload: create the repository public")
-    ap.add_argument("--meta-only", action="store_true", help="upload: only the card and the manifests")
     a = ap.parse_args()
     if a.command == "split":
         print(json.dumps(split(a.pool)))
-    elif a.command == "stage":
-        print(json.dumps(stage(a.pool)))
     elif a.command == "stats":
         print(json.dumps(stats(a.pool)))
-    elif a.command == "upload":
-        print(upload(repo_id=a.repo, private=not a.public, only_meta=a.meta_only))
-    elif a.command == "download":
-        print(download(a.pool, a.repo, a.revision))
-    elif a.command == "fetch":
-        print(json.dumps(fetch(a.pool, a.workers)))
-    elif a.command == "convert":
-        print(json.dumps(convert(a.pool, a.max_gb, a.workers)))
-    elif a.command == "verify":
-        print(json.dumps(verify(a.pool)))
-    elif a.command == "restore":
-        download(a.pool, a.repo, a.revision)
-        print(json.dumps(fetch(a.pool, a.workers)), flush=True)
-        print(json.dumps(convert(a.pool, a.max_gb, a.workers)), flush=True)
-        v = verify(a.pool)
+    if a.command in ("fetch", "rebuild"):
+        print(json.dumps(fetch(a.only, a.released, a.workers)), flush=True)
+    if a.command in ("convert", "rebuild"):
+        print(json.dumps(convert(a.pool, a.only, a.released, a.max_gb, a.workers)), flush=True)
+    if a.command in ("verify", "rebuild"):
+        v = verify(a.pool, a.only, a.released)
         print(json.dumps(v))
         if not v["complete"]:
             raise SystemExit(1)

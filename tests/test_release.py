@@ -45,3 +45,13 @@ def test_remap_ids_keeps_full_corpus_numbers() -> None:
     out = pool.remap_ids(tasks, ids)
     assert [t["id"] for t in out] == ["00007-aaaaaaaaaaaa", "url-cccccccccccc"]
     assert tasks[0]["id"] == "00000-aaaaaaaaaaaa"  # the input is not changed
+
+
+def test_manifest_matches_expected_checksums() -> None:
+    """docs/dataset/shards.jsonl (in the repository) covers every shard of the corpus, with its expected SHA-256."""
+    rows = release.manifest()
+    exp = release._expected()
+    assert len(rows) == len(exp) == 1923
+    assert all(exp[r["file"].removeprefix("shards/")]["orig_sha256"] == r["sha256"] for r in rows)
+    assert {r["repo"] for r in release._select(["PatronusAI/TRAIL"])} == {"PatronusAI/TRAIL"}
+    assert all(r["released"] for r in release._select(released_only=True))

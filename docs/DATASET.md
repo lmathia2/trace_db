@@ -1,40 +1,44 @@
 # The dataset: agent traces v3
 
 The corpus behind the paper (`docs/reports/final_s3_experiments.html`): 16,644,630 AI-agent runs from
-532 public sources, each converted to one canonical OTLP/JSON trace. The part whose licenses allow
-it is published on Hugging Face as **[lambert-mathias/agent-traces-v3](https://huggingface.co/datasets/lambert-mathias/agent-traces-v3)**
-(16,177,354 runs, 191.9 GB of shards). The rest is fetched from its pinned sources and converted on your
-machine, and the result is checked byte for byte against the corpus the paper used.
+532 public sources, each converted to one canonical OTLP/JSON trace (1.33 TB of JSON, 223.8 GB as zstd shards).
+
+**No trace data is redistributed here.** Every source is downloaded from its own host at the revision pinned in
+`docs/data_sources.json`, converted with this repository's converters, and each of the 1,923 shards is checked
+byte for byte against the corpus the paper used (`scripts/reproduce/expected/pool_shards.sha256.jsonl`). What you
+download stays on your machine and stays under its source's license. See [Rebuild](#rebuild-the-corpus-byte-for-byte).
 
 Numbers on this page come from `docs/dataset_stats.json` (`python -m trace_db.bench.release stats`, over the pool
-index) and the release manifests.
+index) and the manifests in `docs/dataset/`.
 
-**Licenses.** Each source keeps its own license. In the dataset, `manifest/sources.jsonl` lists every source with its URL, pinned
-revision, license and run count, and `manifest/shards.jsonl` maps every shard file to its source and license. The
-release holds only sources whose license allows redistribution: permissive ones, two non-commercial ones (CC-BY-NC,
-CC-BY-NC-SA; use their shards under those terms only) and two copyleft ones. When you use a source, follow its
-license and credit its authors. Sources with no license, a custom license not yet reviewed, or gated access are not
-included; see below.
+**Licenses.** Each source keeps its own license. `docs/dataset/sources.jsonl` lists every source with its URL,
+pinned revision, license, license class and run count; `docs/dataset/shards.jsonl` maps every shard to its source,
+license class and expected SHA-256. Below, *redistributable* means a license that allows redistribution: permissive
+ones, two non-commercial ones (CC-BY-NC, CC-BY-NC-SA: use those runs under those terms only) and two copyleft ones.
+*Restricted* means no license stated (not a permission to share), a custom license not yet reviewed, or gated
+access (PatronusAI/TRAIL, microsoft/AgentRx: accept their terms first; TRAIL's terms forbid resharing it outside a
+gated or private repository). `release --released` limits every step to the redistributable sources. When you use
+a source, follow its license and credit its authors.
 
 ## Size
 
-|  | Released (on Hugging Face) | Restricted (you fetch) | Full corpus |
+|  | Redistributable licenses | Restricted | Full corpus |
 |---|---|---|---|
 | Runs (traces) | 16,177,354 | 467,276 | 16,644,630 |
 | Sources with runs | 161 | 371 | 532 |
 | Spans | 751,780,661 | 19,009,112 | 770,789,773 |
 | Model calls | 221,765,045 | 5,259,056 | 227,024,101 |
 | Canonical JSON | 1.16 TB | 173.8 GB | 1.33 TB |
-| Shards (zstd), on disk | 191.9 GB | 31.9 GB | 223.8 GB |
+| Shards (zstd) | 191.9 GB | 31.9 GB | 223.8 GB |
 | Shard files | 1,020 | 903 | 1,923 |
 
 ## Licenses
 
-| License class | In the release? | Sources | Runs | Share of runs | JSON | Share of bytes |
+| License class | Group | Sources | Runs | Share of runs | JSON | Share of bytes |
 |---|---|---|---|---|---|---|
-| permissive | released | 157 | 16,167,050 | 97.1% | 1.16 TB | 86.7% |
-| non-commercial | released | 2 | 5,425 | 0.0% | 3.5 GB | 0.3% |
-| copyleft | released | 2 | 4,879 | 0.0% | 0.3 GB | 0.0% |
+| permissive | redistributable | 157 | 16,167,050 | 97.1% | 1.16 TB | 86.7% |
+| non-commercial | redistributable | 2 | 5,425 | 0.0% | 3.5 GB | 0.3% |
+| copyleft | redistributable | 2 | 4,879 | 0.0% | 0.3 GB | 0.0% |
 | no license | restricted | 351 | 289,772 | 1.7% | 153.1 GB | 11.5% |
 | other | restricted | 18 | 177,327 | 1.1% | 20.5 GB | 1.5% |
 | gated | restricted | 2 | 177 | 0.0% | 0.2 GB | 0.0% |
@@ -47,11 +51,12 @@ spans, model calls, day, bytes, SHA-256, offset and length in the shard) gives r
 records every source file the shard was made from and what became of it. `blobs/` holds binary payloads that traces
 reference as `{"$blob": sha256}`. Every trace was checked to convert back to its source unit exactly.
 
-Read a shard with any zstd tool (`zstd -dc shards/00000-6fcced86a064.jsonl.zst | head -1`), or with DuckDB:
+Read a shard with any zstd tool (`zstd -dc data/corpus/v3-pool/shards/00000-6fcced86a064.jsonl.zst | head -1`),
+or the index with DuckDB:
 
 ```sql
 SELECT repo, format, harness, count(*) runs, sum(n_spans) spans
-FROM read_json('hf://datasets/lambert-mathias/agent-traces-v3/index/*.jsonl') GROUP BY ALL ORDER BY runs DESC;
+FROM read_json('data/corpus/v3-pool/index/*.jsonl') GROUP BY ALL ORDER BY runs DESC;
 ```
 
 ## Distribution and diversity
@@ -59,7 +64,7 @@ FROM read_json('hf://datasets/lambert-mathias/agent-traces-v3/index/*.jsonl') GR
 The corpus is large but not diverse: one source, SWE-ZERO-12M, holds most runs. Weight or sample by source if you
 need a balanced set.
 
-|  | Full corpus | Released |
+|  | Full corpus | Redistributable |
 |---|---|---|
 | Largest source, share of runs | 73.8% | 76.0% |
 | Ten largest sources, share of runs | 97.3% | 99.1% |
@@ -69,7 +74,7 @@ need a balanced set.
 
 Largest sources (full corpus):
 
-| # | Source | Runs | Share of runs | JSON | Released |
+| # | Source | Runs | Share of runs | JSON | Redistributable |
 |---|---|---|---|---|---|
 | 1 | [AlienKevin/SWE-ZERO-12M-trajectories](https://huggingface.co/datasets/AlienKevin/SWE-ZERO-12M-trajectories) | 12,290,800 | 73.8% | 815.4 GB | yes |
 | 2 | [aisa-group/ResearchArena-Trajectories](https://huggingface.co/datasets/aisa-group/ResearchArena-Trajectories) | 2,052,722 | 12.3% | 7.7 GB | yes |
@@ -123,48 +128,57 @@ The restricted part is smaller but more varied: 371 sources, real coding-agent s
 Codex) and the HAL evaluation traces, with longer runs.
 
 
-## Rebuild the full corpus for the experiments
+## Rebuild the corpus byte for byte
 
 ```bash
 git clone https://github.com/lmathia2/trace_db && cd trace_db
 git checkout dataset-v3                      # the code that built the corpus and the paper
-uv sync --extra all
-.venv/bin/hf auth login                      # accept the terms of the gated sources first (PatronusAI/TRAIL, microsoft/AgentRx)
-PYTHONPATH=src .venv/bin/python -m trace_db.bench.release restore
+uv sync --extra all                          # the `hal` extra decrypts the HAL archives
+.venv/bin/hf auth login                      # accept the terms of PatronusAI/TRAIL and microsoft/AgentRx first
+PYTHONPATH=src .venv/bin/python -m trace_db.bench.release rebuild
 ```
 
-`restore` runs four steps, each resumable on its own:
+`rebuild` runs three steps; each resumes where it stopped and can be run on its own:
 
-1. `download`: the released shards, index, coverage and blobs from this dataset into `data/corpus/v3-pool` (191.9 GB of shards).
-2. `fetch`: the restricted sources at their pinned revisions into `data/raw` (the original files, about the size of their sources; see `manifest/sources.jsonl`).
-3. `convert`: those sources into their shards with the repository's converters, under the shard names the full corpus gave them.
-4. `verify`: all 1,923 shards against the SHA-256 of the corpus behind the paper (`scripts/reproduce/expected/pool_shards.sha256.jsonl`). It ends with `"complete": true` when the corpus is identical byte for byte.
+1. `fetch`: every source at its pinned revision into `data/raw` (551 Hugging Face datasets, one URL release).
+   Every file is checked against the pinned commit's tree (the URL release against its SHA-256), and a source's
+   folder is marked fetched only then. Failed sources are listed; run it again to retry them.
+2. `convert`: every fetched source into its shards in `data/corpus/v3-pool`, under all processes together at most
+   `--max-gb` of memory (default 16). Every converted trace is checked to rebuild its source unit exactly. A shard's
+   name depends only on its source and files, so a source converts to the same shard whatever else is present.
+3. `verify`: all 1,923 shards against the expected SHA-256 of their decompressed bytes. It ends with
+   `"complete": true` when the corpus is the paper's, byte for byte.
+
+`--only REPO ...` limits the three steps to some sources (names as in `docs/dataset/sources.jsonl`), and
+`--released` to the redistributable ones (16,177,354 runs, 191.9 GB of shards).
 
 What it needs:
 
 | | |
 |---|---|
-| Disk | 191.9 GB downloaded shards, about 10 GB of index, coverage and blobs, the restricted sources' original files in `data/raw` (they can go once `verify` passes), and 31.9 GB of converted restricted shards: plan for about 450 GB |
-| Memory | conversion runs under `trace_db.bench.guarded`, all processes together under `--max-gb` (default 16 GB) |
-| Network | the download, and the restricted sources from Hugging Face (and one URL source) |
-| Access | a Hugging Face token; accept the terms of PatronusAI/TRAIL and microsoft/AgentRx first |
+| Disk | the sources' files in `data/raw`: 362 GB of files are read, and some repositories hold more (delete `data/raw` once `verify` passes); 223.8 GB of shards and 11 GB of index, coverage and blobs; plan for 700 GB |
+| Memory | `--max-gb` (default 16 GB) for all conversion processes together |
+| Network | 552 downloads from Hugging Face and GitHub |
+| Access | a Hugging Face token (read); the terms of the two gated sources accepted |
 
-After `verify` reports `"complete": true`, `data/corpus/v3-pool` is the pool of `REPRODUCE.md` section 4.3, and
-everything after it (span table, queries and their answers, both stores, the simulated S3, the suites) follows
-`REPRODUCE.md` from section 4.4. If a restricted source has gone upstream, `verify` lists its shards: the corpus is
-then not the paper's, and the frozen queries and their answers no longer apply as they are.
+What we checked: before this release, five redistributable sources (git and Hub downloads; 12 shards) and two
+labelled ones (TRAIL, Who&When) were downloaded afresh and converted on their own into an empty pool. All 14 shards
+matched the paper's byte for byte. (SWE-ZERO-12M: see below.) The full corpus was built in steps as sources were
+added; a single `rebuild` over all sources has not been run end to end.
 
-Without the restricted part, the released shards alone are a corpus of their own (16,177,354 runs). The
-frozen queries were drawn from the full corpus, so to benchmark on the released part, generate queries for it
-(`trace-bench workload-pool`, `REPRODUCE.md` 4.5) and compare designs on that set, not with the paper's numbers.
+If a source has changed or gone upstream, `verify` lists its shards (`different`, `missing_first`): the corpus is
+then not the paper's, and the frozen queries and their answers no longer apply as they are. The rest of the
+experiments (span table, queries and their answers, both stores, the simulated S3, the suites) follow
+`REPRODUCE.md` from section 4.4.
 
-## How the release was made
+With `--released`, the redistributable part is a corpus of its own. The frozen queries were drawn from the full
+corpus, so to benchmark on it, generate queries for it (`trace-bench workload-pool`, `REPRODUCE.md` 4.5) and compare
+designs on that set, not with the paper's numbers.
 
-1. `release split`: every task (shard) of the pool gets its source and the license class of that source
-   (`trace_db.bench.release.license_class`); a source is released if its license allows redistribution.
-2. The released shards were rebuilt from the unnested store (`rebuild_corpus export`), which is the source copy of the
-   corpus since its shards were deleted; each one matches the original's SHA-256 and compressed size.
-3. `release stage`: their index, coverage and blobs are added, and every shard is checked again.
-4. `release stats` and the dataset card; `release upload`.
+## How the manifests were made
+
+1. `release split`: every shard of the pool gets its source and the license class of that source
+   (`trace_db.bench.release.license_class`) → `docs/dataset/shards.jsonl`, `docs/dataset/sources.jsonl`.
+2. `release stats`: size, distribution and diversity → `docs/dataset_stats.json` and the tables above.
 
 The code of the release is tagged `dataset-v3` in this repository.

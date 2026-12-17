@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,19 @@ def tree(repo: str, revision: str) -> dict[str, Any]:
     return {f.path: f for f in items if isinstance(f, RepoFile)}
 
 
+def _rmtree(p: Path, tries: int = 5) -> None:
+    """``shutil.rmtree`` that retries: after a failed ``git lfs pull`` its transfers can still be writing into
+    ``.git/lfs`` for a moment ("Directory not empty")."""
+    for i in range(tries):
+        try:
+            shutil.rmtree(p)
+            return
+        except OSError:
+            if i == tries - 1:
+                raise
+            time.sleep(2 * (i + 1))
+
+
 def fetch_git(repo: str, revision: str, dest: Path, files: dict[str, Any], workers: int) -> None:
     from huggingface_hub import get_token
 
@@ -74,7 +88,7 @@ def fetch_git(repo: str, revision: str, dest: Path, files: dict[str, Any], worke
             _git(["-c", f"lfs.concurrenttransfers={LFS_TRANSFERS}", "lfs", "pull"], tmp, token)
         except RuntimeError as e:  # leftover pointers are refetched one by one in fetch_repo
             print("warn", repo, str(e)[:300], flush=True)
-    shutil.rmtree(tmp / ".git")
+    _rmtree(tmp / ".git")
     dest.mkdir(parents=True, exist_ok=True)
     for p in sorted(tmp.rglob("*")):
         if p.is_file():

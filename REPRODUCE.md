@@ -30,19 +30,16 @@ Their licenses are mixed: 351 of the 532 state no license, which is not permissi
 gated or private Hugging Face repository. microsoft/AgentRx is also gated behind a form. `docs/DATA_SOURCES.md`
 lists every source with its license and run count, and `docs/data_sources.json` holds the exact revision of each.
 
-The sources whose licenses allow it (161 sources, 16,177,354 of the 16,644,630 runs, 1,020 of the 1,923 pool shards)
-are published as the pool's own shards on Hugging Face,
-[lambert-mathias/agent-traces-v3](https://huggingface.co/datasets/lambert-mathias/agent-traces-v3). The fast way to
-the pool of section 4.3 is therefore:
+No trace data is shared. The one command that rebuilds the pool of section 4.3 from the sources is:
 
 ```bash
-PYTHONPATH=src $PY -m trace_db.bench.release restore    # download + fetch restricted + convert + verify
+PYTHONPATH=src $PY -m trace_db.bench.release rebuild    # fetch + convert + verify
 ```
 
-It replaces sections 4.2 and 4.3: it downloads the released shards (192 GB), fetches only the restricted sources
-(no license, a license not reviewed, or gated) at their pinned revisions, converts them under the shard names the
-full corpus gave them, and checks all 1,923 shards against `scripts/reproduce/expected/pool_shards.sha256.jsonl`.
-Continue with section 4.4. `docs/DATASET.md` describes the dataset: size, licenses, distribution and diversity.
+It replaces sections 4.2 and 4.3: it fetches every source at its pinned revision, converts each one under the shard
+names the full corpus gave it, and checks all 1,923 shards against `scripts/reproduce/expected/pool_shards.sha256.jsonl`.
+Continue with section 4.4. `docs/DATASET.md` describes the dataset (size, licenses, distribution, diversity) and
+what the rebuild needs.
 
 What is shared: the code (every experiment's code is a git tag named after the experiment, for example `X0043`),
 the expected checksums and counts in `scripts/reproduce/expected/`, and our results in `results/experiments/`. Each
@@ -131,7 +128,7 @@ recorded: SeaweedFS archive sha256 `3bc4295f8944a283b419207a3950f0581d89e4b259b9
 
 ### 4.2 Download the pinned sources (needs network)
 
-Skip 4.2 and 4.3 if you used `release restore` (section 1). They build the pool from all sources.
+Skip 4.2 and 4.3 if you used `release rebuild` (section 1): they are the same steps, by hand.
 
 ```bash
 .venv/bin/hf auth login                                     # a token that may read the gated sources
