@@ -79,186 +79,102 @@ pre{font-size:13px;overflow-x:auto;background:light-dark(#f4f4f4,#262626);paddin
 <li><i>SQL over tables</i> (Q3, Q6, Q8 by id, Q9, Q10, Q12, Q13, Q15, Q17; 92 queries). DuckDB answers from the run, tool, error and call-id tables, or prunes shards with the skip zones and scans only the steps of those left. No text is read.</li>
 <li><i>Text search</i> (Q4, Q8 by string, Q16, and text conditions in Q10 and Q13; 15 queries). DuckDB finds the phrase's words in the vocabulary and PyArrow intersects their postings into candidate strings; the fetcher streams the candidates' row groups in 8 MB ranges under a 128 MB budget while 16 threads decode them and check each exactly with Arrow's substring or pattern kernels; the matches are mapped to their records and joined to the steps.</li>
 </ul>
-<figure id="arch" style="width:min(1000px,96vw);position:relative;left:50%;transform:translateX(-50%)">
-<svg viewBox="0 0 990 856" role="img" aria-label="The final architecture: one long-running query service in which DuckDB runs SQL and reads steps and small tables, and PyArrow decodes and checks texts that the library's own fetcher reads with parallel range requests; three query paths (run reads, SQL over tables, text search); what is held in memory; the store on S3; and the offline build. Letters A to G mark the seven design changes of Table 2." style="width:100%;height:auto;font-family:var(--sans)">
-<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
-<text x="10" y="24" font-size="13" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">587 queries, three paths</tspan></text>
-<text x="10" y="40" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">path set by each query's class label</text>
-<text x="228" y="24" font-size="13" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Query service: one long-running Python process</tspan></text>
-<text x="228" y="40" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">a trace library plans each query; the engines pass Arrow tables in memory</text>
-<text x="718" y="24" font-size="13" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">S3 bucket (simulated)</tspan></text>
-<text x="718" y="40" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">30 ms to first byte · 90 MB/s per connection</text>
-<rect x="220" y="52" width="400" height="666" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
-<rect x="710" y="52" width="270" height="666" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
-<text x="232" y="70" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--keep)">DuckDB</tspan> SQL; reads steps and small tables with its own S3 client</text>
-<text x="232" y="85" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--ink)">fetcher</tspan> the library's signed range requests, up to 96 in flight</text>
-<text x="232" y="100" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--alt)">PyArrow</tspan> decodes what the fetcher brings and checks text; no I/O</text>
-<rect x="10" y="132" width="185" height="166" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
-<text x="19" y="150" font-size="12.5" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Run reads, 480</tspan></text>
-<text x="19" y="167" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q1 open a run</text>
-<text x="19" y="182" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q2 one call's input</text>
-<text x="19" y="197" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q5 retries · Q7 rebuild</text>
-<text x="19" y="212" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q11 steps around a step</text>
-<text x="19" y="227" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q14 follow a tool result</text>
-<text x="232" y="126" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Run read</tspan>: one wave of requests</text>
-<rect x="232" y="132" width="376" height="50" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="240" y="147" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">1  Locate</tspan></text>
-<text x="240" y="163.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--keep)">DuckDB</tspan> locator table: shard, run, and the row groups of</text>
-<text x="240" y="177.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">its records and strings; no request</text>
-<rect x="571" y="136" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="578.5" y="147.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">B</text>
-<rect x="588" y="136" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="595.5" y="147.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">G</text>
-<rect x="232" y="190" width="376" height="50" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="240" y="205" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">2  Fetch, all at once</tspan></text>
-<text x="240" y="221.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--keep)">DuckDB</tspan> steps, only the columns the query names; <tspan font-weight="700" style="fill:var(--ink)">fetcher</tspan></text>
-<text x="240" y="235.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">the run's records and strings row groups, in parallel</text>
-<rect x="571" y="194" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="578.5" y="205.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">E</text>
-<rect x="588" y="194" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="595.5" y="205.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">F</text>
-<rect x="232" y="248" width="376" height="50" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="240" y="263" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">3  Answer</tspan></text>
-<text x="240" y="279.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--alt)">PyArrow</tspan> rebuilds each JSON text from shape and strings;</text>
-<text x="240" y="293.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--keep)">DuckDB</tspan> runs the class's SQL over the run</text>
-<rect x="588" y="252" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="595.5" y="263.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">A</text>
-<polyline points="195,215 230,215" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<rect x="10" y="334" width="185" height="96" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
-<text x="19" y="352" font-size="12.5" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">SQL over tables, 92</tspan></text>
-<text x="19" y="369" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q3 Q9 filters, ranges</text>
-<text x="19" y="384" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q6 counts · Q17 trends</text>
-<text x="19" y="399" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q8 by id · Q15 a task's runs</text>
-<text x="19" y="414" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q10 order · Q12 links · Q13</text>
-<text x="232" y="328" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">SQL</tspan>: no text read</text>
-<rect x="232" y="334" width="376" height="66" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="240" y="349" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">1  Query the small tables</tspan></text>
-<text x="240" y="365.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--keep)">DuckDB</tspan> answers from the run, tool, error and call-id tables,</text>
-<text x="240" y="379.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">or prunes shards with the skip zones and scans only the</text>
-<text x="240" y="394.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">steps of those left</text>
-<rect x="588" y="338" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="595.5" y="349.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">C</text>
-<polyline points="195,364 230,364" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<rect x="10" y="466" width="185" height="166" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
-<text x="19" y="484" font-size="12.5" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Text search, 15</tspan></text>
-<text x="19" y="501" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q4 phrase · Q16 pattern</text>
-<text x="19" y="516" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Q8 exact string</text>
-<text x="19" y="531" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">text conditions of Q10, Q13</text>
-<text x="19" y="546" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">over all 1.33 TB of text</text>
-<text x="232" y="460" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Text search</tspan>: index, then candidates</text>
-<rect x="232" y="466" width="376" height="50" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="240" y="481" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">1  Candidates</tspan></text>
-<text x="240" y="497.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--keep)">DuckDB</tspan> finds the words in the vocabulary; <tspan font-weight="700" style="fill:var(--alt)">PyArrow</tspan></text>
-<text x="240" y="511.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">intersects their postings into candidate strings</text>
-<rect x="588" y="470" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="595.5" y="481.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">A</text>
-<rect x="232" y="524" width="376" height="50" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="240" y="539" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">2  Fetch and check, overlapped</tspan></text>
-<text x="240" y="555.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--ink)">fetcher</tspan> 8 MB ranges under a 128 MB budget; <tspan font-weight="700" style="fill:var(--alt)">PyArrow</tspan></text>
-<text x="240" y="569.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">decodes and checks each candidate exactly, 16 threads</text>
-<rect x="588" y="528" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="595.5" y="539.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">D</text>
-<rect x="232" y="582" width="376" height="50" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="240" y="597" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">3  Answer</tspan></text>
-<text x="240" y="613.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--alt)">PyArrow</tspan> maps matching strings to their records;</text>
-<text x="240" y="627.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--keep)">DuckDB</tspan> joins them to the steps</text>
-<rect x="588" y="586" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="595.5" y="597.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">A</text>
-<polyline points="195,549 230,549" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<text x="232" y="654" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Held in memory, loaded at start (2 s)</tspan></text>
-<rect x="232" y="660" width="184" height="60" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="240" y="675" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Run locator</tspan> (DuckDB table)</text>
-<text x="240" y="691" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">16.6 M runs with their hints</text>
-<text x="240" y="706" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">· skip zones of every shard</text>
-<rect x="379" y="704" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="386.5" y="715.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">B</text>
-<rect x="396" y="704" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="403.5" y="715.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">G</text>
-<rect x="424" y="660" width="184" height="60" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="432" y="675" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Footers</tspan>, none read again</text>
-<text x="432" y="691" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">1,242 steps files: DuckDB cache</text>
-<text x="432" y="706" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">text files: one sidecar file</text>
-<rect x="571" y="704" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="578.5" y="715.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">D</text>
-<rect x="588" y="704" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="595.5" y="715.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">F</text>
-<rect x="722" y="132" width="246" height="40" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
-<text x="731" y="148" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">steps, per shard × 1,242</tspan></text>
-<text x="731" y="164.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">one row per step, typed columns</text>
-<rect x="722" y="182" width="246" height="60" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="731" y="198" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">records and strings, per shard</tspan></text>
-<text x="731" y="214.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">records: the shape of each JSON text</text>
-<text x="731" y="228.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">strings: each distinct string once</text>
-<rect x="948" y="186" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="955.5" y="197.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">A</text>
-<rect x="722" y="334" width="246" height="92" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="731" y="350" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Small tables</tspan></text>
-<text x="731" y="366.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">run locator with run hints</text>
-<text x="731" y="380.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">tool and error tables · call ids</text>
-<text x="731" y="395.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">skip zones per shard</text>
-<text x="731" y="409.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">run table</text>
-<rect x="931" y="338" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="938.5" y="349.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">B</text>
-<rect x="948" y="338" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="955.5" y="349.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">C</text>
-<rect x="722" y="466" width="246" height="60" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="731" y="482" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Word index, merged</tspan></text>
-<text x="731" y="498.0" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">vocabulary · postings · long-word</text>
-<text x="731" y="512.5" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="">tables · one footer file for all</text>
-<rect x="931" y="470" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="938.5" y="481.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">A</text>
-<rect x="948" y="470" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="955.5" y="481.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">D</text>
-<polyline points="608,206 640,206 640,154 720,154" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<polyline points="608,220 720,220" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<polyline points="608,356 720,356" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<polyline points="608,380 652,380 652,164 720,164" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<text x="612" y="396" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">pruned</text>
-<text x="612" y="409" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">scans</text>
-<polyline points="608,488 720,488" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<polyline points="608,549 700,549 700,232 720,232" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<polyline points="608,607 686,607 686,204 720,204" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<polyline points="608,690 708,690" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)" stroke-dasharray="5 4"/>
-<text x="628" y="678" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">at start:</text>
-<text x="628" y="710" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">~3,700 req.</text>
-<text x="734" y="560" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Store</tspan></text>
-<text x="734" y="576" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">137.8 GB, of which 51.6 GB index</text>
-<text x="734" y="591" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">(baseline 182.4 GB, 60.6 GB index)</text>
-<text x="734" y="616" font-size="12" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">One pass of the 587 queries</tspan></text>
-<text x="734" y="632" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">153,191 requests, 127 GB read</text>
-<text x="734" y="647" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">(baseline 535,463 requests, 212 GB)</text>
-<text x="734" y="670" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Median query 0.096 s (baseline 0.280 s)</text>
-<text x="734" y="685" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">Queries over 5 s: 12 (baseline 18)</text>
-<text x="10" y="760" font-size="13" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Build: offline, once</tspan></text>
-<rect x="10" y="770" width="170" height="72" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
-<text x="19" y="788" font-size="12.5" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">OTLP traces</tspan></text>
-<text x="19" y="805" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">1.33 TB, 16.6 M runs</text>
-<polyline points="180,806 203,806" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<rect x="205" y="770" width="170" height="72" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
-<text x="214" y="788" font-size="12.5" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Sort and cut</tspan></text>
-<text x="214" y="805" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">by task; 1,242 shards</text>
-<polyline points="375,806 398,806" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<rect x="400" y="770" width="170" height="72" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="409" y="788" font-size="12.5" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Split JSON texts</tspan></text>
-<text x="409" y="805" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">into shape + strings;</text>
-<text x="409" y="820" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">each string once</text>
-<rect x="550" y="822" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="557.5" y="833.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">A</text>
-<polyline points="570,806 593,806" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<rect x="595" y="770" width="170" height="72" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.6"/>
-<text x="604" y="788" font-size="12.5" font-weight="400" text-anchor="start" fill="currentColor" style=""><tspan font-weight="600">Write Parquet</tspan></text>
-<text x="604" y="805" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">steps, records, strings,</text>
-<text x="604" y="820" font-size="11.5" font-weight="400" text-anchor="start" fill="currentColor" style="">index, small tables</text>
-<rect x="711" y="822" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="718.5" y="833.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">B</text>
-<rect x="728" y="822" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="735.5" y="833.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">C</text>
-<rect x="745" y="822" width="15" height="15" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
-<text x="752.5" y="833.5" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">D</text>
-<polyline points="765,806 845,806 845,720" fill="none" stroke="currentColor" style="stroke:currentColor;color:currentColor" stroke-width="1.3" marker-end="url(#ah)"/>
-<text x="852" y="784" font-size="11" font-weight="400" text-anchor="start" fill="currentColor" style="fill:var(--mute)">upload</text>
+<figure id="arch">
+<svg viewBox="0 0 900 262" role="img" aria-label="The final design: three query paths (run reads, SQL over small tables, text search), the engine that does each step (DuckDB, the library fetcher, PyArrow), the S3 files each path reads, and what is held in memory. Letters A to G mark the design changes of Table 2." style="width:100%;height:auto;font-family:var(--sans)">
+<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+<text x="0" y="14" font-size="13" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700">Path</tspan>, by class</text>
+<text x="132" y="14" font-size="13" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700">Query service</tspan>: one process; engines pass Arrow tables</text>
+<text x="728" y="14" font-size="13" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700">S3</tspan> (simulated)</text>
+<rect x="0" y="26" width="120" height="48" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="8" y="45" font-size="13.5" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700">Run reads</tspan></text>
+<text x="8" y="63" font-size="12.5" text-anchor="start" fill="currentColor" style="fill:var(--mute)">480 queries</text>
+<line x1="120" y1="50.0" x2="131" y2="50.0" stroke="currentColor" stroke-width="1.2" marker-end="url(#ah)"/>
+<rect x="132" y="26" width="184" height="48" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.5"/>
+<text x="139" y="43" font-size="13" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700">1 Locate</tspan></text>
+<text x="139" y="61" font-size="12.5" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--keep)">DuckDB</tspan> locator, in memory</text>
+<rect x="280" y="30" width="14" height="14" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="287" y="41" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">B</text>
+<rect x="296" y="30" width="14" height="14" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="303" y="41" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">G</text>
+<line x1="316" y1="50.0" x2="329" y2="50.0" stroke="currentColor" stroke-width="1.2" marker-end="url(#ah)"/>
+<rect x="330" y="26" width="184" height="48" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.5"/>
+<text x="337" y="43" font-size="13" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700">2 Fetch, one wave</tspan></text>
+<text x="337" y="61" font-size="12.5" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--keep)">DuckDB</tspan> steps, <tspan font-weight="700" style="fill:var(--ink)">fetcher</tspan> texts</text>
+<rect x="462" y="30" width="14" height="14" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="469" y="41" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">B</text>
+<rect x="478" y="30" width="14" height="14" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="485" y="41" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">E</text>
+<rect x="494" y="30" width="14" height="14" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="501" y="41" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">F</text>
+<line x1="514" y1="50.0" x2="527" y2="50.0" stroke="currentColor" stroke-width="1.2" marker-end="url(#ah)"/>
+<rect x="528" y="26" width="184" height="48" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.5"/>
+<text x="535" y="43" font-size="13" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700">3 Answer</tspan></text>
+<text x="535" y="61" font-size="12.5" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--alt)">PyArrow</tspan> + <tspan font-weight="700" style="fill:var(--keep)">DuckDB</tspan> SQL</text>
+<rect x="692" y="30" width="14" height="14" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="699" y="41" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">A</text>
+<line x1="712" y1="50.0" x2="727" y2="50.0" stroke="currentColor" stroke-width="1.2" marker-end="url(#ah)"/>
+<rect x="728" y="26" width="172" height="48" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.5"/>
+<text x="735" y="45" font-size="13" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700">per-shard files</tspan></text>
+<text x="735" y="63" font-size="12.5" text-anchor="start" fill="currentColor" style="">steps · records · strings</text>
+<rect x="880" y="30" width="14" height="14" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="887" y="41" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">A</text>
+<rect x="0" y="90" width="120" height="48" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="8" y="109" font-size="13.5" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700">SQL over tables</tspan></text>
+<text x="8" y="127" font-size="12.5" text-anchor="start" fill="currentColor" style="fill:var(--mute)">92 queries</text>
+<line x1="120" y1="114.0" x2="131" y2="114.0" stroke="currentColor" stroke-width="1.2" marker-end="url(#ah)"/>
+<rect x="132" y="90" width="580" height="48" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.5"/>
+<text x="139" y="107" font-size="13" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700">Query small tables</tspan></text>
+<text x="139" y="125" font-size="12.5" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--keep)">DuckDB</tspan> run, tool, error and call-id tables; skip zones prune shards, no text read</text>
+<rect x="692" y="94" width="14" height="14" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="699" y="105" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">C</text>
+<line x1="712" y1="114.0" x2="727" y2="114.0" stroke="currentColor" stroke-width="1.2" marker-end="url(#ah)"/>
+<rect x="728" y="90" width="172" height="48" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.5"/>
+<text x="735" y="109" font-size="13" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700">small tables</tspan></text>
+<text x="735" y="127" font-size="12.5" text-anchor="start" fill="currentColor" style="">locator + hints, tool, errors</text>
+<rect x="864" y="94" width="14" height="14" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="871" y="105" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">B</text>
+<rect x="880" y="94" width="14" height="14" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="887" y="105" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">C</text>
+<rect x="0" y="154" width="120" height="48" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="8" y="173" font-size="13.5" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700">Text search</tspan></text>
+<text x="8" y="191" font-size="12.5" text-anchor="start" fill="currentColor" style="fill:var(--mute)">15 queries</text>
+<line x1="120" y1="178.0" x2="131" y2="178.0" stroke="currentColor" stroke-width="1.2" marker-end="url(#ah)"/>
+<rect x="132" y="154" width="184" height="48" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.5"/>
+<text x="139" y="171" font-size="13" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700">1 Candidates</tspan></text>
+<text x="139" y="189" font-size="12.5" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--keep)">DuckDB</tspan> + <tspan font-weight="700" style="fill:var(--alt)">PyArrow</tspan>, index</text>
+<rect x="296" y="158" width="14" height="14" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="303" y="169" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">A</text>
+<line x1="316" y1="178.0" x2="329" y2="178.0" stroke="currentColor" stroke-width="1.2" marker-end="url(#ah)"/>
+<rect x="330" y="154" width="184" height="48" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.5"/>
+<text x="337" y="171" font-size="13" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700">2 Fetch and check</tspan></text>
+<text x="337" y="189" font-size="12.5" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--ink)">fetcher</tspan> + <tspan font-weight="700" style="fill:var(--alt)">PyArrow</tspan>, exact</text>
+<rect x="494" y="158" width="14" height="14" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="501" y="169" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">D</text>
+<line x1="514" y1="178.0" x2="527" y2="178.0" stroke="currentColor" stroke-width="1.2" marker-end="url(#ah)"/>
+<rect x="528" y="154" width="184" height="48" rx="4" style="stroke:var(--grey);fill:none" stroke-width="1"/>
+<text x="535" y="171" font-size="13" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700">3 Answer</tspan></text>
+<text x="535" y="189" font-size="12.5" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700" style="fill:var(--alt)">PyArrow</tspan> + <tspan font-weight="700" style="fill:var(--keep)">DuckDB</tspan> join</text>
+<line x1="712" y1="178.0" x2="727" y2="178.0" stroke="currentColor" stroke-width="1.2" marker-end="url(#ah)"/>
+<rect x="728" y="154" width="172" height="48" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.5"/>
+<text x="735" y="173" font-size="13" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700">word index · strings</tspan></text>
+<text x="735" y="191" font-size="12.5" text-anchor="start" fill="currentColor" style="">one merged index</text>
+<rect x="864" y="158" width="14" height="14" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="871" y="169" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">A</text>
+<rect x="880" y="158" width="14" height="14" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="887" y="169" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">D</text>
+<rect x="132" y="216" width="580" height="40" rx="4" style="stroke:var(--hi);fill:var(--hibg)" stroke-width="1.5"/>
+<text x="139" y="233" font-size="13" text-anchor="start" fill="currentColor" style=""><tspan font-weight="700">Held in memory from start</tspan> (2 s): run locator and hints · skip zones · all footers</text>
+<text x="139" y="249" font-size="12.5" text-anchor="start" fill="currentColor" style="fill:var(--mute)">No query reads a footer or looks up a run on S3</text>
+<rect x="660" y="220" width="14" height="14" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="667" y="231" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">B</text>
+<rect x="676" y="220" width="14" height="14" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="683" y="231" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">F</text>
+<rect x="692" y="220" width="14" height="14" rx="3" style="stroke:var(--hi);fill:var(--bg)"/>
+<text x="699" y="231" font-size="10.5" font-weight="700" text-anchor="middle" style="fill:var(--hi)">G</text>
+<text x="735" y="233" font-size="13" text-anchor="start" fill="currentColor" style="">137.8 GB store</text>
+<text x="735" y="249" font-size="12.5" text-anchor="start" fill="currentColor" style="fill:var(--mute)">baseline 182.4 GB</text>
 </svg>
-<figcaption>Figure 1: The final architecture. Left, the 587 queries by path; each query arrives with its class, which sets the path. Middle, the query service: numbered steps of each path, with the engine that does each (DuckDB, the library's fetcher, PyArrow), and what is held in memory. Right, the store on S3; bottom, the offline build. Arrows to S3 are requests; a run read waits for one wave, where the baseline needed four steps in series (Figure 4). Shaded boxes and letters mark the design changes A to G of Table 2. Store and request totals are those of the scorecard (Table 1).</figcaption>
+<figcaption>Figure 1: The final design. Each query arrives with its class, which sets one of three paths (left). Each step names the engine that does it: DuckDB runs SQL and reads steps and small tables, the library's fetcher reads text row groups with range requests, and PyArrow decodes and checks text. Right, the files on S3 each path reads. Shaded boxes and letters mark the design changes A to G of Table 2; Section 3.1 describes each path and Appendix B.1 (Figure 4) the baseline.</figcaption>
 </figure>
 <p>Table 1 puts the final design next to the baseline on every scorecard measure. It answers all 587 queries correctly in 0.30 of the baseline's time per query, with a median of 0.096 s instead of 0.280 s, 12 queries over 5 s instead of 18, 71% fewer requests, 40% fewer bytes read and a 24% smaller store; no query class became slower (Table 14).</p>
 <div class="scroll"><table class="sum">
