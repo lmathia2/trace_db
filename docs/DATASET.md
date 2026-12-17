@@ -161,10 +161,12 @@ What it needs:
 | Network | 552 downloads from Hugging Face and GitHub |
 | Access | a Hugging Face token (read); the terms of the two gated sources accepted |
 
-What we checked: before this release, five redistributable sources (git and Hub downloads; 12 shards) and two
-labelled ones (TRAIL, Who&When) were downloaded afresh and converted on their own into an empty pool. All 14 shards
-matched the paper's byte for byte. (SWE-ZERO-12M: see below.) The full corpus was built in steps as sources were
-added; a single `rebuild` over all sources has not been run end to end.
+What we checked: before this release, ten sources were downloaded afresh and converted on their own into an empty
+pool, and all 38 shards they gave matched the paper's byte for byte. The ten: SWE-ZERO-12M, which holds 74% of the
+runs (4 of its 124 shards; 400,000 runs), nebius/SWE-agent-trajectories and OpenHands/openhands-evaluation-outputs
+(20 shards, including files split into parts), five small sources fetched by git and by the Hub API (12 shards), and
+the labelled TRAIL and Who&When. The full corpus was built in steps as sources were added; a single `rebuild` over
+all sources has not been run end to end.
 
 If a source has changed or gone upstream, `verify` lists its shards (`different`, `missing_first`): the corpus is
 then not the paper's, and the frozen queries and their answers no longer apply as they are. The rest of the
