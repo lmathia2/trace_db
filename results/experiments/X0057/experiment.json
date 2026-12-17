@@ -1,0 +1,37 @@
+{
+ "id": "X0057",
+ "title": "Baseline store + prewarm + projected run reads",
+ "question": "As X0056 plus steps_projection.",
+ "parent": "X0033",
+ "arms": {
+  "main": {
+   "reader": "indexed",
+   "root": "s3://traces/full",
+   "settings": {
+    "steps_prewarm": true,
+    "steps_projection": true
+   },
+   "store_gb": 182.4,
+   "index_gb": 60.6
+  }
+ },
+ "baseline": null,
+ "total": 1761,
+ "status": "done",
+ "started": "2026-12-16T19:51:37+00:00",
+ "instrument": "s3-v5",
+ "instrument_model": {
+  "first_byte_ms": 30.0,
+  "conn_mb_s": 90.0,
+  "total_mb_s": 2000.0,
+  "gets_per_s": 5500.0
+ },
+ "warmup": null,
+ "evaluation": {
+  "against": "X0033",
+  "would_be": "KEEP",
+  "why": "decisive: time_all, time_scan, p95_time; better on 6 of 10: time_all 0.669 [0.623, 0.698], time_lookup 0.646 [0.608, 0.66], time_scan 0.703 [0.608, 0.792], p95_time 0.505 [0.276, 0.755], gb_read 0.92 [0.755, 0.981], requests 0.777 [0.531, 0.894]"
+ },
+ "finished": "2026-12-16T20:59:46+00:00",
+ "verdict": "EVALUATED vs X0033 (would be KEEP): decisive: time_all, time_scan, p95_time; better on 6 of 10: time_all 0.669 [0.623, 0.698], time_lookup 0.646 [0.608, 0.66], time_scan 0.703 [0.608, 0.792], p95_time 0.505 [0.276, 0.755], gb_read 0.92 [0.755, 0.981], requests 0.777 [0.531, 0.894]"
+}

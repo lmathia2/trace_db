@@ -1,0 +1,48 @@
+{
+ "id": "X0082",
+ "title": "Shared local read-through disk cache for the store's small structures (cold-client evaluation)",
+ "question": "For a client that starts fresh processes, does a bounded on-disk cache shared by reader processes (small objects keyed by key+ETag, and the run locator built once as a DuckDB file) cut start-up and first-run time against main HEAD without the cache, with 587/587 right?",
+ "parent": "X0049",
+ "arms": {
+  "main": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128,
+    "steps_projection": true,
+    "eager_input": true,
+    "steps_prewarm": true,
+    "disk_cache": {
+     "dir": "data/cache/X0082",
+     "gb": 4
+    }
+   },
+   "store_gb": 137.82,
+   "index_gb": 51.6
+  }
+ },
+ "baseline": null,
+ "total": 2935,
+ "status": "done",
+ "started": "2026-12-16T13:17:45+00:00",
+ "instrument": "s3-v5",
+ "instrument_model": {
+  "first_byte_ms": 30.0,
+  "conn_mb_s": 90.0,
+  "total_mb_s": 2000.0,
+  "gets_per_s": 5500.0
+ },
+ "warmup": null,
+ "evaluation": {
+  "against": "X0049",
+  "would_be": "DISCARD",
+  "why": "better on 4 of 10: time_all 0.912 [0.88, 0.941], time_scan 0.808 [0.739, 0.869], p95_time 0.964 [0.852, 0.985], gb_read 0.987 [0.97, 0.999]"
+ },
+ "finished": "2026-12-16T22:30:49+00:00",
+ "verdict": "EVALUATED vs X0049 (would be DISCARD): better on 4 of 10: time_all 0.912 [0.88, 0.941], time_scan 0.808 [0.739, 0.869], p95_time 0.964 [0.852, 0.985], gb_read 0.987 [0.97, 0.999]"
+}

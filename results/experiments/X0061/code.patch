@@ -1,0 +1,179 @@
+diff --git a/src/trace_db/bench/adapters/parquet_indexed.py b/src/trace_db/bench/adapters/parquet_indexed.py
+index b9487ad..ec857c0 100644
+--- a/src/trace_db/bench/adapters/parquet_indexed.py
++++ b/src/trace_db/bench/adapters/parquet_indexed.py
+@@ -21,14 +21,14 @@ import threading
+ from collections import OrderedDict, defaultdict
+ from concurrent.futures import ThreadPoolExecutor
+ from pathlib import Path
+-from typing import Any, ClassVar
++from typing import Any
+ 
+ import numpy as np
+ import pyarrow as pa
+ import pyarrow.compute as pc
+ import pyarrow.parquet as pq
+ 
+-from trace_db.bench import errtext, footers, s3local, tool_edges
++from trace_db.bench import s3local
+ from trace_db.bench.adapters import parquet_pool, parquet_spans, pool_search
+ from trace_db.bench.adapters.base import Mode
+ from trace_db.bench.indexed_build import (
+@@ -57,43 +57,19 @@ class Texts:
+ 
+     On S3 the wanted ranges are fetched side by side, and neighbours with one request."""
+ 
+-    def __init__(self, place: s3local.Place, keep: int = 250, requests: int = S3_REQUESTS) -> None:
++    def __init__(self, place: s3local.Place, keep: int = 250) -> None:
+         self.place, self.keep = place, keep  # parsed footers take about 1.5 MB each
+         self.files: OrderedDict[str, Any] = OrderedDict()
+         self.firsts: dict[str, Any] = {}
+         self.lock = threading.Lock()
+-        self.requests = ThreadPoolExecutor(requests) if place.s3 else None
+-        self.sidecar: dict[str, tuple[int, bytes]] = {}  # file -> (size, footer bytes), from ``footers``
+-
+-    def use_sidecar(self, batches: list[dict[str, Any]], keep: int = 32) -> bool:
+-        """Read the footers sidecar of the store (once); footers and sizes of the files it lists then need no request.
+-        With a sidecar a footer is parsed again when needed, so fewer parsed footers are kept."""
+-        if not self.sidecar:
+-            self.sidecar = footers.load(self.place, batches) or {}
+-            if self.sidecar:
+-                self.keep = keep
+-        return bool(self.sidecar)
+-
+-    def size(self, path: str) -> int | None:
+-        """Bytes of a file that the sidecar lists."""
+-        got = self.sidecar.get(path)
+-        return None if got is None else got[0]
+-
+-    def plan_meta(self, path: str) -> Any:
+-        """The parsed footer, which the caller holds only as long as it needs it (not kept here)."""
+-        got = self.sidecar.get(path)
+-        if got is not None:
+-            return pq.read_metadata(pa.BufferReader(got[1]))
+-        return self.meta(path)
++        self.requests = ThreadPoolExecutor(S3_REQUESTS) if place.s3 else None
+ 
+     def meta(self, path: str) -> Any:
+         with self.lock:
+             if path in self.files:
+                 self.files.move_to_end(path)
+                 return self.files[path]
+-        if path in self.sidecar:
+-            md = pq.read_metadata(pa.BufferReader(self.sidecar[path][1]))
+-        elif path.startswith("s3:"):
++        if path.startswith("s3:"):
+             tail = self.place.fetch(path, f"-{FOOTER_BYTES}")
+             size = int.from_bytes(tail[-8:-4], "little") + 8
+             if size > len(tail):
+@@ -176,11 +152,6 @@ def literals(pattern: str) -> list[str]:
+ 
+ 
+ class IndexedConn(parquet_pool.PoolConn):
+-    # settings of the text path, set by the suite from the spec: threads for look-ups and range requests in flight
+-    POOL: ClassVar[int] = 16
+-    REQUESTS: ClassVar[int] = S3_REQUESTS
+-    ERRTEXT: ClassVar[bool] = False  # Q4 reads error text from the side table, if the store has it
+-
+     def __init__(self, root: Path | str, mode: Mode, threads: int, memory_gb: float, port: int | None = None,
+                  cache: Path | None = None) -> None:  # fmt: skip
+         import duckdb
+@@ -211,15 +182,14 @@ class IndexedConn(parquet_pool.PoolConn):
+                 missing = [b["dir"] for b in cat["batches"] if not (cache / b["dir"] / f".has-{k}").exists()]
+                 if missing:
+                     self.home[k] = root
+-        self.batches: list[dict[str, Any]] = cat["batches"]
+         self.shards: list[str] = [f"{b['dir']}/shards/{s:05d}" for b in cat["batches"] for s in b["shards"]]
+         self.base = [0]  # number of the first shard of every batch
+         for b in cat["batches"]:
+             self.base.append(self.base[-1] + len(b["shards"]))
+         dirs = [f"{self.home['runs']}/{b['dir']}" for b in cat["batches"]]
+-        self.place, self.texts = place, Texts(place, requests=self.REQUESTS)
++        self.place, self.texts = place, Texts(place)
+         # on S3 the threads mostly wait for requests
+-        self.pool = ThreadPoolExecutor(self.POOL if place.s3 else threads)
++        self.pool = ThreadPoolExecutor(16 if place.s3 else threads)
+         # shard numbers count through all batches
+         for view, name in (("runs", "runs"), ("traces", "by_source")):
+             parts = " UNION ALL ".join(
+@@ -245,10 +215,6 @@ class IndexedConn(parquet_pool.PoolConn):
+         self.con.execute("INSERT INTO shard_of SELECT unnest($1), unnest(range($2))",
+                          [[f"{self.home['steps']}/{s}/steps.parquet" for s in self.shards], len(self.shards)])  # fmt: skip
+         self.con.execute(f"CREATE VIEW spans AS SELECT * FROM {self.files('steps')}")
+-        # the tool-span tables (``tool_edges``), if every batch has them
+-        self.has_tools = tool_edges.open_views(self.con, place, cat["batches"])
+-        # the error-text side table (``errtext``), if every batch has it
+-        self.has_errtext = errtext.open_view(self.con, place, cat["batches"])
+ 
+     def _open_words(self, dirs: list[str]) -> None:
+         """Make the word lists of all shards known to DuckDB."""
+@@ -358,22 +324,14 @@ class IndexedConn(parquet_pool.PoolConn):
+         got = self.con.execute(f"SELECT shard, term, texts FROM rterms WHERE {where}", [w[::-1]]).fetchall()
+         return [(s, t[::-1], n) for s, t, n in got]
+ 
+-    def _long_table(self, shard: int) -> pa.Table:
+-        """The long-word fingerprint table of a shard, in one piece."""
+-        with self.place.open(self.path("long", shard)) as fh:
+-            t = pq.read_table(fh, use_threads=False)
+-        return t.combine_chunks() if t.num_rows else t
+-
+     def _long(self, shard: int, word: tuple[str, bool, bool]) -> pa.Array:
+         """Texts of the shard with a word of more than ``MAX_TERM`` letters that ``word`` may be part of."""
+-        return self._long_from(self._long_table(shard), word)
+-
+-    @staticmethod
+-    def _long_from(t: pa.Table, word: tuple[str, bool, bool]) -> pa.Array:
+-        """``_long`` on a table that was read."""
+         w, before, after = word
++        with self.place.open(self.path("long", shard)) as fh:
++            t = pq.read_table(fh, use_threads=False)
+         if not t.num_rows:
+             return pa.array([], pa.int32())
++        t = t.combine_chunks()
+         col = t.column("bits").chunk(0)
+         _, offsets, data = col.buffers()
+         at = np.frombuffer(offsets, np.int64)[col.offset : col.offset + len(col) + 1]
+@@ -497,8 +455,6 @@ class IndexedConn(parquet_pool.PoolConn):
+         self.hits("h", p["phrase"])
+         key = "(shard::BIGINT << 32) | "
+         self.con.execute(f"CREATE OR REPLACE TEMP TABLE hk AS SELECT {key} text AS k FROM h")
+-        if self.ERRTEXT and self.has_errtext and p["phrase"]:
+-            return self._search_errtext(p, key)
+         return self.con.execute(
+             f"""
+             WITH t AS (SELECT trace_id, source, count(*) AS n FROM {self._numbered()}
+@@ -509,25 +465,6 @@ class IndexedConn(parquet_pool.PoolConn):
+             p,
+         ).fetchall()
+ 
+-    def _search_errtext(self, p: dict[str, Any], key: str) -> list[tuple[Any, ...]]:
+-        """``_search`` with the error text taken from the side table: the steps are read only for the shards with
+-        hits, and the rows whose error text matches are counted from ``errtext`` unless they are hits already."""
+-        return self.con.execute(
+-            f"""
+-            WITH a AS (SELECT trace_id, source, count(*) AS n FROM {self._steps(name="h")}
+-                       WHERE {key} record_id IN (SELECT k FROM hk)
+-                          OR {key} gen_ai_tool_call_result_id IN (SELECT k FROM hk) GROUP BY 1, 2),
+-                 b AS (SELECT trace_id, source, count(*) AS n FROM errtext
+-                       WHERE (contains(error_type, $phrase) OR contains(status_message, $phrase))
+-                         AND NOT coalesce({key} record_id IN (SELECT k FROM hk), false)
+-                         AND NOT coalesce({key} gen_ai_tool_call_result_id IN (SELECT k FROM hk), false)
+-                       GROUP BY 1, 2),
+-                 t AS (SELECT trace_id, source, sum(n) AS n FROM (SELECT * FROM a UNION ALL SELECT * FROM b)
+-                       GROUP BY 1, 2)
+-            SELECT source, sum(n)::BIGINT, count(DISTINCT trace_id) FROM t GROUP BY 1""",
+-            p,
+-        ).fetchall()
+-
+     def _text_query(self, variant: str, p: dict[str, Any]) -> list[Any]:
+         q = self.con.execute
+         if variant == "needle":
+@@ -580,8 +517,6 @@ class IndexedConn(parquet_pool.PoolConn):
+         c, p = q["class"], q["params"]
+         self.answer = None
+         variant = p.get("variant")
+-        if self.has_tools and variant in tool_edges.VARIANTS:
+-            return tool_edges.run(self, q)
+         if variant in ("needle", "regex", "text_then", "text_without", "failed_run"):
+             return [list(r) for r in self._text_query(variant, p)]
+         if c == "Q4_text_search":

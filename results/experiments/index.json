@@ -216,6 +216,30 @@
   "tag": "X0055"
  },
  {
+  "id": "X0056",
+  "title": "Baseline store + footer/file-size prewarm",
+  "parent": "X0033",
+  "verdict": "EVALUATED vs X0033 (would be KEEP): better on 6 of 10: time_all 0.795 [0.739, 0.824], time_lookup 0.827 [0.792, 0.827], time_scan 0.75 [0.651, 0.846], p95_time 0.557 [0.28, 0.823], gb_read 0.921 [0.756, 0.982], requests 0.78 [0.531, 0.897]",
+  "commit": "5282fb62bf5c9c1f6191d70d9a2a2603bf05e5c3",
+  "tag": "X0056"
+ },
+ {
+  "id": "X0057",
+  "title": "Baseline store + prewarm + projected run reads",
+  "parent": "X0033",
+  "verdict": "EVALUATED vs X0033 (would be KEEP): decisive: time_all, time_scan, p95_time; better on 6 of 10: time_all 0.669 [0.623, 0.698], time_lookup 0.646 [0.608, 0.66], time_scan 0.703 [0.608, 0.792], p95_time 0.505 [0.276, 0.755], gb_read 0.92 [0.755, 0.981], requests 0.777 [0.531, 0.894]",
+  "commit": "5282fb62bf5c9c1f6191d70d9a2a2603bf05e5c3",
+  "tag": "X0057"
+ },
+ {
+  "id": "X0058",
+  "title": "X0044 record-level text index, full suite (evaluation)",
+  "parent": "X0043",
+  "verdict": "EVALUATED vs X0043 (would be DISCARD): better on 3 of 8: time_all 0.987 [0.978, 0.996], time_lookup 0.986 [0.982, 0.989], requests 0.968 [0.942, 0.994]; traded: store +1% bought with 1% less time; index +3% within the store trade",
+  "commit": "38cb9587ed90de3739c53c189fbad103ecd4edfb",
+  "tag": "X0058"
+ },
+ {
   "id": "X0059",
   "title": "Held-out queries: baseline design (X0033 spec, indexed reader)",
   "parent": null,
@@ -230,5 +254,53 @@
   "verdict": "EVALUATED vs X0059 (would be CRASH): gates: 579/583 right, peak 9.82 GB",
   "commit": "ee2fbac4ab87ca7cce4afa133f5b098f3c9be8c8",
   "tag": "X0060"
+ },
+ {
+  "id": "X0061",
+  "title": "S3 sensitivity ref: base design on the fixed subset",
+  "parent": null,
+  "verdict": null,
+  "commit": "57a4d510c80011ab726f4db014de1b107faa1a99",
+  "tag": "X0061"
+ },
+ {
+  "id": "X0062",
+  "title": "S3 sensitivity ref: final design on the fixed subset",
+  "parent": null,
+  "verdict": null,
+  "commit": "57a4d510c80011ab726f4db014de1b107faa1a99",
+  "tag": "X0062"
+ },
+ {
+  "id": "X0063",
+  "title": "S3 sensitivity lat10: base design on the fixed subset",
+  "parent": null,
+  "verdict": null,
+  "commit": "57a4d510c80011ab726f4db014de1b107faa1a99",
+  "tag": "X0063"
+ },
+ {
+  "id": "X0064",
+  "title": "S3 sensitivity lat10: final design on the fixed subset",
+  "parent": null,
+  "verdict": null,
+  "commit": "57a4d510c80011ab726f4db014de1b107faa1a99",
+  "tag": "X0064"
+ },
+ {
+  "id": "X0065",
+  "title": "S3 sensitivity lat60: base design on the fixed subset",
+  "parent": null,
+  "verdict": null,
+  "commit": "57a4d510c80011ab726f4db014de1b107faa1a99",
+  "tag": "X0065"
+ },
+ {
+  "id": "X0082",
+  "title": "Shared local read-through disk cache for the store's small structures (cold-client evaluation)",
+  "parent": "X0049",
+  "verdict": "EVALUATED vs X0049 (would be DISCARD): better on 4 of 10: time_all 0.912 [0.88, 0.941], time_scan 0.808 [0.739, 0.869], p95_time 0.964 [0.852, 0.985], gb_read 0.987 [0.97, 0.999]",
+  "commit": "b9a1b70aaeb6c4b7d3806e3f9cfdf8400bb28238",
+  "tag": "X0082"
  }
 ]

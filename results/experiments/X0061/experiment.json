@@ -1,0 +1,32 @@
+{
+ "id": "X0061",
+ "title": "S3 sensitivity ref: base design on the fixed subset",
+ "question": "Does the base design behave the same on s3-v5?",
+ "parent": null,
+ "arms": {
+  "main": {
+   "reader": "indexed",
+   "root": "s3://traces/full",
+   "store_gb": 182.4,
+   "index_gb": 60.6
+  }
+ },
+ "baseline": null,
+ "total": 276,
+ "status": "done",
+ "started": "2026-12-16T05:35:20+00:00",
+ "instrument": "s3-v5",
+ "instrument_model": {
+  "first_byte_ms": 30.0,
+  "conn_mb_s": 90.0,
+  "total_mb_s": 2000.0,
+  "gets_per_s": 5500.0
+ },
+ "warmup": null,
+ "finished": "2026-12-16T23:17:31+00:00",
+ "sensitivity": {
+  "point": "ref",
+  "design": "base",
+  "subset": 138
+ }
+}

@@ -1,0 +1,192 @@
+{
+ "id": "X0063",
+ "scored": "2026-12-17T00:03:03+00:00",
+ "version": 4,
+ "slow_s": 5.0,
+ "arms": {
+  "main": {
+   "queries": 138,
+   "reps": 2,
+   "right": 138,
+   "wrong": 0,
+   "errors": 0,
+   "over5_median": 14.0,
+   "over5_min": 13,
+   "over5_max": 15,
+   "median_s": 0.20149999999999998,
+   "p95_s": 24.53385,
+   "max_s": 88.05535,
+   "lookup_median_s": 0.15035,
+   "startup_s": 0.14859999999999998,
+   "warmup_s": null,
+   "counts_valid": true,
+   "requests_total": 510341.0,
+   "gb_read_total": 209.06,
+   "peak_gb": 13.22,
+   "by_class": {
+    "Q10_sequence": {
+     "n": 12,
+     "p95_s": 6.3992,
+     "median_s": 0.413075,
+     "mb_median": 0.0,
+     "requests_median": 0.0
+    },
+    "Q11_window": {
+     "n": 10,
+     "p95_s": 0.173,
+     "median_s": 0.122575,
+     "mb_median": 0.045,
+     "requests_median": 1.0
+    },
+    "Q12_structure": {
+     "n": 4,
+     "p95_s": 5.083,
+     "median_s": 4.3857,
+     "mb_median": 3548.455,
+     "requests_median": 15638.0
+    },
+    "Q13_conjunction": {
+     "n": 4,
+     "p95_s": 13.75925,
+     "median_s": 4.751475,
+     "mb_median": 2987.11,
+     "requests_median": 8276.25
+    },
+    "Q14_chain": {
+     "n": 8,
+     "p95_s": 0.29564999999999997,
+     "median_s": 0.273125,
+     "mb_median": 0.065,
+     "requests_median": 1.0
+    },
+    "Q15_compare": {
+     "n": 9,
+     "p95_s": 0.016050000000000002,
+     "median_s": 0.0132,
+     "mb_median": 0.0,
+     "requests_median": 0.0
+    },
+    "Q16_pattern": {
+     "n": 2,
+     "p95_s": 88.05535,
+     "median_s": 62.8949,
+     "mb_median": 40058.8,
+     "requests_median": 79504.25
+    },
+    "Q17_trend": {
+     "n": 3,
+     "p95_s": 0.268,
+     "median_s": 0.15594999999999998,
+     "mb_median": 0.0,
+     "requests_median": 0.0
+    },
+    "Q1_trace_open": {
+     "n": 10,
+     "p95_s": 0.20815,
+     "median_s": 0.154275,
+     "mb_median": 0.0,
+     "requests_median": 0.0
+    },
+    "Q2_call_input": {
+     "n": 10,
+     "p95_s": 0.27825,
+     "median_s": 0.1276,
+     "mb_median": 0.1,
+     "requests_median": 1.0
+    },
+    "Q3_filter": {
+     "n": 10,
+     "p95_s": 0.26575,
+     "median_s": 0.19922499999999999,
+     "mb_median": 1.0474999999999999,
+     "requests_median": 2.25
+    },
+    "Q4_text_search": {
+     "n": 5,
+     "p95_s": 53.0253,
+     "median_s": 33.59665,
+     "mb_median": 16211.05,
+     "requests_median": 51466.0
+    },
+    "Q5_retry_chain": {
+     "n": 10,
+     "p95_s": 0.27295,
+     "median_s": 0.16402499999999998,
+     "mb_median": 0.0,
+     "requests_median": 0.0
+    },
+    "Q6_cohort": {
+     "n": 4,
+     "p95_s": 6.64895,
+     "median_s": 0.228525,
+     "mb_median": 0.0,
+     "requests_median": 0.0
+    },
+    "Q7_reconstruct": {
+     "n": 10,
+     "p95_s": 0.26444999999999996,
+     "median_s": 0.15052500000000002,
+     "mb_median": 0.18,
+     "requests_median": 2.0
+    },
+    "Q8_exact": {
+     "n": 17,
+     "p95_s": 21.33575,
+     "median_s": 0.25855,
+     "mb_median": 3.59,
+     "requests_median": 9.0
+    },
+    "Q9_range": {
+     "n": 10,
+     "p95_s": 0.28059999999999996,
+     "median_s": 0.198075,
+     "mb_median": 0.105,
+     "requests_median": 0.5
+    }
+   },
+   "slowest": [
+    {
+     "qid": "Q16-000",
+     "class": "Q16_pattern",
+     "s": 88.05535
+    },
+    {
+     "qid": "Q4-001",
+     "class": "Q4_text_search",
+     "s": 53.0253
+    },
+    {
+     "qid": "Q4-002",
+     "class": "Q4_text_search",
+     "s": 38.205349999999996
+    },
+    {
+     "qid": "Q16-001",
+     "class": "Q16_pattern",
+     "s": 37.734449999999995
+    },
+    {
+     "qid": "Q4-003",
+     "class": "Q4_text_search",
+     "s": 33.59665
+    }
+   ],
+   "store_gb": 182.4,
+   "index_gb": 60.6
+  }
+ },
+ "instrument": "s3-v5/lat10",
+ "timing": "s_first",
+ "headline": {
+  "main": {
+   "right": 138,
+   "queries": 138,
+   "over5_median": 14.0,
+   "over5_min": 13,
+   "over5_max": 15,
+   "lookup_median_s": 0.15035,
+   "gb_read_total": 209.06,
+   "store_gb": 182.4
+  }
+ }
+}

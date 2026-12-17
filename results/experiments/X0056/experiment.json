@@ -1,0 +1,36 @@
+{
+ "id": "X0056",
+ "title": "Baseline store + footer/file-size prewarm",
+ "question": "Baseline indexed reader (X0033) with steps_prewarm.",
+ "parent": "X0033",
+ "arms": {
+  "main": {
+   "reader": "indexed",
+   "root": "s3://traces/full",
+   "settings": {
+    "steps_prewarm": true
+   },
+   "store_gb": 182.4,
+   "index_gb": 60.6
+  }
+ },
+ "baseline": null,
+ "total": 1761,
+ "status": "done",
+ "started": "2026-12-16T18:41:42+00:00",
+ "instrument": "s3-v5",
+ "instrument_model": {
+  "first_byte_ms": 30.0,
+  "conn_mb_s": 90.0,
+  "total_mb_s": 2000.0,
+  "gets_per_s": 5500.0
+ },
+ "warmup": null,
+ "evaluation": {
+  "against": "X0033",
+  "would_be": "KEEP",
+  "why": "better on 6 of 10: time_all 0.795 [0.739, 0.824], time_lookup 0.827 [0.792, 0.827], time_scan 0.75 [0.651, 0.846], p95_time 0.557 [0.28, 0.823], gb_read 0.921 [0.756, 0.982], requests 0.78 [0.531, 0.897]"
+ },
+ "finished": "2026-12-16T19:51:37+00:00",
+ "verdict": "EVALUATED vs X0033 (would be KEEP): better on 6 of 10: time_all 0.795 [0.739, 0.824], time_lookup 0.827 [0.792, 0.827], time_scan 0.75 [0.651, 0.846], p95_time 0.557 [0.28, 0.823], gb_read 0.921 [0.756, 0.982], requests 0.78 [0.531, 0.897]"
+}

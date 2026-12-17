@@ -1,0 +1,36 @@
+{
+ "id": "X0063",
+ "title": "S3 sensitivity lat10: base design on the fixed subset",
+ "question": "Does the base design behave the same on s3-v5/lat10?",
+ "parent": null,
+ "arms": {
+  "main": {
+   "reader": "indexed",
+   "root": "s3://traces/full",
+   "store_gb": 182.4,
+   "index_gb": 60.6
+  }
+ },
+ "baseline": null,
+ "total": 276,
+ "status": "done",
+ "started": "2026-12-16T23:34:21+00:00",
+ "instrument": "s3-v5/lat10",
+ "instrument_model": {
+  "first_byte_ms": 10.0,
+  "conn_mb_s": 90.0,
+  "total_mb_s": 2000.0,
+  "gets_per_s": 5500.0
+ },
+ "warmup": null,
+ "s3_model": {
+  "label": "lat10",
+  "first_byte_ms": 10
+ },
+ "finished": "2026-12-17T00:03:03+00:00",
+ "sensitivity": {
+  "point": "lat10",
+  "design": "base",
+  "subset": 138
+ }
+}

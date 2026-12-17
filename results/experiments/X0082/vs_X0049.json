@@ -1,0 +1,226 @@
+{
+ "id": "X0082",
+ "reference": "X0049",
+ "evaluation_only": true,
+ "at": "2026-12-16T22:30:46+00:00",
+ "would_be": "DISCARD",
+ "why": "better on 4 of 10: time_all 0.912 [0.88, 0.941], time_scan 0.808 [0.739, 0.869], p95_time 0.964 [0.852, 0.985], gb_read 0.987 [0.97, 0.999]",
+ "paired": 587,
+ "metrics": {
+  "time_all": {
+   "value": 0.912,
+   "lo": 0.88,
+   "hi": 0.941,
+   "verdict": "better"
+  },
+  "time_lookup": {
+   "value": 0.993,
+   "lo": 0.986,
+   "hi": 1.001,
+   "verdict": "same"
+  },
+  "time_scan": {
+   "value": 0.808,
+   "lo": 0.739,
+   "hi": 0.869,
+   "verdict": "better"
+  },
+  "p95_time": {
+   "value": 0.964,
+   "lo": 0.852,
+   "hi": 0.985,
+   "verdict": "better"
+  },
+  "p50_time": {
+   "value": 0.882,
+   "lo": 0.766,
+   "hi": 0.978,
+   "verdict": "better"
+  },
+  "over5": {
+   "value": 0.0,
+   "lo": 0.0,
+   "hi": 0.0,
+   "verdict": "same"
+  },
+  "gb_read": {
+   "value": 0.987,
+   "lo": 0.97,
+   "hi": 0.999,
+   "verdict": "better"
+  },
+  "requests": {
+   "value": 0.908,
+   "lo": 0.813,
+   "hi": 1.011,
+   "verdict": "same"
+  },
+  "store_gb": {
+   "value": 1.0,
+   "lo": 1.0,
+   "hi": 1.0,
+   "verdict": "same"
+  },
+  "index_gb": {
+   "value": 1.0,
+   "lo": 1.0,
+   "hi": 1.0,
+   "verdict": "same"
+  },
+  "peak_gb": {
+   "value": 1.06,
+   "lo": 1.06,
+   "hi": 1.06,
+   "verdict": "same"
+  }
+ },
+ "classes": {
+  "Q1_trace_open": {
+   "value": 1.029,
+   "lo": 1.011,
+   "hi": 1.049,
+   "verdict": "same",
+   "median_s": 0.0546,
+   "cand_median_s": 0.0541
+  },
+  "Q10_sequence": {
+   "value": 0.831,
+   "lo": 0.577,
+   "hi": 0.993,
+   "verdict": "better",
+   "median_s": 0.0809,
+   "cand_median_s": 0.0796
+  },
+  "Q11_window": {
+   "value": 1.012,
+   "lo": 0.994,
+   "hi": 1.039,
+   "verdict": "same",
+   "median_s": 0.0974,
+   "cand_median_s": 0.0972
+  },
+  "Q12_structure": {
+   "value": 0.99,
+   "lo": 0.749,
+   "hi": 1.168,
+   "verdict": "same",
+   "median_s": 0.0082,
+   "cand_median_s": 0.0095
+  },
+  "Q13_conjunction": {
+   "value": 0.917,
+   "lo": 0.86,
+   "hi": 0.996,
+   "verdict": "better",
+   "median_s": 3.2774,
+   "cand_median_s": 3.0337
+  },
+  "Q14_chain": {
+   "value": 0.972,
+   "lo": 0.963,
+   "hi": 0.978,
+   "verdict": "better",
+   "median_s": 0.1956,
+   "cand_median_s": 0.1909
+  },
+  "Q15_compare": {
+   "value": 0.831,
+   "lo": 0.76,
+   "hi": 0.904,
+   "verdict": "better",
+   "median_s": 0.0145,
+   "cand_median_s": 0.0119
+  },
+  "Q16_pattern": {
+   "value": 0.881,
+   "lo": 0.843,
+   "hi": 0.959,
+   "verdict": "better",
+   "median_s": 37.6224,
+   "cand_median_s": 33.4584
+  },
+  "Q17_trend": {
+   "value": 0.308,
+   "lo": 0.127,
+   "hi": 0.882,
+   "verdict": "better",
+   "median_s": 0.1365,
+   "cand_median_s": 0.0373
+  },
+  "Q2_call_input": {
+   "value": 0.972,
+   "lo": 0.969,
+   "hi": 0.975,
+   "verdict": "better",
+   "median_s": 0.1127,
+   "cand_median_s": 0.1107
+  },
+  "Q3_filter": {
+   "value": 0.497,
+   "lo": 0.324,
+   "hi": 0.737,
+   "verdict": "better",
+   "median_s": 0.0461,
+   "cand_median_s": 0.0418
+  },
+  "Q4_text_search": {
+   "value": 0.963,
+   "lo": 0.824,
+   "hi": 1.028,
+   "verdict": "same",
+   "median_s": 21.2566,
+   "cand_median_s": 20.7977
+  },
+  "Q5_retry_chain": {
+   "value": 1.011,
+   "lo": 0.988,
+   "hi": 1.023,
+   "verdict": "same",
+   "median_s": 0.1304,
+   "cand_median_s": 0.1272
+  },
+  "Q6_cohort": {
+   "value": 0.515,
+   "lo": 0.089,
+   "hi": 0.984,
+   "verdict": "better",
+   "median_s": 0.0587,
+   "cand_median_s": 0.0323
+  },
+  "Q7_reconstruct": {
+   "value": 0.977,
+   "lo": 0.974,
+   "hi": 0.98,
+   "verdict": "better",
+   "median_s": 0.142,
+   "cand_median_s": 0.138
+  },
+  "Q8_exact": {
+   "value": 0.49,
+   "lo": 0.359,
+   "hi": 0.651,
+   "verdict": "better",
+   "median_s": 0.1087,
+   "cand_median_s": 0.0478
+  },
+  "Q9_range": {
+   "value": 0.64,
+   "lo": 0.332,
+   "hi": 0.98,
+   "verdict": "better",
+   "median_s": 0.0845,
+   "cand_median_s": 0.0501
+  }
+ },
+ "better": [
+  "time_all",
+  "time_scan",
+  "p95_time",
+  "gb_read"
+ ],
+ "worse": [],
+ "counted": 10,
+ "trades": [],
+ "decisive": [],
+ "keep": false
+}
