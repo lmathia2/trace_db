@@ -296,6 +296,78 @@
   "tag": "X0065"
  },
  {
+  "id": "X0066",
+  "title": "S3 sensitivity lat60: final design on the fixed subset",
+  "parent": null,
+  "verdict": null,
+  "commit": "57a4d510c80011ab726f4db014de1b107faa1a99",
+  "tag": "X0066"
+ },
+ {
+  "id": "X0067",
+  "title": "S3 sensitivity tail: base design on the fixed subset",
+  "parent": null,
+  "verdict": null,
+  "commit": "57a4d510c80011ab726f4db014de1b107faa1a99",
+  "tag": "X0067"
+ },
+ {
+  "id": "X0068",
+  "title": "S3 sensitivity tail: final design on the fixed subset",
+  "parent": null,
+  "verdict": null,
+  "commit": "57a4d510c80011ab726f4db014de1b107faa1a99",
+  "tag": "X0068"
+ },
+ {
+  "id": "X0069",
+  "title": "S3 sensitivity bw1: base design on the fixed subset",
+  "parent": null,
+  "verdict": null,
+  "commit": "57a4d510c80011ab726f4db014de1b107faa1a99",
+  "tag": "X0069"
+ },
+ {
+  "id": "X0070",
+  "title": "S3 sensitivity bw1: final design on the fixed subset",
+  "parent": null,
+  "verdict": null,
+  "commit": "57a4d510c80011ab726f4db014de1b107faa1a99",
+  "tag": "X0070"
+ },
+ {
+  "id": "X0071",
+  "title": "S3 sensitivity conn45: base design on the fixed subset",
+  "parent": null,
+  "verdict": null,
+  "commit": "57a4d510c80011ab726f4db014de1b107faa1a99",
+  "tag": "X0071"
+ },
+ {
+  "id": "X0072",
+  "title": "S3 sensitivity conn45: final design on the fixed subset",
+  "parent": null,
+  "verdict": null,
+  "commit": "57a4d510c80011ab726f4db014de1b107faa1a99",
+  "tag": "X0072"
+ },
+ {
+  "id": "X0073",
+  "title": "S3 sensitivity rate3k: base design on the fixed subset",
+  "parent": null,
+  "verdict": null,
+  "commit": "57a4d510c80011ab726f4db014de1b107faa1a99",
+  "tag": "X0073"
+ },
+ {
+  "id": "X0074",
+  "title": "S3 sensitivity rate3k: final design on the fixed subset",
+  "parent": null,
+  "verdict": null,
+  "commit": "57a4d510c80011ab726f4db014de1b107faa1a99",
+  "tag": "X0074"
+ },
+ {
   "id": "X0082",
   "title": "Shared local read-through disk cache for the store's small structures (cold-client evaluation)",
   "parent": "X0049",

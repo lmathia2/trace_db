@@ -1,0 +1,58 @@
+diff --git a/src/trace_db/bench/suite.py b/src/trace_db/bench/suite.py
+index ea8b6c6..6711ab4 100644
+--- a/src/trace_db/bench/suite.py
++++ b/src/trace_db/bench/suite.py
+@@ -276,35 +276,38 @@ TIMED = 1  # timed runs (suites, pilots, service benches) at once on this machin
+ 
+ 
+ def _timed_others() -> set[int]:
+-    """Processes of other timed runs: registered ones, plus suite processes started before registration existed."""
++    """Processes holding a timed slot (registered in the shared ``timed`` folder), other than this one.
++
++    Only registered slots count. A run still waiting for the slot holds nothing, so two waiters never block each
++    other (counting unregistered suite processes, as before, made two waiting suites wait on each other forever)."""
+     d = guarded.SHARED / "timed"
+     pids = set()
+     for f in d.glob("*") if d.exists() else []:
++        if not f.name.isdigit():
++            continue
+         pid = int(f.name)
+         if pid != os.getpid() and guarded._alive(pid):
+             pids.add(pid)
+         elif pid != os.getpid():
+             f.unlink(missing_ok=True)
+-    out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
+-    mains = set()
+-    for line in out.splitlines():
+-        p, _, cmd = line.strip().partition(" ")
+-        exe, _, rest = cmd.partition(" ")
+-        if "python" in exe.rsplit("/", 1)[-1] and rest.startswith("-m trace_db.bench.suite"):
+-            mains.add(int(p))
+-    mains -= {os.getpid()}
+-    return pids | {p for p in mains if not (d / str(p)).exists()}
++    return pids
+ 
+ 
+ def _take_timed_slot() -> Path:
+-    """Wait until fewer than TIMED other timed runs are going, then hold a slot (released by ``unlink``)."""
++    """Wait until fewer than TIMED other timed runs hold a slot, then hold one (released by ``unlink``). The check and
++    the registration happen under one file lock, so two waiters cannot both take the same free slot."""
++    import fcntl
++
+     d = guarded.SHARED / "timed"
+     d.mkdir(parents=True, exist_ok=True)
+-    while len(_timed_others()) >= TIMED:
+-        time.sleep(30)
+     f = d / str(os.getpid())
+-    f.write_text("")
+-    return f
++    while True:
++        with open(guarded.SHARED / "timed.lock", "a") as lock:
++            fcntl.flock(lock, fcntl.LOCK_EX)
++            if len(_timed_others()) < TIMED:
++                f.write_text("")
++                return f
++        time.sleep(30)
+ 
+ 
+ def run(exp_id: str, spec: dict[str, Any], *, arm: str = "main", reps: int = 5, port: int = 8400,

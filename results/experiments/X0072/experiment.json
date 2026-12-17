@@ -1,0 +1,47 @@
+{
+ "id": "X0072",
+ "title": "S3 sensitivity conn45: final design on the fixed subset",
+ "question": "Does the final design behave the same on s3-v5/conn45?",
+ "parent": null,
+ "arms": {
+  "main": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128,
+    "steps_projection": true,
+    "eager_input": true,
+    "steps_prewarm": true
+   },
+   "store_gb": 137.82,
+   "index_gb": 51.6
+  }
+ },
+ "baseline": null,
+ "total": 276,
+ "status": "done",
+ "started": "2026-12-17T05:21:55+00:00",
+ "instrument": "s3-v5/conn45",
+ "instrument_model": {
+  "first_byte_ms": 30.0,
+  "conn_mb_s": 45.0,
+  "total_mb_s": 2000.0,
+  "gets_per_s": 5500.0
+ },
+ "warmup": null,
+ "s3_model": {
+  "label": "conn45",
+  "conn_mb_s": 45
+ },
+ "finished": "2026-12-17T05:41:25+00:00",
+ "sensitivity": {
+  "point": "conn45",
+  "design": "final",
+  "subset": 138
+ }
+}

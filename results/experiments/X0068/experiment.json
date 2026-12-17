@@ -1,0 +1,51 @@
+{
+ "id": "X0068",
+ "title": "S3 sensitivity tail: final design on the fixed subset",
+ "question": "Does the final design behave the same on s3-v5/tail?",
+ "parent": null,
+ "arms": {
+  "main": {
+   "reader": "unnested",
+   "root": "s3://traces/unnested",
+   "settings": {
+    "pipeline": true,
+    "errtext": true,
+    "s3_requests": 96,
+    "cpu_threads": 16,
+    "pool": 32,
+    "budget_mb": 128,
+    "steps_projection": true,
+    "eager_input": true,
+    "steps_prewarm": true
+   },
+   "store_gb": 137.82,
+   "index_gb": 51.6
+  }
+ },
+ "baseline": null,
+ "total": 276,
+ "status": "done",
+ "started": "2026-12-17T03:03:43+00:00",
+ "instrument": "s3-v5/tail",
+ "instrument_model": {
+  "first_byte_ms": 30.0,
+  "conn_mb_s": 90.0,
+  "total_mb_s": 2000.0,
+  "gets_per_s": 5500.0,
+  "tail_p99_ms": 250.0,
+  "tail_seed": 1.0
+ },
+ "warmup": null,
+ "s3_model": {
+  "label": "tail",
+  "first_byte_ms": 30,
+  "tail_p99_ms": 250,
+  "tail_seed": 1
+ },
+ "finished": "2026-12-17T03:27:20+00:00",
+ "sensitivity": {
+  "point": "tail",
+  "design": "final",
+  "subset": 138
+ }
+}

@@ -1,0 +1,7 @@
+# X0067: S3 sensitivity tail: base design on the fixed subset
+
+Does the base design behave the same on s3-v5/tail?
+
+| arm | right | wrong | errors | over5_median | over5_min | over5_max | lookup_median_s | p95_s | max_s | requests_total | gb_read_total | store_gb | index_gb | peak_gb |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| main | 138 | 0 | 0 | 19.0 | 19 | 19 | 0.3216 | 59.9154 | 216.05515 | 583928.0 | 229.44 | 182.4 | 60.6 | 12.32 |
