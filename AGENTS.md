@@ -2,6 +2,21 @@
 
 Guidance for coding agents (and humans) working in this repo.
 
+## Start here: current state
+
+- **To reproduce the paper** (`docs/reports/final_s3_experiments.html`, "Architecture Search for an S3-Backed
+  Agent Trace Database"), follow [REPRODUCE.md](REPRODUCE.md) from the top. It is the source of truth for every
+  step, command and expected value. The dataset and how to rebuild it: [docs/DATASET.md](docs/DATASET.md).
+- **What the paper uses**: Parquet files read by DuckDB from a simulated S3 (SeaweedFS behind a proxy that models
+  S3 latency and bandwidth), over the v3 corpus (16.6M runs from 532 sources). Two stores matter: the baseline
+  `parquet_indexed` (X0033) and the final `parquet_unnested` (X0043/X0049). The experiment loop and scorecard are in
+  [docs/EXPERIMENT_LOOP.md](docs/EXPERIMENT_LOOP.md).
+- **What is historical**: Lance/LanceDB (described in the architecture paragraph below) was the original plan and
+  was dropped; the paper does not use it. The Exgentic `dev|s1k|s10k` tiers and queries Q1–Q6 in
+  `docs/BENCHMARK.md` were the first benchmark, before the v3 corpus and its 587 frozen queries.
+- Requirements: macOS on Apple silicon (the bundled S3 server and DuckDB extension are `darwin_arm64`), 32 GB free
+  memory, about 1.4 TB of disk for a full rebuild (REPRODUCE.md section 3).
+
 ## What this project is
 
 `trace_db` is a trace-native store for agent trajectories, **built from basic primitives
@@ -15,7 +30,7 @@ Design docs (source of truth, read before making architectural changes):
 - `docs/Trace_Storage_From_Basic_Primitives.html`: architecture and end-state tenets
 - `docs/Offline_Trace_Store_Demo_Execution_Plan.html`: offline demo, datasets, benchmark harness, gates
 
-## Architecture in one paragraph
+## Architecture in one paragraph (original plan; see "Start here")
 
 One canonical **Lance** dataset on S3 (a local S3-compatible endpoint, SeaweedFS, for the
 offline demo; a filesystem control). Two embedded readers on the *same committed table
@@ -76,7 +91,7 @@ never to `[project].dependencies`.
 
 Test markers: `engines` (needs extras), `s3` (needs the local S3 endpoint running).
 
-## Benchmark (`trace-bench`)
+## Benchmark (`trace-bench`): the first, Exgentic benchmark
 
 The baseline and the hill-climbing contract are in `docs/BENCHMARK.md`. Read it before
 changing storage. Short version: a frozen corpus (Exgentic traces-v2 → canonical OTLP),

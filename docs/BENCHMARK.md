@@ -1,5 +1,9 @@
 # Trace-store benchmark: baseline and hill-climbing contract
 
+> **Historical.** This is the first benchmark (Exgentic traces-v2, tiers `dev|s1k|s10k`, queries Q1–Q6). The paper
+> uses the v3 corpus, its 587 frozen queries and the scorecard of [EXPERIMENT_LOOP.md](EXPERIMENT_LOOP.md); to
+> reproduce it, follow [REPRODUCE.md](../REPRODUCE.md).
+
 Every storage candidate is scored on the same frozen corpus, the same frozen queries,
 and the same gates. A candidate "wins" only by improving a metric **while passing all
 gates and staying within guardrails**. This document is the contract; `trace-bench`

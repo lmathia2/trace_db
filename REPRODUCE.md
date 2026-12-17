@@ -82,10 +82,10 @@ Disk. The corpus is 1.33 TB as JSON. You never hold it uncompressed, but the int
 | Unnested store (final) | `data/stores/v3-full/parquet_unnested` | 127 GB core plus side tables; its steps files are hard links into the indexed store |
 | S3 server copy of both stores | `data/s3` | 182 GB + 138 GB |
 
-Our `data/` holds about 1.2 TB after we deleted the raw downloads and the pool shards (the unnested store can
-rebuild the shards byte for byte; see `data/corpus/v3-pool/SOURCE.md` on a built pool). Plan for about 1.4 TB if you
-keep everything until the end. The raw downloads can go once the pool is built. The pool shards are read by
-`workload-pool` and `workload_heldout`, and the span table by the indexed build.
+Plan for about 1.4 TB if you keep everything until the end. The raw downloads can go once the pool is built. The pool
+shards are read by `workload-pool` and `workload_heldout`, and the span table by the indexed build. The unnested
+store can rebuild the pool shards byte for byte (`python -m trace_db.bench.rebuild_corpus export`), so after the
+stores are built the shards can go too.
 
 Memory. Every data job runs through `trace_db.bench.guarded`, which keeps all guarded jobs on the machine under one
 budget (`TRACE_DB_MACHINE_GB`, default 32 GB) and keeps 8 GB free. Builds take `--max-gb` (pool and load 16 GB by
@@ -183,8 +183,8 @@ The answers come from plain Python over the pool shards, never from a store. Exp
 
 Our frozen set was also built in steps (the pool gained sources after the first build, and `workload-pool` resumes
 from per-shard partial results). We have not checked that one run gives the same file. Our held-out set was built
-from shards exported from the unnested store (`data/corpus/v3-pool-export`); those are byte-identical to the pool
-shards (`rebuild_corpus verify`), and without the export the module reads `data/corpus/v3-pool`.
+from shards exported from the unnested store; those are byte-identical to the pool shards (`rebuild_corpus verify`),
+and the module reads `data/corpus/v3-pool`.
 
 ### 4.6 The baseline store: indexed Parquet
 
@@ -360,6 +360,12 @@ Data and results are shared: a worktree reads `data/` and writes `runs/` of the 
 | X0044 in full | X0058 | needs the X0044 text index (4.7, 4.8) |
 | Shared disk cache | X0082 against X0049 | `compare.py X0049 X0082` |
 | Dataset (Table 2, Appendix A) | | `docs/DATA_SOURCES.md`, from `trace-bench sources` |
+
+Only the 34 experiments in `scripts/reproduce/queue.json` can be rerun: they have a tag and (except X0038, whose
+scorecard was not kept) a folder in `results/experiments/`. The paper also mentions earlier pilots and discarded
+ideas (X0004, X0008, X0017, X0019 to X0027, X0036, X0037, X0041, X0042, X0044 to X0048, X0079, X0080) whose run
+folders were not kept. They have no tag and no results here; the paper describes them, and X0044's idea is
+measured in full by X0058.
 
 The concurrency runs wrote `runs/service/<design>/concurrency.json`. The final design ran from commit `cbce79d`
 (now on main) with the X0043 spec; the baseline ran the X0033 spec from a checkout of `b0dd979` (see section 8).
